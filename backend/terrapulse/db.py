@@ -1,0 +1,316 @@
+"""SQLite: metadata only (months, runs, analyses). Rasters live in the Zarr store / analysis folders."""
+from __future__ import annotations
+import sqlite3, json, hashlib, uuid, datetime as dt
+from contextlib import contextmanager
+
+MIGRATIONS = [
+"""
+CREATE TABLE store_months(month TEXT PRIMARY KEY, status TEXT NOT NULL, scene_ids TEXT NOT NULL, n_scenes INTEGER NOT NULL,
+  n_days INTEGER NOT NULL, valid_fraction REAL, seconds REAL, warnings TEXT, processed_at TEXT NOT NULL, partial_period INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE runs(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, started TEXT NOT NULL, finished TEXT, status TEXT NOT NULL, summary TEXT);
+CREATE TABLE scene_log(scene_id TEXT PRIMARY KEY, acquired TEXT NOT NULL, red TEXT, nir TEXT, scl TEXT, baseline TEXT, first_seen TEXT NOT NULL);
+CREATE TABLE analyses(id TEXT PRIMARY KEY, hash TEXT NOT NULL, geometry TEXT NOT NULL, bbox TEXT NOT NULL, start_year INTEGER NOT NULL, end_year INTEGER NOT NULL,
+  status TEXT NOT NULL, stage TEXT, progress TEXT, error TEXT, created TEXT NOT NULL, finished TEXT, signature TEXT,
+  export_status TEXT, export_progress TEXT, export_error TEXT);
+CREATE INDEX analyses_hash ON analyses(hash, status);
+""",
+"""
+CREATE TABLE processing_jobs(
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 4, available_at TEXT NOT NULL, locked_at TEXT, worker_id TEXT,
+  last_error TEXT, created TEXT NOT NULL, updated TEXT NOT NULL);
+CREATE INDEX processing_jobs_ready ON processing_jobs(status, available_at, created);
+CREATE INDEX processing_jobs_worker ON processing_jobs(worker_id, status);
+INSERT INTO processing_jobs(id,kind,status,available_at,created,updated)
+  SELECT id,'analysis','queued',created,created,created FROM analyses WHERE status IN ('queued','running');
+INSERT INTO processing_jobs(id,kind,status,available_at,created,updated)
+  SELECT id || '-x','export','queued',created,created,created FROM analyses WHERE export_status IN ('queued','running');
+""",
+"""
+CREATE TABLE cell_products(
+  grid_version TEXT NOT NULL, cell_id TEXT NOT NULL, month TEXT NOT NULL, product_hash TEXT NOT NULL,
+  status TEXT NOT NULL, storage_path TEXT NOT NULL, covered_pixels INTEGER NOT NULL DEFAULT 0,
+  valid_pixels INTEGER, scene_ids TEXT NOT NULL DEFAULT '[]', warnings TEXT NOT NULL DEFAULT '[]',
+  processed_at TEXT NOT NULL, seconds REAL,
+  PRIMARY KEY(grid_version, cell_id, month, product_hash));
+CREATE INDEX cell_products_month ON cell_products(month, product_hash, status);
+  CREATE INDEX cell_products_coverage ON cell_products(grid_version, product_hash, status, cell_id, month);
+""",
+"""
+ALTER TABLE processing_jobs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0;
+""",
+"""
+CREATE TABLE spatial_cells(
+  grid_version TEXT NOT NULL, product_hash TEXT NOT NULL, cell_id TEXT NOT NULL,
+  cell_x INTEGER NOT NULL, cell_y INTEGER NOT NULL,
+  PRIMARY KEY(grid_version, product_hash, cell_id));
+CREATE INDEX spatial_cells_lookup ON spatial_cells(grid_version, product_hash, cell_x, cell_y);
+""",
+]
+
+def now() -> str: return dt.datetime.now(dt.timezone.utc).isoformat(timespec="microseconds")
+def hash_json(o) -> str: return hashlib.sha256(json.dumps(o, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+class DB:
+    def __init__(self, path):
+        self.path = str(path); self.migrate()
+    def conn(self):
+        c = sqlite3.connect(self.path, timeout=30); c.row_factory = sqlite3.Row
+        c.execute("PRAGMA foreign_keys=ON"); c.execute("PRAGMA journal_mode=WAL"); return c
+    @contextmanager
+    def tx(self):
+        c = self.conn()
+        try: c.execute("BEGIN IMMEDIATE"); yield c; c.commit()
+        except BaseException: c.rollback(); raise
+        finally: c.close()
+    def q(self, sql, args=()):
+        c = self.conn()
+        try: return [dict(r) for r in c.execute(sql, args).fetchall()]
+        finally: c.close()
+    def migrate(self):
+        c = self.conn()
+        try:
+            v = c.execute("PRAGMA user_version").fetchone()[0]
+            if v > len(MIGRATIONS): raise RuntimeError(f"database schema v{v} is newer than this software")
+            for i in range(v, len(MIGRATIONS)): c.executescript("BEGIN;" + MIGRATIONS[i] + f"PRAGMA user_version={i+1};COMMIT;")
+            if v < 5:
+                for row in c.execute("SELECT DISTINCT grid_version,product_hash,cell_id FROM cell_products").fetchall():
+                    try:
+                        _, cell_x, cell_y = row["cell_id"].rsplit("_", 2)
+                        c.execute("INSERT OR IGNORE INTO spatial_cells VALUES(?,?,?,?,?)",
+                                  (row["grid_version"], row["product_hash"], row["cell_id"], int(cell_x), int(cell_y)))
+                    except (ValueError, AttributeError):
+                        continue
+        finally: c.close()
+
+    # ---- store months
+    def get_month(self, label):
+        r = self.q("SELECT * FROM store_months WHERE month=?", (label,)); return r[0] if r else None
+    def put_month(self, label, status, scene_ids, n_days, valid_fraction, seconds, warnings, partial_period=False):
+        with self.tx() as c:
+            c.execute("INSERT OR REPLACE INTO store_months VALUES(?,?,?,?,?,?,?,?,?,?)",
+                      (label, status, json.dumps(scene_ids), len(scene_ids), n_days, valid_fraction, seconds, json.dumps(warnings), now(), int(partial_period)))
+    def list_months(self): return self.q("SELECT * FROM store_months ORDER BY month")
+    def log_scenes(self, scenes):
+        with self.tx() as c:
+            for s in scenes:
+                c.execute("INSERT OR IGNORE INTO scene_log VALUES(?,?,?,?,?,?,?)", (s.id, s.datetime.isoformat(), s.red, s.nir, s.scl, s.baseline, now()))
+    def month_signature(self, first, last):
+        """Changes whenever any month in the range is re-processed, gains/loses scenes or changes status."""
+        rows = self.q("SELECT month,status,scene_ids,processed_at FROM store_months WHERE month BETWEEN ? AND ? ORDER BY month", (first, last))
+        return hash_json([[r["month"], r["status"], r["scene_ids"], r["processed_at"]] for r in rows])
+
+    # ---- runs
+    def start_run(self, kind):
+        with self.tx() as c: return c.execute("INSERT INTO runs(kind,started,status) VALUES(?,?,'running')", (kind, now())).lastrowid
+    def finish_run(self, rid, status, summary):
+        with self.tx() as c: c.execute("UPDATE runs SET finished=?, status=?, summary=? WHERE id=?", (now(), status, json.dumps(summary), rid))
+    def update_run(self, rid, summary):
+        with self.tx() as c: c.execute("UPDATE runs SET summary=? WHERE id=?", (json.dumps({**summary, "updated": now()}), rid))
+    def interrupt_stale_runs(self):
+        with self.tx() as c: return c.execute("UPDATE runs SET status='interrupted', finished=? WHERE status='running'", (now(),)).rowcount
+    def last_run(self, kind=None):
+        r = self.q("SELECT * FROM runs " + ("WHERE kind=? " if kind else "") + "ORDER BY id DESC LIMIT 1", (kind,) if kind else ())
+        return r[0] if r else None
+
+    # ---- analyses
+    def create_analysis(self, aid, h, geometry, bbox, y0, y1, signature):
+        with self.tx() as c:
+            existing = c.execute("SELECT id FROM analyses WHERE hash=? AND signature=? AND status IN ('queued','running') ORDER BY rowid DESC LIMIT 1",
+                                 (h, signature)).fetchone()
+            if existing: return existing["id"]
+            c.execute("INSERT INTO analyses(id,hash,geometry,bbox,start_year,end_year,status,stage,created,signature) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                      (aid, h, json.dumps(geometry), json.dumps(bbox), y0, y1, "queued", "queued", now(), signature))
+            c.execute("INSERT INTO processing_jobs(id,kind,status,available_at,created,updated) VALUES(?,'analysis','queued',?,?,?)",
+                      (aid, now(), now(), now()))
+            return aid
+    def get_analysis(self, aid):
+        r = self.q("SELECT * FROM analyses WHERE id=?", (aid,)); return r[0] if r else None
+    def update_analysis(self, aid, **kw):
+        for k in ("progress", "export_progress"):
+            if k in kw and not isinstance(kw[k], str): kw[k] = json.dumps(kw[k])
+        with self.tx() as c: c.execute(f"UPDATE analyses SET {','.join(k+'=?' for k in kw)} WHERE id=?", (*kw.values(), aid))
+    def find_analysis(self, h, signature):
+        r = self.q("SELECT * FROM analyses WHERE hash=? AND signature=? AND status IN ('completed','queued','running') ORDER BY rowid DESC LIMIT 1", (h, signature)); return r[0] if r else None
+    def interrupt_stale_analyses(self):
+        """Recover abandoned jobs. The worker claims them transactionally after it restarts."""
+        with self.tx() as c:
+            stamp = now()
+            c.execute("UPDATE processing_jobs SET status='queued',locked_at=NULL,worker_id=NULL,available_at=?,updated=? WHERE status='running'", (stamp, stamp))
+            return c.execute("UPDATE analyses SET status='queued',stage='queued',error=NULL WHERE status='running'").rowcount
+
+    def enqueue_job(self, job_id, kind, max_attempts=4):
+        stamp = now()
+        with self.tx() as c:
+            c.execute("INSERT INTO processing_jobs(id,kind,status,max_attempts,available_at,created,updated) VALUES(?,?,'queued',?,?,?,?) "
+                      "ON CONFLICT(id) DO UPDATE SET status='queued',attempts=0,max_attempts=excluded.max_attempts,available_at=excluded.available_at,locked_at=NULL,worker_id=NULL,last_error=NULL,updated=excluded.updated "
+                      "WHERE processing_jobs.status!='running'", (job_id, kind, max_attempts, stamp, stamp, stamp))
+
+    def claim_job(self, worker_id, job_id=None):
+        stamp = now()
+        with self.tx() as c:
+            sql = "SELECT id,kind,attempts,max_attempts FROM processing_jobs WHERE status='queued' AND available_at<=?"
+            args = [stamp]
+            if job_id is not None: sql += " AND id=?"; args.append(job_id)
+            sql += " ORDER BY created LIMIT 1"
+            row = c.execute(sql, args).fetchone()
+            if not row: return None
+            changed = c.execute("UPDATE processing_jobs SET status='running',attempts=attempts+1,locked_at=?,worker_id=?,updated=? WHERE id=? AND status='queued'",
+                                (stamp, worker_id, stamp, row['id'])).rowcount
+            if changed == 0: return None
+            if row['kind'] == 'analysis': c.execute("UPDATE analyses SET status='running',stage='starting' WHERE id=?", (row['id'],))
+            elif row['kind'] == 'export': c.execute("UPDATE analyses SET export_status='running' WHERE id=?", (row['id'][:-2],))
+            return {**dict(row), 'attempts': row['attempts'] + 1}
+
+    def finish_job(self, job_id, success, error=None, retry_delay=0, retryable=True):
+        stamp = now()
+        with self.tx() as c:
+            row = c.execute("SELECT kind,attempts,max_attempts,cancel_requested FROM processing_jobs WHERE id=?", (job_id,)).fetchone()
+            if not row: return
+            cancelled = bool(row["cancel_requested"])
+            retry = not cancelled and not success and retryable and row['attempts'] < row['max_attempts']
+            state = 'cancelled' if cancelled else ('completed' if success else ('queued' if retry else 'failed'))
+            available = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=retry_delay)).isoformat(timespec='microseconds') if retry else stamp
+            c.execute("UPDATE processing_jobs SET status=?,available_at=?,locked_at=NULL,worker_id=NULL,last_error=?,updated=? WHERE id=?",
+                      (state, available, "Cancelled from terminal." if cancelled else error, stamp, job_id))
+            if row['kind'] == 'analysis':
+                status = 'interrupted' if cancelled else ('completed' if success else ('queued' if retry else 'failed'))
+                stage = 'cancelled' if cancelled else ('done' if success else ('retrying' if retry else 'failed'))
+                final_error = "Cancelled from terminal." if cancelled else error
+                c.execute("UPDATE analyses SET status=?,stage=?,error=?,finished=? WHERE id=?",
+                          (status, stage, final_error, stamp if (cancelled or not retry) else None, job_id))
+            elif row['kind'] == 'export':
+                status = 'failed' if cancelled else ('ready' if success else ('queued' if retry else 'failed'))
+                final_error = "Cancelled from terminal." if cancelled else error
+                c.execute("UPDATE analyses SET export_status=?,export_error=? WHERE id=?", (status, final_error, job_id[:-2]))
+
+    def job(self, job_id):
+        rows = self.q("SELECT * FROM processing_jobs WHERE id=?", (job_id,)); return rows[0] if rows else None
+
+    def list_jobs(self, statuses=None):
+        sql = "SELECT id,kind,status,attempts,max_attempts,created,updated,last_error,cancel_requested FROM processing_jobs"
+        args = ()
+        if statuses:
+            sql += " WHERE status IN (" + ",".join("?" for _ in statuses) + ")"
+            args = tuple(statuses)
+        return self.q(sql + " ORDER BY created,id", args)
+
+    def cancel_job(self, job_id):
+        stamp = now(); message = "Cancelled from terminal."
+        with self.tx() as c:
+            row = c.execute("SELECT id,kind,status FROM processing_jobs WHERE id=?", (job_id,)).fetchone()
+            if not row: return "not_found"
+            if row["status"] == "running":
+                c.execute("UPDATE processing_jobs SET cancel_requested=1,last_error=?,updated=? WHERE id=? AND status='running'",
+                          (message, stamp, job_id))
+                return "cancel_requested"
+            if row["status"] != "queued": return row["status"]
+            c.execute("UPDATE processing_jobs SET status='cancelled',locked_at=NULL,worker_id=NULL,last_error=?,updated=? WHERE id=? AND status='queued'",
+                      (message, stamp, job_id))
+            if row["kind"] == "analysis":
+                c.execute("UPDATE analyses SET status='interrupted',stage='cancelled',error=?,finished=? WHERE id=? AND status='queued'",
+                          (message, stamp, job_id))
+            elif row["kind"] == "export":
+                c.execute("UPDATE analyses SET export_status='failed',export_error=? WHERE id=? AND export_status='queued'",
+                          (message, job_id[:-2]))
+            return "cancelled"
+
+    def cancel_all_jobs(self):
+        stamp = now(); message = "Cancelled from terminal."
+        with self.tx() as c:
+            rows = c.execute("SELECT id,kind,status FROM processing_jobs WHERE status IN ('queued','running')").fetchall()
+            queued = [r for r in rows if r["status"] == "queued"]
+            running = [r for r in rows if r["status"] == "running"]
+            c.execute("UPDATE processing_jobs SET status='cancelled',locked_at=NULL,worker_id=NULL,last_error=?,updated=? WHERE status='queued'",
+                      (message, stamp))
+            c.execute("UPDATE processing_jobs SET cancel_requested=1,last_error=?,updated=? WHERE status='running'",
+                      (message, stamp))
+            for row in queued:
+                self._set_cancelled_analysis(c, row["kind"], row["id"], message, stamp)
+            return {"cancelled": len(queued), "requested": len(running)}
+
+    @staticmethod
+    def _set_cancelled_analysis(connection, kind, job_id, message, stamp):
+        if kind == "analysis":
+            connection.execute("UPDATE analyses SET status='interrupted',stage='cancelled',error=?,finished=? WHERE id=? AND status='queued'",
+                               (message, stamp, job_id))
+        elif kind == "export":
+            connection.execute("UPDATE analyses SET export_status='failed',export_error=? WHERE id=? AND export_status='queued'",
+                               (message, job_id[:-2]))
+
+    def cancellation_requested(self, job_id):
+        rows = self.q("SELECT cancel_requested FROM processing_jobs WHERE id=?", (job_id,))
+        return bool(rows and rows[0]["cancel_requested"])
+
+    def get_cell_product(self, grid_version, cell_id, month, product_hash):
+        rows = self.q("SELECT * FROM cell_products WHERE grid_version=? AND cell_id=? AND month=? AND product_hash=?",
+                      (grid_version, cell_id, month, product_hash))
+        return rows[0] if rows else None
+
+    def put_cell_product(self, grid_version, cell_id, month, product_hash, status, storage_path,
+                         covered_pixels, valid_pixels, scene_ids, warnings, seconds):
+        try:
+            _, cell_x, cell_y = cell_id.rsplit("_", 2)
+            cell_x, cell_y = int(cell_x), int(cell_y)
+        except (ValueError, AttributeError):
+            cell_x = cell_y = None
+        with self.tx() as c:
+            c.execute("INSERT INTO cell_products VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
+                      "ON CONFLICT(grid_version,cell_id,month,product_hash) DO UPDATE SET status=excluded.status,storage_path=excluded.storage_path,covered_pixels=excluded.covered_pixels,valid_pixels=excluded.valid_pixels,scene_ids=excluded.scene_ids,warnings=excluded.warnings,processed_at=excluded.processed_at,seconds=excluded.seconds",
+                      (grid_version, cell_id, month, product_hash, status, str(storage_path), int(covered_pixels), valid_pixels,
+                       json.dumps(scene_ids), json.dumps(warnings), now(), seconds))
+            if cell_x is not None:
+                c.execute("INSERT OR IGNORE INTO spatial_cells VALUES(?,?,?,?,?)",
+                          (grid_version, product_hash, cell_id, cell_x, cell_y))
+
+    def cached_cells_in_window(self, grid_version, product_hash, month, x0, x1, y0, y1):
+        """Return cached cell coordinates intersecting a grid window via the spatial index."""
+        return self.q("SELECT DISTINCT s.cell_id,s.cell_x,s.cell_y FROM spatial_cells s "
+                      "JOIN cell_products p USING(grid_version,product_hash,cell_id) "
+                      "WHERE s.grid_version=? AND s.product_hash=? AND s.cell_x BETWEEN ? AND ? "
+                      "AND s.cell_y BETWEEN ? AND ? AND p.month=? ORDER BY s.cell_y,s.cell_x",
+                      (grid_version, product_hash, x0, x1, y0, y1, month))
+
+    def list_cell_products(self, product_hash=None):
+        sql = "SELECT * FROM cell_products"; args = ()
+        if product_hash is not None: sql += " WHERE product_hash=?"; args = (product_hash,)
+        return self.q(sql + " ORDER BY month,cell_id", args)
+
+    def cell_coverage_years(self, grid_version, product_hash=None):
+        """One row per cached cell/year with valid pixels, optionally across product versions."""
+        sql = (
+            "SELECT cell_id, CAST(substr(month,1,4) AS INTEGER) AS year, COUNT(DISTINCT month) AS months "
+            "FROM cell_products WHERE grid_version=? "
+        )
+        args = [grid_version]
+        if product_hash is not None:
+            sql += "AND product_hash=? "
+            args.append(product_hash)
+        sql += ("AND status IN ('valid','partial') AND COALESCE(valid_pixels,0)>0 "
+                "GROUP BY cell_id, substr(month,1,4) ORDER BY cell_id, year")
+        return self.q(sql, tuple(args))
+
+    def cell_product_versions(self, grid_version, cell_ids, first_month, last_month, product_hash):
+        results = []
+        for offset in range(0, len(cell_ids), 400):
+            batch = cell_ids[offset:offset+400]
+            if not batch: continue
+            marks = ",".join("?" for _ in batch)
+            results.extend(self.q(f"SELECT cell_id,month,status,covered_pixels,processed_at FROM cell_products "
+                f"WHERE grid_version=? AND product_hash=? AND cell_id IN ({marks}) AND month BETWEEN ? AND ? ORDER BY month,cell_id",
+                (grid_version, product_hash, *batch, first_month, last_month)))
+        return results
+
+    def recover_abandoned_jobs(self):
+        stamp = now()
+        with self.tx() as c:
+            cancelled = c.execute("SELECT id,kind FROM processing_jobs WHERE status='running' AND cancel_requested=1").fetchall()
+            c.execute("UPDATE processing_jobs SET status='cancelled',locked_at=NULL,worker_id=NULL,last_error='Cancelled from terminal.',updated=? WHERE status='running' AND cancel_requested=1", (stamp,))
+            for row in cancelled:
+                if row["kind"] == "analysis":
+                    c.execute("UPDATE analyses SET status='interrupted',stage='cancelled',error='Cancelled from terminal.',finished=? WHERE id=? AND status='running'", (stamp, row["id"]))
+                elif row["kind"] == "export":
+                    c.execute("UPDATE analyses SET export_status='failed',export_error='Cancelled from terminal.' WHERE id=? AND export_status='running'", (row["id"][:-2],))
+            c.execute("UPDATE processing_jobs SET status='queued',locked_at=NULL,worker_id=NULL,available_at=?,updated=? WHERE status='running' AND cancel_requested=0", (stamp, stamp))
+            c.execute("UPDATE analyses SET status='queued',stage='queued',error=NULL WHERE status='running' AND id IN (SELECT id FROM processing_jobs WHERE status='queued' AND kind='analysis')")
+            c.execute("UPDATE analyses SET export_status='queued',export_error=NULL WHERE export_status='running' AND id IN (SELECT substr(id,1,length(id)-2) FROM processing_jobs WHERE status='queued' AND kind='export')")
