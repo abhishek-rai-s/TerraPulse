@@ -15,16 +15,15 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from . import __version__
 from . import aoi_io
-from .boundaries import BoundaryDataError, load_layers
+from .boundary_tiles import BoundaryTilesNotBuiltError, active_manifest, archive_path
 from .climatology import OpenMeteoClimateService, OpenMeteoService, SOIL_MOISTURE_VARIABLES
 from .climate_config import OpenMeteoConfig
-from .analysis import AnalysisService, AnalysisError, HAVE, prepare, normalize_aoi, render_layer, layer_catalog
+from .analysis import AnalysisService, AnalysisError, HAVE, prepare, normalize_aoi, render_layer, layer_catalog, supported_aoi
 from .cli import setup_logging
 from .db import DB
-from .fetch import current_label, last_complete_label
+from .dates import last_complete_label, months_between
 from .runtime import analysis_runtime
 from .settings import Settings, load
-from .store import RegionStore, StoreError, StoreMismatch, months_between
 
 log = logging.getLogger("terrapulse.api")
 _GEOCODE_LOCK = threading.Lock()
@@ -74,7 +73,7 @@ def geocode_places(query: str, bounds: tuple[float, float, float, float]) -> lis
         return results
 
 class GeomIn(BaseModel): geometry: dict
-class AnalysisIn(BaseModel): geometry: dict; start_year: int; end_year: int
+class AnalysisIn(BaseModel): geometry: dict; start_year: int; end_year: int; product: str = "vegetation"
 class ClimateIn(BaseModel): geometry: dict; start_date: str; end_date: str; selected_month: str | None = None
 
 def err(http_status, code, msg, **extra): raise HTTPException(http_status, {"code": code, "message": msg, **extra})
@@ -87,20 +86,14 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
             key, separator, value = line.strip().partition("=")
             if separator and key.strip() in ("OPEN_METEO_API_KEY", "OPEN_METEO_API_BASE_URL"):
                 os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
-    db = DB(S.db_path); store_problem = None
-    try: grid, store, runtime_mode = analysis_runtime(S, db)
-    except (StoreError, StoreMismatch) as exc:
-        if S.cache.mode != "legacy": raise
-        from .grid import build_grid
-        grid, store, runtime_mode = build_grid(S), None, "empty"
-        store_problem = ("No data has been downloaded yet. Run scripts\\bootstrap.ps1 once (it can be resumed if interrupted)."
-                         if isinstance(exc, StoreError) else str(exc))
-    svc = AnalysisService(S, db, grid, store, today) if store else None
+    db = DB(S.db_path)
+    grid, store, _ = analysis_runtime(S, db)
+    svc = AnalysisService(S, db, grid, store, today)
     climatology = None
     climate_config = S.raw.get("climatology", {})
     try:
         provider_config = OpenMeteoConfig.from_settings(climate_config)
-        climate_bounds = S.india_bounds_lonlat if S.cache.mode == "sparse" else S.bounds_lonlat
+        climate_bounds = S.india_bounds_lonlat
         precipitation = OpenMeteoService(S.db_path, S.data_dir, climate_bounds, provider_config,
             S.limits.max_aoi_km2, model=provider_config.precipitation_model,
             variables=("precipitation_sum",), grid_spacing_degrees=provider_config.precipitation_grid_spacing_degrees)
@@ -117,32 +110,38 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
     app.state.S, app.state.db, app.state.svc, app.state.climatology = S, db, svc, climatology
 
     def need_store():
-        if not svc: err(503, "no_data", store_problem or "No data store")
+        if not svc: err(503, "no_data", "The analysis store is unavailable")
     def analysis_or_404(aid):
         r = db.get_analysis(aid)
         if not r: err(404, "not_found", "No such analysis")
         return r
 
     def store_status():
-        months = db.list_months(); st = {m["month"]: m["status"] for m in months}
-        last = current_label(today) if S.update.include_current_month else last_complete_label(today)
-        expected = months_between(f"{S.data_source.start_year}-01", last); done = [m for m in expected if st.get(m) in HAVE + ("no_imagery",)]
+        cell_products = db.list_cell_products(S.store_hash)
+        statuses = {}
+        for product in cell_products:
+            statuses.setdefault(product["month"], set()).add(product["status"])
+        last = last_complete_label(today)
+        expected = months_between(f"{S.data_source.start_year}-01", last)
+        available_months = [month for month in expected
+                            if month in statuses and statuses[month] & set(HAVE + ("no_imagery",))]
         by_year = {}
-        for m in expected: by_year.setdefault(int(m[:4]), {"done": 0, "expected": 0})["expected"] += 1
-        for m in done: by_year[int(m[:4])]["done"] += 1
-        run = db.last_run(); active = None
-        if run and run["status"] == "running":
-            sm = json.loads(run["summary"]) if run["summary"] else {}
-            upd = sm.get("updated") or run["started"]
-            if (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(upd)).total_seconds() < 1800: active = {"kind": run["kind"], **sm}
-        ups = db.last_run("update"); processed = max((m["processed_at"] for m in months), default=None)
-        cell_products = db.list_cell_products(S.store_hash) if S.cache.mode == "sparse" else []
-        return {"ready": svc is not None and (S.cache.mode == "sparse" or bool(done)), "mode": S.cache.mode,
+        for month in expected: by_year.setdefault(int(month[:4]), {"done": 0, "expected": 0})["expected"] += 1
+        for month in available_months: by_year[int(month[:4])]["done"] += 1
+        jobs = db.list_jobs()
+        active = next(({"kind": job["kind"], "done": 0, "total": 0}
+                       for job in reversed(jobs) if job["status"] == "running"), None)
+        latest_job = jobs[-1] if jobs else None
+        processed = max((product["processed_at"] for product in cell_products), default=None)
+        failed_months = sorted(month for month, states in statuses.items() if "failed" in states)
+        return {"ready": svc is not None, "mode": "sparse",
                 "cached_cells": len({r["cell_id"] for r in cell_products}), "cached_cell_months": len(cell_products),
-                "problem": store_problem, "months_done": len(done), "months_expected": len(expected), "by_year": by_year,
-                "years_available": sorted({int(m[:4]) for m in done}), "last_processed_at": processed, "latest_month": done[-1] if done else None,
-                "active_run": active, "last_run": {k: run[k] for k in ("kind", "status", "finished")} if run else None,
-                "last_update": {k: ups[k] for k in ("status", "finished")} if ups else None, "failed_months": [m for m, s in st.items() if s == "failed"]}
+                "problem": None, "months_done": len(available_months), "months_expected": len(expected), "by_year": by_year,
+                "years_available": sorted({int(m[:4]) for m in available_months}), "last_processed_at": processed,
+                "latest_month": max(available_months, default=None), "active_run": active,
+                "last_run": ({"kind": latest_job["kind"], "status": latest_job["status"],
+                              "finished": latest_job["updated"]} if latest_job else None),
+                "last_update": None, "failed_months": failed_months}
 
     @app.get("/api/health")
     def health():
@@ -152,8 +151,6 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
 
     @app.get("/api/health/gee")
     def gee_healthcheck():
-        if S.data_source.provider != "gee":
-            return {"configured": False, "available": None, "provider": S.data_source.provider}
         try:
             from .gee import gee_health
             return gee_health(S)
@@ -175,8 +172,6 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
         north: float = Query(ge=-90, le=90),
     ):
         """Return cached 1 km cells for the visible map bounds, colored by available years."""
-        if S.cache.mode != "sparse":
-            return {"type": "FeatureCollection", "features": [], "years": [], "message": "Coverage overlay requires sparse cell caching."}
         if west >= east or south >= north:
             err(422, "invalid_bounds", "Map bounds must have west < east and south < north")
         from pyproj import Transformer
@@ -186,9 +181,8 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
         ox, oy = S.grid.origin_m; size = float(S.grid.cell_size_m)
         min_x = math.floor((bounds[0] - ox) / size); max_x = math.floor((bounds[2] - ox) / size)
         min_y = math.floor((bounds[1] - oy) / size); max_y = math.floor((bounds[3] - oy) / size)
-        # Coverage describes data physically present for this grid, including
-        # earlier product hashes that remain in the local cache.
-        cached = db.cell_coverage_years(S.grid.version)
+        # Vegetation coverage includes older vegetation source hashes, not water products.
+        cached = db.cell_coverage_years(S.grid.version, product="vegetation")
         by_cell = {}
         for row in cached:
             try:
@@ -251,18 +245,28 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
 
     @app.get("/api/datasets")
     def datasets():
-        collection = (S.data_source.gee_collection if S.data_source.provider == "gee" else S.data_source.collection)
-        display_name = collection.replace("-", " ").replace("_", " ").title().replace("Sentinel 2", "Sentinel-2")
+        collection = S.data_source.gee_collection
+        display_name = ("Sentinel-2 L2A" if collection == "COPERNICUS/S2_SR_HARMONIZED"
+                        else collection.replace("-", " ").replace("_", " ").title())
         def acquired_at(value):
             parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
             return parsed.replace(tzinfo=dt.timezone.utc) if parsed.tzinfo is None else parsed
         acquired = db.q("SELECT acquired FROM scene_log")
         latest = max((acquired_at(row["acquired"]) for row in acquired), default=None)
+        water_products = db.list_cell_products(svc.water_store.product_hash) if svc else []
+        latest_water_month = max(
+            (row["month"] for row in water_products if row["status"] in HAVE and (row["valid_pixels"] or 0) > 0),
+            default=None,
+        )
         climate_status = climatology.status() if climatology else {}
         return {"datasets": [{
             "id": collection,
             "name": display_name,
             "latest_data": latest.date().isoformat() if latest else None,
+        }, {
+            "id": "GOOGLE/DYNAMICWORLD/V1",
+            "name": "Dynamic World V1 water metrics",
+            "latest_data": f"{latest_water_month}-01" if latest_water_month else None,
         }, {
             "id": "open-meteo-era5-precipitation",
             "name": "ERA5 precipitation (Open-Meteo)",
@@ -305,23 +309,31 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
         query = " ".join(q.split())
         if len(query) < 2:
             err(422, "invalid_query", "Enter at least 2 characters to search")
-        return {"results": geocode_places(query, S.india_bounds_lonlat if S.cache.mode == "sparse" else S.bounds_lonlat)}
+        return {"results": geocode_places(query, S.india_bounds_lonlat)}
 
-    @app.get("/api/boundaries")
-    def boundaries(
-        west: float = Query(ge=-180, le=180),
-        south: float = Query(ge=-90, le=90),
-        east: float = Query(ge=-180, le=180),
-        north: float = Query(ge=-90, le=90),
-        zoom: int = Query(ge=1, le=20),
-    ):
-        if west >= east or south >= north:
-            err(422, "invalid_bounds", "Map bounds must have west < east and south < north")
+    @app.get("/api/boundaries/tiles/manifest")
+    def boundary_tiles_manifest(response: Response):
         try:
-            return {"layers": load_layers(S.data_dir, (west, south, east, north), zoom)}
-        except BoundaryDataError as exc:
-            log.error("Administrative boundary data unavailable: %s", exc)
-            err(503, "boundaries_unavailable", str(exc))
+            manifest = active_manifest(S.data_dir)
+        except BoundaryTilesNotBuiltError:
+            err(404, "boundary_tiles_not_built", "Optimized administrative boundary tiles have not been generated.")
+        except FileNotFoundError as exc:
+            log.error("Administrative boundary archive unavailable: %s", exc)
+            err(503, "boundary_tiles_unavailable", "The active administrative boundary archive is missing or unavailable.")
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            log.error("Administrative boundary manifest unavailable: %s", exc)
+            err(503, "boundary_tiles_unavailable", "The administrative boundary manifest is invalid or unavailable.")
+        response.headers["Cache-Control"] = "no-cache"
+        return manifest
+
+    @app.get("/api/boundaries/tiles/{version}.pmtiles")
+    def boundary_tiles_archive(version: str):
+        try:
+            path = archive_path(S.data_dir, version)
+        except FileNotFoundError:
+            err(404, "boundary_tiles_not_found", "No administrative boundary archive exists for this version.")
+        return FileResponse(path, media_type="application/vnd.pmtiles",
+                            headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
     # ---------------------------------------------------------------- AOI
     @app.post("/api/aoi/validate")
@@ -345,12 +357,68 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
         return aoi_validate(GeomIn(geometry=mapping(g)))
 
     # ---------------------------------------------------------------- analyses
-    @app.post("/api/analyses", status_code=202)
-    def create_analysis(body: AnalysisIn):
+    def submit_analysis(body: AnalysisIn, product: str):
         need_store()
-        try: aid, reused = svc.submit(body.geometry, body.start_year, body.end_year)
+        try: aid, reused = svc.submit(body.geometry, body.start_year, body.end_year, product)
         except AnalysisError as e: err(422, "invalid_request", str(e))
         return {"id": aid, "reused": reused}
+
+    @app.post("/api/analyses", status_code=202)
+    def create_analysis(body: AnalysisIn):
+        return submit_analysis(body, body.product)
+
+    @app.post("/api/water/analyses", status_code=202)
+    def create_water_analysis(body: AnalysisIn):
+        return submit_analysis(body, "water")
+
+    @app.post("/api/water/cache")
+    def water_cache_availability(body: AnalysisIn):
+        need_store()
+        if body.start_year < S.water.start_year or body.end_year > (today or dt.date.today()).year:
+            err(422, "invalid_request", "Water cache request years are outside supported dates")
+        if body.start_year > body.end_year:
+            err(422, "invalid_request", "The start year is after the end year")
+        from .spatial_cache import SpatialCacheError
+        try:
+            geometry, _, _ = normalize_aoi(body.geometry)
+            prepare(S, grid, geometry)
+            geometry = mapping(supported_aoi(S, grid, geometry))
+            from .spatial_cache import labels_for_years
+            labels = labels_for_years(body.start_year, body.end_year, today)
+            cells = svc.water_store.request_cells(geometry)
+            cell_ids = sorted({grid.cell_id(ix, iy) for ix, iy, _, _ in cells})
+            products = db.cell_product_versions(
+                S.grid.version, cell_ids, labels[0], labels[-1], svc.water_store.product_hash
+            ) if labels else []
+        except (AnalysisError, ValueError, SpatialCacheError) as exc:
+            err(422, "invalid_request", str(exc))
+        indexed = {(item["cell_id"], item["month"]): item for item in products}
+        total = len(cell_ids) * len(labels)
+        missing = []
+        unavailable = []
+        for cell_id in cell_ids:
+            for month in labels:
+                item = indexed.get((cell_id, month))
+                complete = bool(
+                    item
+                    and int(item["covered_pixels"] or 0) >= int((S.grid.cell_size_m / S.grid.pixel_size) ** 2)
+                    and item["status"] in ("valid", "partial", "all_invalid")
+                )
+                if not complete:
+                    missing.append({"cell_id": cell_id, "month": month})
+                    if item and item["status"] == "no_imagery":
+                        unavailable.append({"cell_id": cell_id, "month": month})
+        return {
+            "grid_version": S.grid.version,
+            "source_collection": "GOOGLE/DYNAMICWORLD/V1",
+            "source_processing_version": "dynamic_world_monthly_metrics_v1",
+            "requested_months": labels,
+            "requested_cells": len(cell_ids),
+            "requested_cell_months": total,
+            "complete_cell_months": total - len(missing),
+            "missing_cell_months": missing,
+            "unavailable_cell_months": unavailable,
+        }
 
     @app.post("/api/jobs/cancel-all")
     def cancel_all_jobs():
@@ -358,7 +426,7 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
         return db.cancel_all_jobs()
 
     def public(r):
-        out = {k: r[k] for k in ("id", "status", "stage", "error", "start_year", "end_year", "created", "finished")}
+        out = {k: r[k] for k in ("id", "status", "stage", "error", "start_year", "end_year", "created", "finished", "product")}
         out["progress"] = json.loads(r["progress"]) if r["progress"] else None
         out["export"] = {"status": r["export_status"], "progress": json.loads(r["export_progress"]) if r["export_progress"] else None, "error": r["export_error"]}
         out["aoi"] = json.loads(r["geometry"]); out["bbox"] = json.loads(r["bbox"]); return out
@@ -377,12 +445,27 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
 
     @app.get("/api/analyses/{aid}/layers")
     def layers(aid: str):
-        need_store(); r = analysis_or_404(aid); return layer_catalog(S, db, r["start_year"], r["end_year"], today)
+        need_store(); r = analysis_or_404(aid)
+        result_path = S.analyses_dir / aid / "result.json"
+        if not result_path.exists(): err(409, "not_ready", "The analysis results are not ready")
+        result = json.loads(result_path.read_text())
+        if r.get("product", "vegetation") == "water":
+            from .water import water_layer_catalog
+            return water_layer_catalog(result)
+        return layer_catalog(S, result, today)
 
     @app.get("/api/analyses/{aid}/preview")
     def preview(aid: str, layer: str):
         need_store(); r = analysis_or_404(aid)
-        try: png, b, lg = render_layer(S, db, store, ctx_of(r), layer, today)
+        result_path = S.analyses_dir / aid / "result.json"
+        if not result_path.exists(): err(409, "not_ready", "The analysis results are not ready")
+        statuses = {month["month"]: month["status"] for month in json.loads(result_path.read_text())["monthly"]}
+        try:
+            if r.get("product", "vegetation") == "water":
+                from .water import water_layer_image
+                png, b, lg = water_layer_image(S, svc.water_store, ctx_of(r), layer, statuses)
+            else:
+                png, b, lg = render_layer(S, store, ctx_of(r), layer, statuses, today)
         except (AnalysisError, KeyError, ValueError) as e: err(404, "layer_not_found", str(e))
         return Response(png, media_type="image/png", headers={"X-Bounds": json.dumps(b), "X-Legend": json.dumps(lg), "Cache-Control": "private, max-age=120"})
 

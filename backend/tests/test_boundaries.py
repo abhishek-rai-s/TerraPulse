@@ -7,7 +7,7 @@ from shapely import wkb
 from shapely.geometry import box, mapping, shape
 
 from terrapulse.api import create_app
-from terrapulse.boundaries import FILES, iter_features, load_layers
+from terrapulse.boundaries import iter_features
 from helpers import make_settings
 
 
@@ -45,58 +45,77 @@ def test_iter_features_reads_geopackage_feature_table(tmp_path):
     assert shape(result[0]["geometry"]).equals(shape(feature["geometry"]))
 
 
-def test_load_layers_filters_to_viewport_and_includes_levels_by_zoom(tmp_path):
-    shapefiles = tmp_path / "Shapefiles"
-    shapefiles.mkdir()
-    inside = _feature(box(74, 23, 75, 24))
-    outside = _feature(box(80, 30, 81, 31))
-    for filename in FILES.values():
-        _write_collection(shapefiles, filename, [inside, outside])
-
-    layers = load_layers(tmp_path, (73.5, 22.5, 75.5, 24.5), 11)
-
-    assert [layer["id"] for layer in layers] == ["states", "districts", "subdistricts", "villages"]
-    assert all(len(layer["features"]["features"]) == 1 for layer in layers)
-    assert layers[0]["features"]["features"][0]["properties"] == {}
-
-    assert [layer["id"] for layer in load_layers(tmp_path, (73.5, 22.5, 75.5, 24.5), 8)] == [
-        "states", "districts", "subdistricts",
-    ]
-
-
-def test_spatial_index_rebuilds_when_source_file_changes(tmp_path):
-    shapefiles = tmp_path / "Shapefiles"
-    shapefiles.mkdir()
-    for level, filename in FILES.items():
-        features = [_feature(box(74, 23, 75, 24))] if level == "states" else []
-        _write_collection(shapefiles, filename, features)
-
-    before = load_layers(tmp_path, (73.5, 22.5, 75.5, 24.5), 4)
-    _write_collection(shapefiles, FILES["states"], [
-        _feature(box(74, 23, 75, 24)),
-        _feature(box(74.2, 23.2, 74.4, 23.4)),
-    ])
-    after = load_layers(tmp_path, (73.5, 22.5, 75.5, 24.5), 4)
-
-    assert len(before[0]["features"]["features"]) == 1
-    assert len(after[0]["features"]["features"]) == 2
-
-
-def test_boundaries_api_serves_local_layers_and_validates_bounds(tmp_path):
+def test_boundary_tile_manifest_and_archive_support_range_requests(tmp_path):
     settings = make_settings(tmp_path)
-    shapefiles = settings.data_dir / "Shapefiles"
-    shapefiles.mkdir()
-    for filename in FILES.values():
-        _write_collection(shapefiles, filename, [_feature(box(74, 23, 75, 24))])
+    boundary_dir = settings.data_dir / "boundaries"
+    tile_dir = boundary_dir / "tiles"
+    tile_dir.mkdir(parents=True)
+    version = "india-admin-0123456789abcdef"
+    archive = b"pmtiles archive bytes"
+    (tile_dir / f"{version}.pmtiles").write_bytes(archive)
+    (boundary_dir / "manifest.json").write_text(json.dumps({
+        "version": version,
+        "archive": f"{version}.pmtiles",
+        "layers": [{
+            "id": "states",
+            "min_zoom": 4,
+            "max_zoom": 9,
+            "fields": ["pc11_state_id", "state_name"],
+            "key_fields": ["pc11_state_id"],
+        }],
+    }), encoding="utf-8")
     client = TestClient(create_app(settings))
 
-    response = client.get("/api/boundaries", params={
-        "west": 73.5, "south": 22.5, "east": 75.5, "north": 24.5, "zoom": 11,
-    })
-    assert response.status_code == 200
-    assert [layer["id"] for layer in response.json()["layers"]] == [
-        "states", "districts", "subdistricts", "villages",
-    ]
-    assert client.get("/api/boundaries", params={
-        "west": 75, "south": 22.5, "east": 73.5, "north": 24.5, "zoom": 8,
-    }).status_code == 422
+    manifest_response = client.get("/api/boundaries/tiles/manifest")
+    assert manifest_response.status_code == 200
+    assert manifest_response.headers["cache-control"] == "no-cache"
+    assert manifest_response.json()["url"] == f"/api/boundaries/tiles/{version}.pmtiles"
+
+    range_response = client.get(
+        manifest_response.json()["url"],
+        headers={"Range": "bytes=0-5"},
+    )
+    assert range_response.status_code == 206
+    assert range_response.content == archive[:6]
+    assert range_response.headers["content-range"] == f"bytes 0-5/{len(archive)}"
+    assert range_response.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+
+def test_boundary_tile_api_rejects_missing_or_malformed_archives(tmp_path):
+    settings = make_settings(tmp_path)
+    client = TestClient(create_app(settings))
+
+    missing = client.get("/api/boundaries/tiles/manifest")
+    assert missing.status_code == 404
+    assert missing.json()["detail"]["code"] == "boundary_tiles_not_built"
+    assert client.get("/api/boundaries/tiles/../../secret.pmtiles").status_code == 404
+
+    boundary_dir = settings.data_dir / "boundaries"
+    tile_dir = boundary_dir / "tiles"
+    tile_dir.mkdir(parents=True)
+    version = "india-admin-0123456789abcdef"
+    (tile_dir / f"{version}.pmtiles").write_bytes(b"placeholder")
+    (boundary_dir / "manifest.json").write_text(json.dumps({
+        "version": version,
+        "archive": f"{version}.pmtiles",
+        "layers": [{"id": "../unsafe", "min_zoom": 0, "max_zoom": 2, "fields": [], "key_fields": []}],
+    }), encoding="utf-8")
+    malformed = client.get("/api/boundaries/tiles/manifest")
+    assert malformed.status_code == 503
+    assert malformed.json()["detail"]["code"] == "boundary_tiles_unavailable"
+
+    (boundary_dir / "manifest.json").write_text(json.dumps({
+        "version": version,
+        "archive": f"{version}.pmtiles",
+        "layers": [{
+            "id": "states",
+            "min_zoom": 4,
+            "max_zoom": 9,
+            "fields": ["pc11_state_id", "state_name"],
+            "key_fields": ["pc11_state_id"],
+        }],
+    }), encoding="utf-8")
+    (tile_dir / f"{version}.pmtiles").unlink()
+    missing_archive = client.get("/api/boundaries/tiles/manifest")
+    assert missing_archive.status_code == 503
+    assert missing_archive.json()["detail"]["code"] == "boundary_tiles_unavailable"

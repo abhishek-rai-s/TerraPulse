@@ -14,6 +14,12 @@ import rasterio
 from pyproj import CRS
 
 from .core import NODATA_I16
+from .water import (
+    COUNT_NODATA,
+    PROBABILITY_NODATA,
+    WATER_COLLECTION,
+    WATER_VARS,
+)
 
 
 class GEEError(RuntimeError):
@@ -56,6 +62,15 @@ class GEEScene:
         # Keep the shared scene catalogue compatible with the existing API schema.
         self.red, self.nir, self.scl = "B4", "B8", "SCL"
         self.baseline = "COPERNICUS/S2_SR_HARMONIZED"
+
+
+class DynamicWorldScene:
+    def __init__(self, asset_id, acquired):
+        self.id = asset_id
+        self.image_id = asset_id
+        self.datetime = acquired
+        self.red = self.nir = self.scl = ""
+        self.baseline = WATER_COLLECTION
 
 
 def discover_gee(S, bbox, start: dt.date, end: dt.date):
@@ -251,3 +266,188 @@ def gee_health(S):
                 "project": S.data_source.gee_project_id or os.getenv("GEE_PROJECT_ID")}
     except Exception as exc:
         raise GEEError(f"Earth Engine health check failed: {exc}") from exc
+
+
+def discover_dynamic_world(S, bbox, start: dt.date, end: dt.date):
+    """Discover Dynamic World images covering one cell-month; no cloud filter is needed."""
+    ee = _ee(S)
+    try:
+        w, s, e, n = bbox
+        collection = (ee.ImageCollection(WATER_COLLECTION)
+            .filterBounds(ee.Geometry.Rectangle([w, s, e, n], geodesic=False))
+            .filterDate(start.isoformat(), (end + dt.timedelta(days=1)).isoformat())
+            .sort("system:time_start")
+            .sort("system:id"))
+        asset_ids = collection.aggregate_array("system:id").getInfo()
+        acquired_times = collection.aggregate_array("system:time_start").getInfo()
+        if len(asset_ids) != len(acquired_times):
+            raise GEEError("Earth Engine returned mismatched Dynamic World IDs and acquisition times")
+        scenes = [
+            DynamicWorldScene(
+                str(asset_id),
+                dt.datetime.fromtimestamp(acquired_ms / 1000, dt.timezone.utc),
+            )
+            for asset_id, acquired_ms in zip(asset_ids, acquired_times)
+        ]
+        return sorted(scenes, key=lambda scene: (scene.datetime, scene.id)), []
+    except Exception as exc:
+        if isinstance(exc, GEEError):
+            raise
+        raise GEEError(f"Dynamic World scene discovery failed: {exc}") from exc
+
+
+def _dynamic_world_monthly_image(ee, scenes):
+    images = []
+    for scene in scenes:
+        image = ee.Image(scene.image_id)
+        probability = image.select("water").toFloat()
+        label = image.select("label")
+        valid = probability.mask().reduce(ee.Reducer.min()).And(
+            label.mask().reduce(ee.Reducer.min())
+        )
+        images.append(ee.Image.cat([
+            probability.updateMask(valid).rename("water_probability"),
+            label.eq(0).toFloat().updateMask(valid).rename("water_frequency"),
+            ee.Image.constant(1).toFloat().updateMask(valid).rename("valid_count"),
+        ]).set("system:time_start", scene.datetime.timestamp() * 1000))
+
+    observations = ee.ImageCollection.fromImages(images)
+    probability = observations.select("water_probability").mean().rename("water_probability")
+    count = observations.select("valid_count").count()
+    has_observations = count.gt(0)
+    frequency = observations.select("water_frequency").sum().updateMask(has_observations)
+    probability = probability.updateMask(has_observations)
+    count = count.updateMask(has_observations)
+    return ee.Image.cat([
+        probability.unmask(float(PROBABILITY_NODATA), False).toFloat().rename("water_probability"),
+        frequency.unmask(float(COUNT_NODATA), False).toFloat().rename("water_frequency"),
+        count.unmask(float(COUNT_NODATA), False).toFloat().rename("valid_count"),
+    ])
+
+
+def validate_dynamic_world_geotiff(path, grid, month_days):
+    """Validate the aligned three-band source product before cache ingestion."""
+    from .water import COUNT_NODATA, PROBABILITY_NODATA
+
+    try:
+        with rasterio.open(path) as src:
+            expected_bands = tuple(WATER_VARS)
+            if src.count != len(expected_bands):
+                raise GEEError(f"Expected {len(expected_bands)} Dynamic World bands, received {src.count}")
+            if any(description is not None for description in src.descriptions) and tuple(src.descriptions) != expected_bands:
+                raise GEEError(f"Unexpected Dynamic World band order/names: {src.descriptions}")
+            if src.width != grid.width or src.height != grid.height:
+                raise GEEError(f"Expected {grid.width}x{grid.height}, received {src.width}x{src.height}")
+            if src.crs is None or CRS.from_user_input(src.crs) != CRS.from_user_input(grid.crs):
+                raise GEEError(f"Expected CRS {grid.crs}, received {src.crs}")
+            if not np.allclose(tuple(src.transform), tuple(grid.transform), rtol=0, atol=1e-7):
+                raise GEEError(f"Dynamic World GeoTIFF is misaligned: {src.transform}")
+            if any(dtype not in ("int16", "int32", "uint16", "uint32", "float32", "float64")
+                   for dtype in src.dtypes):
+                raise GEEError(f"Unexpected Dynamic World data types: {src.dtypes}")
+            raw = src.read().astype(np.float64)
+        if not np.isfinite(raw).all():
+            raise GEEError("Dynamic World raster contains non-finite values")
+        probability, frequency, count = raw
+        prob_missing = probability == float(PROBABILITY_NODATA)
+        frequency_missing = frequency == float(COUNT_NODATA)
+        count_missing = count == float(COUNT_NODATA)
+        if not np.array_equal(prob_missing, frequency_missing) or not np.array_equal(prob_missing, count_missing):
+            raise GEEError("Dynamic World NoData masks do not agree across source metrics")
+        valid = ~count_missing
+        if np.any((probability[valid] < 0) | (probability[valid] > 1)):
+            raise GEEError("Water probability must be within [0, 1]")
+        if not np.equal(frequency[valid], np.rint(frequency[valid])).all():
+            raise GEEError("Water frequency must contain integer counts")
+        if not np.equal(count[valid], np.rint(count[valid])).all():
+            raise GEEError("Valid observation count must contain integer counts")
+        if np.any((count[valid] < 1) | (count[valid] > 65534)):
+            raise GEEError("Valid observation count is outside the monthly encoding range")
+        if np.any((frequency[valid] < 0) | (frequency[valid] > count[valid])):
+            raise GEEError("Water frequency exceeds valid observation count")
+        return {
+            "water_probability": probability.astype(np.float32),
+            "water_frequency": frequency.astype(np.uint16),
+            "valid_count": count.astype(np.uint16),
+        }
+    except GEEError:
+        raise
+    except Exception as exc:
+        raise GEEError(f"Could not validate Dynamic World monthly GeoTIFF: {exc}") from exc
+
+
+def read_month_dynamic_world(S, scenes, grid, retries=0):
+    """Download only three monthly source metrics for one aligned cell window."""
+    if not scenes:
+        raise GEEError("Cannot calculate a Dynamic World month without source images")
+    month = scenes[0].datetime.strftime("%Y-%m")
+    if any(scene.datetime.strftime("%Y-%m") != month for scene in scenes):
+        raise GEEError("A Dynamic World request cannot mix acquisition months")
+    ee = _ee(S)
+    try:
+        image = _dynamic_world_monthly_image(ee, scenes)
+        transform = grid.transform
+        params = {
+            "name": f"terrapulse_water_{month.replace('-', '')}_monthly_metrics",
+            "bands": list(WATER_VARS),
+            "crs": grid.crs,
+            "crs_transform": [transform.a, transform.b, transform.c, transform.d, transform.e, transform.f],
+            "dimensions": [grid.width, grid.height],
+            "format": "GEO_TIFF",
+        }
+        url = image.getDownloadURL(params)
+        payload = None
+        last_error = None
+        for attempt in range(max(1, int(retries) + 1)):
+            try:
+                with urllib.request.urlopen(url, timeout=120) as response:
+                    payload = response.read()
+                break
+            except Exception as exc:
+                last_error = exc
+                if attempt + 1 >= max(1, int(retries) + 1):
+                    raise
+        if payload is None:
+            raise last_error or GEEError("Earth Engine returned no Dynamic World raster")
+        if payload[:2] == b"PK":
+            import io
+            with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                tif_name = next((name for name in archive.namelist()
+                                 if name.lower().endswith((".tif", ".tiff"))), None)
+                if tif_name is None:
+                    raise GEEError("Earth Engine ZIP response contains no GeoTIFF")
+                payload = archive.read(tif_name)
+        staging = S.data_dir / "tmp"
+        staging.mkdir(parents=True, exist_ok=True)
+        stage_path = None
+        try:
+            with tempfile.NamedTemporaryFile(prefix="gee-water-", suffix=".tif",
+                                             dir=staging, delete=False) as stream:
+                stage_path = stream.name
+                stream.write(payload)
+            year, month_number = map(int, month.split("-"))
+            next_month = dt.date(year + (month_number == 12), month_number % 12 + 1, 1)
+            month_days = (next_month - dt.timedelta(days=1)).day
+            arrays = validate_dynamic_world_geotiff(stage_path, grid, month_days)
+        finally:
+            if stage_path:
+                try:
+                    os.unlink(stage_path)
+                except FileNotFoundError:
+                    pass
+        valid_fraction = float(np.count_nonzero(arrays["valid_count"] != COUNT_NODATA)
+                               / arrays["valid_count"].size)
+        entries = [{
+            "id": scene.id,
+            "date": scene.datetime.date().isoformat(),
+            "status": "ok" if valid_fraction else "all_invalid",
+            "footprint": 1.0,
+            "valid_fraction": round(valid_fraction, 4),
+            "provider": "gee",
+            "source_collection": WATER_COLLECTION,
+        } for scene in scenes]
+        return arrays, entries
+    except GEEError:
+        raise
+    except Exception as exc:
+        raise GEEError(f"Dynamic World monthly metric request failed for {month}: {exc}") from exc

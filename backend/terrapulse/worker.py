@@ -16,7 +16,6 @@ from .cli import setup_logging
 from .db import DB
 from .runtime import analysis_runtime
 from .settings import load
-from .store import RegionStore
 
 
 def main():

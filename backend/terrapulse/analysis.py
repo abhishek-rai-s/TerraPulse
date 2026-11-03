@@ -11,12 +11,13 @@ from shapely import set_precision
 from pyproj import Geod
 from . import __version__
 from .core import classify, from_i16, CLASS_VEG, CLASS_NODATA
-from .db import hash_json, now
-from .fetch import current_label
+from .db import hash_json
+from .dates import current_label
 from .render import ANNUAL_CATEGORY_ITEMS, annual_category_layer, class_layer, ndvi_layer, to_png_mercator
 
 log = logging.getLogger("terrapulse.analysis")
 HAVE = ("valid", "partial", "all_invalid")           # months whose arrays hold data
+VALID_DATA = ("valid", "partial")
 class AnalysisError(ValueError): pass
 class JobCancelled(RuntimeError): pass
 
@@ -79,15 +80,15 @@ def missing_data_reason(statuses, warnings=None, no_aoi_observations=False):
         for warning in warnings or []:
             if warning.get("reason") and warning["reason"] not in reasons:
                 reasons.append(warning["reason"])
-        return "; ".join(reasons[:2]) or "Imagery download or processing failed."
+        return "; ".join(reasons[:2]) or "Imagery retrieval or processing failed."
     if statuses and all(status == "no_imagery" for status in statuses):
         return "No imagery was published for this period."
     if statuses and all(status in ("no_imagery", "all_invalid") for status in statuses):
         return "No usable imagery: scenes were absent or all observations were cloud/quality masked."
     if statuses and all(status == "not_downloaded" for status in statuses):
-        return "Imagery has not been downloaded for this period."
+        return "Imagery has not been processed for this period."
     if "not_downloaded" in statuses:
-        return "Some imagery for this period has not been downloaded."
+        return "Some imagery for this period has not been processed."
     return "No valid imagery observations are available for this period."
 
 
@@ -147,10 +148,10 @@ def annual_categories_from_store(S, store, th, year, statuses, shape, ctx, today
     }, th)
 
 
-def compute(S, db, grid, store, aid, geometry, y0, y1, progress=lambda *a: None, today=None, statuses_override=None):
-    th, ctx = S.thresholds(), prepare(S, grid, geometry); months_db = {m["month"]: m for m in db.list_months()}
-    if statuses_override:
-        for label, status in statuses_override.items(): months_db[label] = {"month": label, "status": status, "warnings": "[]"}
+def compute(S, grid, store, geometry, y0, y1, progress=lambda *a: None, today=None, statuses=None):
+    th, ctx = S.thresholds(), prepare(S, grid, geometry)
+    months_db = {label: {"month": label, "status": status, "warnings": "[]"}
+                 for label, status in (statuses or {}).items()}
     all_months = [m for y in range(y0, y1 + 1) for m in year_months(y, today)]; total = len(all_months); n = 0
     if not any(months_db.get(m, {}).get("status") in HAVE + ("no_imagery",) for m in all_months):
         raise AnalysisError("No processed imagery is available for these years. Choose a period with completed months or retry when the data source is available.")
@@ -217,9 +218,19 @@ def compute(S, db, grid, store, aid, geometry, y0, y1, progress=lambda *a: None,
 
 
 def metadata_doc(S, db, store, row, result):
-    first, last = f"{result['years'][0]}-01", f"{result['years'][1]}-12"
-    months = [{k: (json.loads(m[k]) if k in ("scene_ids", "warnings") and m[k] else m[k]) for k in ("month", "status", "scene_ids", "n_days", "valid_fraction", "processed_at", "partial_period", "warnings")}
-              for m in db.list_months() if first <= m["month"] <= last]
+    products = {}
+    for product in db.list_cell_products(S.store_hash):
+        record = products.setdefault(product["month"], {"scene_ids": set(), "warnings": [], "processed_at": None})
+        record["scene_ids"].update(json.loads(product["scene_ids"] or "[]"))
+        record["warnings"].extend(json.loads(product["warnings"] or "[]"))
+        record["processed_at"] = max(record["processed_at"] or "", product["processed_at"] or "")
+    months = []
+    for month in result["monthly"]:
+        record = products.get(month["month"], {})
+        months.append({"month": month["month"], "status": month["status"],
+                       "scene_ids": sorted(record.get("scene_ids", ())),
+                       "warnings": record.get("warnings", []),
+                       "processed_at": record.get("processed_at")})
     return {"analysis": {"id": row["id"], "created": row["created"], "years": result["years"], "aoi": json.loads(row["geometry"]), "aoi_summary": result["aoi"]},
             "software": {"terrapulse": __version__}, "store": {"hash": S.store_hash, "crs": S.grid.crs, "pixel_size": S.grid.pixel_size, "attrs": dict(store.g.attrs)},
             "settings": S.raw, "stored_months": months,
@@ -234,33 +245,34 @@ def metadata_doc(S, db, store, row, result):
 
 
 # ---------------------------------------------------------------------------------------------- layers
-def layer_image(S, db, store, ctx, layer, today=None):
-    th = S.thresholds(); kind, _, arg = layer.partition(":"); months_db = {m["month"]: m["status"] for m in db.list_months()}
+def layer_image(S, store, ctx, layer, statuses, today=None):
+    th = S.thresholds(); kind, _, arg = layer.partition(":")
     shp = ctx.mask.shape
     def need(label):
-        if months_db.get(label) not in HAVE: raise AnalysisError(f"No data for {label}")
+        if statuses.get(label) not in VALID_DATA: raise AnalysisError(f"No data for {label}")
     if kind == "class": need(arg); cls, _, _, _, _ = month_arrays(store, th, arg, ctx); rgba, lg = class_layer(cls, f"Monthly Vegetation")
     #elif kind == "ndvi": need(arg); _, mx, _, _, _ = month_arrays(store, th, arg, ctx); rgba, lg = ndvi_layer(mx, f"Maximum NDVI {arg}")
     elif kind in ("season", "annual"):
         if kind == "season": y, name = arg.split("-"); months = [f"{y}-{m:02d}" for m in S.seasons[name]]
         else: y = arg; months = year_months(int(arg), today)
         if kind == "season":
-            acc = season_arrays(store, th, months, months_db, shp, ctx)
+            acc = season_arrays(store, th, months, statuses, shp, ctx)
             if not acc["valid_months"].any(): raise AnalysisError("No valid data in this period")
             rgba, lg = class_layer(season_class(acc, th), f"Seasonal Vegetation")
         else:
-            categories = annual_categories_from_store(S, store, th, y, months_db, shp, ctx, today)
+            categories = annual_categories_from_store(S, store, th, y, statuses, shp, ctx, today)
             if not np.any(categories != CLASS_NODATA): raise AnalysisError("No valid data in this period")
             rgba, lg = annual_category_layer(categories, f"Vegetation Intensity")
     else: raise AnalysisError(f"unknown layer '{layer}'")
     rgba[~ctx.mask] = 0; return rgba, lg
 
-def render_layer(S, db, store, ctx, layer, today=None):
-    rgba, lg = layer_image(S, db, store, ctx, layer, today); png, b = to_png_mercator(rgba, ctx.crs, ctx.transform); return png, b, lg
+def render_layer(S, store, ctx, layer, statuses, today=None):
+    rgba, lg = layer_image(S, store, ctx, layer, statuses, today); png, b = to_png_mercator(rgba, ctx.crs, ctx.transform); return png, b, lg
 
-def layer_catalog(S, db, y0, y1, today=None):
-    st = {m["month"]: m["status"] for m in db.list_months()}
-    months = [m for y in range(y0, y1 + 1) for m in year_months(y, today) if st.get(m) in HAVE]
+def layer_catalog(S, result, today=None):
+    st = {m["month"]: m["status"] for m in result["monthly"]}
+    y0, y1 = result["years"]
+    months = [m for y in range(y0, y1 + 1) for m in year_months(y, today) if st.get(m) in VALID_DATA]
     years = sorted({int(m[:4]) for m in months}); return {"months": months, "years": years, "seasons": [f"{y}-{s}" for y in years for s in S.seasons]}
 
 
@@ -279,13 +291,14 @@ def csv_text(rows):
 
 def build_export(S, db, store, grid, aid, progress=lambda *a: None, today=None):
     row = db.get_analysis(aid); out = S.analyses_dir / aid; result = json.loads((out / "result.json").read_text())
-    ctx = prepare(S, grid, json.loads(row["geometry"])); th = S.thresholds(); y0, y1 = result["years"]; st = {m["month"]: m["status"] for m in db.list_months()}
+    ctx = prepare(S, grid, json.loads(row["geometry"])); th = S.thresholds(); y0, y1 = result["years"]
+    st = {m["month"]: m["status"] for m in result["monthly"]}
     work = out / "bundle"; shutil.rmtree(work, ignore_errors=True); (work / "rasters").mkdir(parents=True)
     (work / "monthly.csv").write_text(csv_text(result["monthly"])); (work / "seasonal.csv").write_text(csv_text(result["seasonal"])); (work / "annual.csv").write_text(csv_text(result["annual"]))
     (work / "metadata.json").write_text((out / "metadata.json").read_text()); (work / "aoi.geojson").write_text(json.dumps({"type": "Feature", "properties": {"analysis": aid}, "geometry": json.loads(row["geometry"])}))
     jobs = []
     for y in range(y0, y1 + 1): jobs.append(("annual", y)); jobs += [("season", f"{y}-{s}") for s in S.seasons]
-    if S.export.include_monthly_rasters: jobs += [("month", m) for y in range(y0, y1 + 1) for m in year_months(y, today) if st.get(m) in HAVE]
+    if S.export.include_monthly_rasters: jobs += [("month", m) for y in range(y0, y1 + 1) for m in year_months(y, today) if st.get(m) in VALID_DATA]
     shp = ctx.mask.shape
     for i, (kind, arg) in enumerate(jobs, 1):
         progress(i, len(jobs), f"{kind} {arg}")
@@ -326,25 +339,60 @@ def build_export(S, db, store, grid, aid, progress=lambda *a: None, today=None):
 class AnalysisService:
     def __init__(self, S, db, grid, store, today=None):
         self.S, self.db, self.grid, self.store, self.today = S, db, grid, store, today
+        from .spatial_cache import CellRasterStore
+        self.water_store = CellRasterStore(S, db, grid, product="water")
         self.futures = {}
-        self.sparse = hasattr(store, "ensure_request")
 
-    def submit(self, geometry, y0, y1):
+    def submit(self, geometry, y0, y1, product="vegetation"):
         S = self.S
+        if product not in ("vegetation", "water"):
+            raise AnalysisError("Product must be 'vegetation' or 'water'")
         if y0 > y1: raise AnalysisError("The start year is after the end year")
-        if y0 < S.data_source.start_year: raise AnalysisError(f"Data starts in {S.data_source.start_year}")
+        first_year = S.water.start_year if product == "water" else S.data_source.start_year
+        if y0 < first_year: raise AnalysisError(f"{product.title()} data starts in {first_year}")
         if y1 > (self.today or dt.date.today()).year: raise AnalysisError("The end year is in the future")
         geom, h, bbox = normalize_aoi(geometry); prepare(S, self.grid, geom)                  # validates overlap + size before queueing
-        if self.sparse:
-            geom = mapping(supported_aoi(S, self.grid, geom))
-            h = hash_json(geom); bbox = list(shape(geom).bounds)
+        geom = mapping(supported_aoi(S, self.grid, geom))
+        h = hash_json(geom); bbox = list(shape(geom).bounds)
         from .spatial_cache import labels_for_years
         labels = labels_for_years(y0, y1, self.today)
-        sig = self.store.analysis_signature(geom, labels) if self.sparse else self.db.month_signature(f"{y0}-01", f"{y1}-12")
-        full = hash_json({"g": h, "y": [y0, y1], "c": S.raw["classification"], "s": S.seasons, "n": S.raw["ndvi"], "annual_categories": "season-count-v2"})
+        product_store = self.water_store if product == "water" else self.store
+        product_store.index_compatible_cache(geom, labels)
+        sig = product_store.analysis_signature(geom, labels)
+        retry_unavailable = False
+        if product == "water" and labels:
+            cells = product_store.request_cells(geom)
+            cell_ids = sorted({self.grid.cell_id(ix, iy) for ix, iy, _, _ in cells})
+            products = self.db.cell_product_versions(
+                S.grid.version, cell_ids, labels[0], labels[-1], product_store.product_hash
+            )
+            covered = {
+                (item["cell_id"], item["month"])
+                for item in products
+                if item["status"] in ("valid", "partial", "all_invalid")
+                and int(item["covered_pixels"] or 0) >= int(
+                    (S.grid.cell_size_m / S.grid.pixel_size) ** 2
+                )
+            }
+            retry_unavailable = len(covered) < len(cell_ids) * len(labels)
+        if product == "water":
+            from .water import water_thresholds
+            full = hash_json({
+                "product": "water",
+                "geometry": h,
+                "years": [y0, y1],
+                "thresholds": water_thresholds(S),
+                "seasons": S.seasons,
+                "annual_intensity": "season-count-v1",
+            })
+        else:
+            full = hash_json({"g": h, "y": [y0, y1], "c": S.raw["classification"], "s": S.seasons, "n": S.raw["ndvi"], "annual_categories": "season-count-v2"})
         ex = self.db.find_analysis(full, sig)
-        if ex and (ex["status"] != "completed" or (S.analyses_dir / ex["id"] / "result.json").exists()): return ex["id"], True
-        aid = uuid.uuid4().hex[:10]; actual_id = self.db.create_analysis(aid, full, geom, bbox, y0, y1, sig)
+        if ex and (ex["status"] != "completed" or (
+            not retry_unavailable and (S.analyses_dir / ex["id"] / "result.json").exists()
+        )):
+            return ex["id"], True
+        aid = uuid.uuid4().hex[:10]; actual_id = self.db.create_analysis(aid, full, geom, bbox, y0, y1, sig, product)
         self.futures[actual_id] = None
         return actual_id, actual_id != aid
 
@@ -354,20 +402,50 @@ class AnalysisService:
             if self.db.cancellation_requested(aid): raise JobCancelled("Cancelled from terminal.")
             self.db.update_analysis(aid, stage=stage, progress={"done": i, "total": n, "label": label})
         out.mkdir(parents=True, exist_ok=True)
-        statuses = None
-        if self.sparse:
-            from .spatial_cache import labels_for_years
-            labels = labels_for_years(row["start_year"], row["end_year"], self.today)
-            statuses = self.store.ensure_request(json.loads(row["geometry"]), labels, prog)
-            for label, status in statuses.items():
-                self.db.put_month(label, status, [], 0, None, 0, [])
-            row = self.db.get_analysis(aid)
-        result, ctx = compute(self.S, self.db, self.grid, self.store, aid, json.loads(row["geometry"]), row["start_year"], row["end_year"], prog, self.today, statuses)
-        (out / "result.json").write_text(json.dumps(result)); (out / "metadata.json").write_text(json.dumps(metadata_doc(self.S, self.db, self.store, row, result), indent=1, default=str))
-        if self.sparse:
-            from .spatial_cache import labels_for_years
-            labels = labels_for_years(row["start_year"], row["end_year"], self.today)
-            self.db.update_analysis(aid, signature=self.store.analysis_signature(json.loads(row["geometry"]), labels))
+        from .spatial_cache import labels_for_years
+        labels = labels_for_years(row["start_year"], row["end_year"], self.today)
+        source_store = self.water_store if row.get("product", "vegetation") == "water" else self.store
+        statuses = source_store.ensure_request(json.loads(row["geometry"]), labels, prog)
+        row = self.db.get_analysis(aid)
+        if row.get("product", "vegetation") == "water":
+            from .water import compute_water
+            result, ctx = compute_water(self.S, self.grid, source_store, json.loads(row["geometry"]),
+                                        row["start_year"], row["end_year"], prog, self.today, statuses)
+            products = self.db.list_cell_products(source_store.product_hash)
+            months = [item for item in products if item["month"] in {m["month"] for m in result["monthly"]}]
+            source_coverage = []
+            for item in months:
+                group = source_store._open_group(item["cell_id"], item["month"], item["storage_path"])
+                attrs = dict(group.attrs) if group is not None else {}
+                source_coverage.append({
+                    "cell_id": item["cell_id"], "month": item["month"], "status": item["status"],
+                    "source_image_ids": json.loads(item["scene_ids"] or "[]"),
+                    "source_date_start": attrs.get("source_date_start"),
+                    "source_date_end": attrs.get("source_date_end"),
+                    "source_image_count": attrs.get("source_image_count", 0),
+                    "processed_at": item["processed_at"],
+                })
+            metadata = {
+                "analysis": {"id": row["id"], "created": row["created"],
+                             "years": result["years"], "aoi": json.loads(row["geometry"]),
+                             "aoi_summary": result["aoi"]},
+                "software": {"terrapulse": __version__},
+                "store": {"hash": source_store.product_hash, "crs": self.S.grid.crs,
+                          "pixel_size": self.S.grid.pixel_size,
+                          "grid_version": self.S.grid.version,
+                          "attrs": dict(source_store.g.attrs),
+                          "monthly_variables": ["water_probability", "water_frequency", "valid_count"],
+                          "derived_products_persisted": False},
+                "source_coverage": source_coverage,
+                "definitions": result["water"],
+            }
+        else:
+            result, ctx = compute(self.S, self.grid, source_store, json.loads(row["geometry"]),
+                                  row["start_year"], row["end_year"], prog, self.today, statuses)
+            metadata = metadata_doc(self.S, self.db, source_store, row, result)
+        (out / "result.json").write_text(json.dumps(result))
+        (out / "metadata.json").write_text(json.dumps(metadata, indent=1, default=str))
+        self.db.update_analysis(aid, signature=source_store.analysis_signature(json.loads(row["geometry"]), labels))
 
     def export(self, aid):
         row = self.db.get_analysis(aid)
@@ -377,6 +455,8 @@ class AnalysisService:
         self.db.enqueue_job(aid + "-x", "export"); self.futures[aid + "-x"] = None
 
     def run_one(self, worker_id="local-test-worker", job_id=None):
+        from .spatial_cache import SpatialCacheError
+
         job = self.db.claim_job(worker_id, job_id)
         if not job: return False
         aid = job["id"][:-2] if job["kind"] == "export" else job["id"]
@@ -386,12 +466,20 @@ class AnalysisService:
                 def export_progress(i, n, label):
                     if self.db.cancellation_requested(job["id"]): raise JobCancelled("Cancelled from terminal.")
                     self.db.update_analysis(aid, export_progress={"done": i, "total": n, "label": label})
-                build_export(self.S, self.db, self.store, self.grid, aid,
-                    export_progress, self.today)
+                row = self.db.get_analysis(aid)
+                if row.get("product", "vegetation") == "water":
+                    from .water import build_water_export
+                    build_water_export(self.S, self.db, self.water_store, self.grid, aid,
+                                       export_progress, self.today)
+                else:
+                    build_export(self.S, self.db, self.store, self.grid, aid,
+                        export_progress, self.today)
             self.db.finish_job(job["id"], True)
         except JobCancelled:
             self.db.finish_job(job["id"], False, "Cancelled from terminal.", retryable=False)
         except AnalysisError as exc:
+            self.db.finish_job(job["id"], False, str(exc), retryable=False)
+        except SpatialCacheError as exc:
             self.db.finish_job(job["id"], False, str(exc), retryable=False)
         except Exception as exc:
             log.exception("%s job %s failed", job["kind"], job["id"])

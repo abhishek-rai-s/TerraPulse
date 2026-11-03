@@ -19,11 +19,11 @@ from rasterio.transform import Affine
 from shapely.geometry import box, mapping, shape
 from shapely.ops import unary_union
 
-from .core import MonthAccumulator, NODATA_I16
-from .fetch import make_discover, month_bounds
+from .core import NODATA_I16
+from .dates import month_bounds
 from .grid import RegionGrid, build_cell_grid
-from .ingest import read_day
-from .store import VARS
+from .products import VARS as VEGETATION_VARS
+from .water import COUNT_NODATA, SOURCE_PROCESSING_VERSION, WATER_COLLECTION, WATER_VARS
 
 
 class SpatialCacheError(RuntimeError):
@@ -33,72 +33,153 @@ class SpatialCacheError(RuntimeError):
 class CellRasterStore:
     """Sparse Zarr groups, with one 100 x 100 raster per requested cell and month."""
 
-    def __init__(self, S, db, grid, discover_fn=None):
+    def __init__(self, S, db, grid, discover_fn=None, product="vegetation"):
         self.S, self.db, self.grid = S, db, grid
-        self.product_hash = S.store_hash
-        self.root = S.store_path.parent / "vegetation" / S.grid.version / self.product_hash
-        self.discover = discover_fn or make_discover(S)
-        if S.data_source.provider == "gee":
-            from .gee import read_month_gee
-            self.read_month = lambda scenes, grid, classes, retries=0: read_month_gee(S, scenes, grid, classes, retries)
-            self.read_day = None
+        if product not in ("vegetation", "water"):
+            raise ValueError(f"Unknown sparse cache product '{product}'")
+        self.product = product
+        if product == "water":
+            self.product_hash = S.water_store_hash
+            self.vars = WATER_VARS
+            self.source_collection = WATER_COLLECTION
+            self.source_processing_version = SOURCE_PROCESSING_VERSION
+            self.valid_count_name = "valid_count"
+            if discover_fn is None:
+                from .gee import discover_dynamic_world
+                discover_fn = lambda bbox, start, end: discover_dynamic_world(S, bbox, start, end)
+            from .gee import read_month_dynamic_world
+            self.read_month = lambda scenes, cell_grid, _classes, retries=0: read_month_dynamic_world(
+                S, scenes, cell_grid, retries
+            )
         else:
-            self.read_month = None
-            # Resolve the module function at call time so existing test and
-            # deployment adapters can monkeypatch the STAC boundary.
-            self.read_day = None
+            self.product_hash = S.store_hash
+            self.vars = VEGETATION_VARS
+            self.source_collection = S.data_source.gee_collection
+            self.source_processing_version = "gee_monthly_metrics_v1"
+            self.valid_count_name = "n_valid"
+            if discover_fn is None:
+                from .gee import discover_gee
+                discover_fn = lambda bbox, start, end: discover_gee(S, bbox, start, end)
+            from .gee import read_month_gee
+            self.read_month = lambda scenes, cell_grid, classes, retries=0: read_month_gee(
+                S, scenes, cell_grid, classes, retries
+            )
+        self.root = S.data_dir / "store" / product / S.grid.version / self.product_hash
+        self.discover = discover_fn
         self._write_lock = threading.Lock()
         self.g = SimpleNamespace(attrs={"store_hash": self.product_hash, "crs": grid.crs,
             "grid_version": S.grid.version, "grid_origin_m": list(S.grid.origin_m),
             "cell_size_m": S.grid.cell_size_m, "pixel_size": S.grid.pixel_size,
-            "storage": "sparse-cell-month", "product_hash": self.product_hash})
+            "storage": "sparse-cell-month", "product_hash": self.product_hash,
+            "product": product, "source_collection": self.source_collection})
 
     def cell_path(self, cell_id, label):
         year, month = label.split("-")
         return self.root / cell_id / year / f"{month}.zarr"
 
-    def _open_group(self, cell_id, label):
+    def _open_group_path(self, candidate):
+        if not (candidate / ".zgroup").exists():
+            return None
+        try:
+            group = zarr.open_group(str(candidate), mode="r", zarr_format=2)
+            if group.attrs.get("product_hash") == self.product_hash or self._compatible_gee_group(group):
+                return group
+        except (OSError, ValueError, zarr.errors.ZarrError):
+            pass
+        return None
+
+    def _open_group(self, cell_id, label, storage_path=None):
         path = self.cell_path(cell_id, label)
-        candidates = [path]
+        candidates = []
+        if storage_path:
+            candidates.append(Path(storage_path))
+        if path not in candidates:
+            candidates.append(path)
         if path.parent.exists():
             candidates.extend(sorted(path.parent.glob(path.name + ".old-*"), reverse=True))
-        # GEE project IDs select the billing/auth context and do not change
-        # pixels. Allow compatible GEE products from earlier project hashes to
-        # be read in place, without copying large Zarr trees.
-        if self.S.data_source.provider == "gee" and self.root.parent.exists():
-            candidates.extend(root / cell_id / label[:4] / f"{label[5:]}.zarr"
-                              for root in self.root.parent.iterdir()
-                              if root.is_dir() and root != self.root)
         for candidate in candidates:
-            if not (candidate / ".zgroup").exists():
-                continue
-            try:
-                group = zarr.open_group(str(candidate), mode="r", zarr_format=2)
-                if group.attrs.get("product_hash") == self.product_hash or self._compatible_gee_group(group):
+            group = self._open_group_path(candidate)
+            if group is not None:
+                return group
+        # GEE project IDs select the billing/auth context and do not change
+        # pixels. Search other product hashes only when the direct cache misses.
+        if self.root.parent.exists():
+            for root in self.root.parent.iterdir():
+                if not root.is_dir() or root == self.root:
+                    continue
+                candidate = root / cell_id / label[:4] / f"{label[5:]}.zarr"
+                group = self._open_group_path(candidate)
+                if group is not None:
                     return group
-            except (OSError, ValueError, zarr.errors.ZarrError):
-                continue
         return None
 
     def _compatible_gee_group(self, group):
         attrs = group.attrs
-        return (self.S.data_source.provider == "gee"
-                and attrs.get("product_hash") != self.product_hash
-                and attrs.get("source_provider") == "gee"
-                and attrs.get("source_collection") == self.S.data_source.gee_collection
-                and attrs.get("grid_version") == self.S.grid.version
-                and attrs.get("processing_version") == "gee_monthly_metrics_v1"
+        compatible = (
+            attrs.get("product_hash") != self.product_hash
+            and attrs.get("source_provider") == "gee"
+            and attrs.get("source_collection") == self.source_collection
+            and attrs.get("grid_version") == self.S.grid.version
+            and attrs.get("processing_version") == self.source_processing_version
+            and attrs.get("band_names") == list(self.vars)
+        )
+        if self.product == "vegetation":
+            compatible = (
+                compatible
                 and attrs.get("valid_scl_classes") == list(self.S.data_source.valid_scl_classes)
                 and float(attrs.get("high_ndvi_threshold", -1)) == float(self.S.ndvi.high_ndvi_threshold)
-                and attrs.get("band_names") == list(VARS))
+            )
+        return compatible
+
+    def _index_compatible_group(self, cell_id, label, group):
+        attrs = group.attrs
+        old_hash = attrs.get("product_hash")
+        old_row = self.db.get_cell_product(self.S.grid.version, cell_id, label, old_hash) if old_hash else None
+        if old_row:
+            status = old_row["status"]
+            storage_path = old_row["storage_path"]
+            covered_pixels = old_row["covered_pixels"]
+            valid_pixels = old_row["valid_pixels"]
+            scene_ids = json.loads(old_row["scene_ids"] or "[]")
+            warnings = json.loads(old_row["warnings"] or "[]")
+            seconds = old_row["seconds"] or 0
+        else:
+            status = attrs.get("status", "valid")
+            storage_path = str(group.store_path.store.root)
+            covered_pixels = int(attrs.get("covered_pixels", 0))
+            valid_pixels = int(attrs.get("valid_pixels", 0))
+            scene_ids, warnings, seconds = [], [], 0
+        self.db.put_cell_product(self.S.grid.version, cell_id, label, self.product_hash,
+            status, storage_path, covered_pixels, valid_pixels, scene_ids, warnings, seconds,
+            product=self.product)
+        return {"status": status}
+
+    def index_compatible_cache(self, geometry, labels):
+        """Index reusable compatible Zarr groups before analysis deduplication."""
+        indexed = 0; cells = self.request_cells(geometry)
+        cell_ids = [self.grid.cell_id(ix, iy) for ix, iy, _, _ in cells]
+        rows = self.db.cell_product_versions(
+            self.S.grid.version, cell_ids, labels[0], labels[-1], self.product_hash
+        ) if labels else []
+        present = {(row["cell_id"], row["month"]) for row in rows}
+        for label in labels:
+            for ix, iy, _, _ in cells:
+                cell_id = self.grid.cell_id(ix, iy)
+                if (cell_id, label) in present:
+                    continue
+                group = self._open_group(cell_id, label)
+                if group is not None:
+                    self._index_compatible_group(cell_id, label, group)
+                    indexed += 1
+        return indexed
 
     def read_cell(self, cell_id, label):
         group = self._open_group(cell_id, label)
         h = int(self.S.grid.cell_size_m / self.S.grid.pixel_size)
         if group is None:
-            arrays = {k: np.full((h, h), fill, dtype=np.dtype(dtype)) for k, (dtype, fill) in VARS.items()}
+            arrays = {k: np.full((h, h), fill, dtype=np.dtype(dtype)) for k, (dtype, fill) in self.vars.items()}
             return arrays, np.zeros((h, h), dtype=bool)
-        arrays = {name: np.asarray(group[name][:]) for name in VARS}
+        arrays = {name: np.asarray(group[name][:]) for name in self.vars}
         return arrays, np.asarray(group["coverage"][:], dtype=bool)
 
     def write_cell(self, cell_id, label, arrays, coverage, metadata):
@@ -108,19 +189,23 @@ class CellRasterStore:
         comp = Blosc(cname="zstd", clevel=int(self.S.processing.compression_level), shuffle=Blosc.BITSHUFFLE)
         try:
             group = zarr.open_group(str(stage), mode="w", zarr_format=2)
-            provider = self.S.data_source.provider
-            collection = (self.S.data_source.gee_collection if provider == "gee" else self.S.data_source.collection)
-            group.attrs.update({"cell_id": cell_id, "grid_version": self.S.grid.version,
+            attrs = {"cell_id": cell_id, "grid_version": self.S.grid.version,
                 "crs": self.S.grid.crs, "origin_m": list(self.S.grid.origin_m),
                 "cell_size_m": self.S.grid.cell_size_m, "pixel_size": self.S.grid.pixel_size,
                 "month": label, "product_hash": self.product_hash,
-                "source_provider": provider, "source_collection": collection,
-                "processing_version": "gee_monthly_metrics_v1" if provider == "gee" else "stac_daily_accumulator_v1",
-                "band_names": list(VARS), "band_dtypes": {k: v[0] for k, v in VARS.items()},
-                "band_nodata": {k: v[1] for k, v in VARS.items()},
-                "ndvi_encoding_scale": 10000, "valid_scl_classes": list(self.S.data_source.valid_scl_classes),
-                "high_ndvi_threshold": float(self.S.ndvi.high_ndvi_threshold), **metadata})
-            for name in VARS:
+                "source_provider": "gee", "source_collection": self.source_collection,
+                "processing_version": self.source_processing_version,
+                "band_names": list(self.vars), "band_dtypes": {k: v[0] for k, v in self.vars.items()},
+                "band_nodata": {k: v[1] for k, v in self.vars.items()},
+                "product": self.product, **metadata}
+            if self.product == "vegetation":
+                attrs.update({
+                    "ndvi_encoding_scale": 10000,
+                    "valid_scl_classes": list(self.S.data_source.valid_scl_classes),
+                    "high_ndvi_threshold": float(self.S.ndvi.high_ndvi_threshold),
+                })
+            group.attrs.update(attrs)
+            for name in self.vars:
                 group.create_array(name, data=arrays[name], chunks=(100, 100), compressors=comp)
             group.create_array("coverage", data=coverage.astype(np.uint8), chunks=(100, 100), compressors=comp)
             # The stage is a complete replacement group. Rename keeps readers from seeing a partial Zarr group.
@@ -142,7 +227,7 @@ class CellRasterStore:
     def read_all(self, label, win=None):
         if win is None: raise SpatialCacheError("Sparse reads require an explicit raster window")
         r0, r1, c0, c1 = win
-        out = {name: np.full((r1-r0, c1-c0), fill, dtype=np.dtype(dtype)) for name, (dtype, fill) in VARS.items()}
+        out = {name: np.full((r1-r0, c1-c0), fill, dtype=np.dtype(dtype)) for name, (dtype, fill) in self.vars.items()}
         res, cell = self.grid.pixel_size, self.grid.cell_size_m
         ox, oy = self.grid.grid_origin
         xlo = self.grid.transform.c + c0 * self.grid.transform.a
@@ -164,7 +249,7 @@ class CellRasterStore:
             if not len(row_positions) or not len(col_positions): continue
             local_cols = np.floor((xc[col_positions]-(ox+cx*cell))/res).astype(int)
             local_rows = np.floor(((oy+(cy+1)*cell)-yc[row_positions])/res).astype(int)
-            for name in VARS:
+            for name in self.vars:
                 tile = np.asarray(group[name][np.ix_(local_rows, local_cols)])
                 out[name][np.ix_(row_positions, col_positions)] = tile
         return out
@@ -208,6 +293,14 @@ class CellRasterStore:
         bbox = (min(b[0] for b in bboxes), min(b[1] for b in bboxes),
                 max(b[2] for b in bboxes), max(b[3] for b in bboxes))
         discover = self.discover
+        product_rows = self.db.cell_product_versions(
+            self.S.grid.version,
+            [self.grid.cell_id(ix, iy) for ix, iy, _, _ in cells],
+            labels[0],
+            labels[-1],
+            self.product_hash,
+        ) if labels else []
+        products = {(row["cell_id"], row["month"]): row for row in product_rows}
         result_status = {}
         total = max(1, len(cells)*len(labels)); done = 0
         for label in labels:
@@ -219,30 +312,27 @@ class CellRasterStore:
                 # A completed cell-month is represented in SQLite by its
                 # covered-pixel count. Avoid opening and decompressing all five
                 # Zarr arrays just to discover that a repeat request is a hit.
-                row = self.db.get_cell_product(self.S.grid.version, cid, label, self.product_hash)
-                if row and int(row["covered_pixels"] or 0) >= full_cell.size and self._open_group(cid, label):
+                row = products.get((cid, label))
+                group = self._open_group(cid, label, row["storage_path"] if row else None) if row else None
+                retry_unavailable = self.product == "water" and row and row["status"] == "no_imagery"
+                if row and not retry_unavailable and int(row["covered_pixels"] or 0) >= full_cell.size and group is not None:
                     month_states.append(row["status"])
                     continue
                 arrays, coverage = self.read_cell(cid, label)
+                if retry_unavailable:
+                    coverage[:] = False
                 missing = requested & ~coverage
                 if not missing.any():
                     group = self._open_group(cid, label)
                     if row is None and group is not None:
-                        old_hash = group.attrs.get("product_hash")
-                        old_row = self.db.get_cell_product(self.S.grid.version, cid, label, old_hash) if old_hash else None
-                        if old_row:
-                            self.db.put_cell_product(self.S.grid.version, cid, label, self.product_hash,
-                                old_row["status"], old_row["storage_path"], old_row["covered_pixels"],
-                                old_row["valid_pixels"], json.loads(old_row["scene_ids"]),
-                                json.loads(old_row["warnings"]), old_row["seconds"] or 0)
-                            row = old_row
-                    month_states.append(row["status"] if row else (group.attrs.get("status", "valid") if group else "valid"))
+                        row = self._index_compatible_group(cid, label, group)
+                    month_states.append(row["status"] if row else (group.attrs.get("status", "valid") if group is not None else "valid"))
                     continue
                 tasks.append((cid, cellgrid, arrays, coverage, missing))
             if tasks:
                 first, last = month_bounds(label)
                 scenes, skipped = discover(bbox, first, last)
-                if scenes and self.S.data_source.provider == "gee":
+                if scenes and self.product == "vegetation":
                     self.db.log_scenes(scenes)
                 for cid, cellgrid, arrays, coverage, missing in tasks:
                     status = self._process_missing(cid, label, cellgrid, arrays, coverage, missing, scenes, skipped, progress, done, total)
@@ -256,10 +346,9 @@ class CellRasterStore:
 
     def _process_missing(self, cell_id, label, cellgrid, arrays, coverage, missing, scenes, skipped,
                          progress=lambda *args: None, done=0, total=1):
-        t0 = time.time(); by_day = {}; prior = self.db.get_cell_product(self.S.grid.version, cell_id, label, self.product_hash)
-        for scene in scenes: by_day.setdefault(scene.datetime.date(), []).append(scene)
-        if not by_day:
-            for name, (_, fill) in VARS.items(): arrays[name][missing] = fill
+        t0 = time.time(); prior = self.db.get_cell_product(self.S.grid.version, cell_id, label, self.product_hash)
+        if not scenes:
+            for name, (_, fill) in self.vars.items(): arrays[name][missing] = fill
             coverage[missing] = True
             status = "no_imagery"; warnings = [{"type":"skipped_scene", **x} for x in skipped]
             used = []
@@ -269,43 +358,47 @@ class CellRasterStore:
                 cellgrid.pixel_size, cellgrid.geographic, cellgrid.bounds_lonlat, cellgrid.version, cellgrid.origin_m, cellgrid.cell_size_m)
             local_missing = missing[r0:r1, c0:c1]
             warnings = [{"type":"skipped_scene", **x} for x in skipped]
-            if self.S.data_source.provider == "gee":
-                progress("cache", done, total, f"{label} {cell_id} Earth Engine monthly metrics")
-                result, entries = self.read_month(scenes, subgrid, tuple(self.S.data_source.valid_scl_classes),
-                                                  int(self.S.processing.read_retries))
-                for entry in entries:
-                    if entry["status"] in ("failed", "all_invalid", "no_coverage"):
-                        warnings.append({"type":"scene_"+entry["status"], **{k: entry[k] for k in ("id", "reason", "date", "valid_fraction") if k in entry}})
-            else:
-                acc = MonthAccumulator((subgrid.height, subgrid.width), self.S.ndvi.high_ndvi_threshold)
-                done_days = 0
-                gdal = {k: v for k, v in vars(self.S.processing.gdal).items()}
-                for day, day_scenes in sorted(by_day.items()):
-                    reader = self.read_day or read_day
-                    values, entries = reader(day_scenes, subgrid, tuple(self.S.data_source.valid_scl_classes), gdal, int(self.S.processing.read_retries))
-                    progress("cache", done, total, f"{label} {cell_id} {day}")
-                    for entry in entries:
-                        if entry["status"] in ("failed", "all_invalid", "no_coverage"):
-                            warnings.append({"type": "scene_"+entry["status"], **{k: entry[k] for k in ("id", "reason", "date", "valid_fraction") if k in entry}})
-                    if values is not None: acc.add(values); done_days += 1
-                if done_days == 0: raise SpatialCacheError(f"No scene could be read for {cell_id} in {label}; the coverage was left missing")
-                result = acc.result()
-            for name in VARS: arrays[name][r0:r1, c0:c1][local_missing] = result[name][local_missing]
+            progress("cache", done, total, f"{label} {cell_id} Earth Engine monthly metrics")
+            valid_classes = tuple(self.S.data_source.valid_scl_classes) if self.product == "vegetation" else ()
+            result, entries = self.read_month(scenes, subgrid, valid_classes,
+                                              int(self.S.processing.read_retries))
+            for entry in entries:
+                if entry["status"] in ("failed", "all_invalid", "no_coverage"):
+                    warnings.append({"type":"scene_"+entry["status"], **{k: entry[k] for k in ("id", "reason", "date", "valid_fraction") if k in entry}})
+            for name in self.vars: arrays[name][r0:r1, c0:c1][local_missing] = result[name][local_missing]
             coverage[missing] = True
             used = sorted(s.id for s in scenes)
-        valid = int(np.count_nonzero(arrays["n_valid"][coverage] > 0)); fraction = valid / max(1, int(coverage.sum()))
-        if valid:
-            threshold = float(self.S.processing.partial_coverage_below)
-            status = "partial" if fraction < threshold else "valid"
-        else: status = "all_invalid" if by_day else "no_imagery"
+        counts = arrays[self.valid_count_name]
+        if self.product == "water":
+            valid_mask = coverage & (counts != COUNT_NODATA) & (counts > 0)
+        else:
+            valid_mask = coverage & (counts > 0)
+        valid = int(np.count_nonzero(valid_mask)); fraction = valid / max(1, int(coverage.sum()))
+        if scenes:
+            if valid:
+                threshold = float(self.S.processing.partial_coverage_below)
+                status = "partial" if fraction < threshold else "valid"
+            else: status = "all_invalid"
         # Publish a full cell-month group; old covered pixels are copied forward unchanged.
-        meta = {"status": status, "covered_pixels": int(coverage.sum()), "valid_pixels": int(np.count_nonzero(arrays["n_valid"]))}
+        meta = {
+            "status": status,
+            "covered_pixels": int(coverage.sum()),
+            "valid_pixels": int(np.count_nonzero(valid_mask)),
+        }
+        if self.product == "water":
+            dates = [scene.datetime.date().isoformat() for scene in scenes]
+            meta.update({
+                "source_date_start": min(dates) if dates else None,
+                "source_date_end": max(dates) if dates else None,
+                "source_image_count": len(scenes),
+            })
         self.write_cell(cell_id, label, arrays, coverage, meta)
         if prior:
             used = sorted(set(json.loads(prior["scene_ids"])) | set(used))
             warnings = json.loads(prior["warnings"]) + warnings
         self.db.put_cell_product(self.S.grid.version, cell_id, label, self.product_hash, status,
-            self.cell_path(cell_id, label), int(coverage.sum()), int(np.count_nonzero(arrays["n_valid"])), used, warnings, time.time()-t0)
+            self.cell_path(cell_id, label), int(coverage.sum()), int(np.count_nonzero(valid_mask)), used,
+            warnings, time.time()-t0, product=self.product)
         return status
 
     def coverage_signature(self, geometry, labels):
@@ -329,7 +422,7 @@ class CellRasterStore:
 
 
 def labels_for_years(y0, y1, today=None):
-    from .fetch import last_complete_label
+    from .dates import last_complete_label
     last = last_complete_label(today)
     return [f"{year}-{month:02d}" for year in range(y0, y1+1) for month in range(1,13)
             if f"{year}-{month:02d}" <= last]

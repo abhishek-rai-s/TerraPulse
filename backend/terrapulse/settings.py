@@ -45,11 +45,10 @@ class Settings:
         try: crs = CRS.from_user_input(self.grid.crs)
         except Exception: raise SettingsError(f"settings.toml: grid.crs '{self.grid.crs}' is not a valid CRS")
         need(self.grid.pixel_size > 0, "grid.pixel_size must be > 0")
-        need(self.data_source.provider in ("stac", "gee"), "data_source.provider must be stac or gee")
-        if self.data_source.provider == "gee":
-            need(bool(getattr(self.data_source, "gee_project_id", "") or os.getenv("GEE_PROJECT_ID")),
-                 "GEE provider requires data_source.gee_project_id in settings.toml or GEE_PROJECT_ID")
-        need(self.cache.mode in ("sparse", "legacy"), "cache.mode must be sparse or legacy")
+        need(self.data_source.provider == "gee", "data_source.provider must be gee")
+        need(bool(getattr(self.data_source, "gee_project_id", "") or os.getenv("GEE_PROJECT_ID")),
+             "GEE provider requires data_source.gee_project_id in settings.toml or GEE_PROJECT_ID")
+        need(self.cache.mode == "sparse", "cache.mode must be sparse")
         need(self.grid.crs == "EPSG:7755", "grid.crs must be EPSG:7755 for the India processing grid")
         need(len(self.grid.origin_m) == 2 and all(math.isfinite(float(v)) for v in self.grid.origin_m), "grid.origin_m must contain two finite metre coordinates")
         need(re.fullmatch(r"india_epsg7755_10m_v\d+", self.grid.version) is not None,
@@ -60,6 +59,13 @@ class Settings:
         w, s, e, n = self.bounds_lonlat
         need(-180 <= w < e <= 180 and -90 <= s < n <= 90, "region bounds are not a valid W,S,E,N lon/lat box")
         need(self.data_source.start_year >= 2017, "data_source.start_year must be >= 2017 (Sentinel-2 L2A coverage)")
+        water = self.water
+        need(water.start_year >= 2017, "water.start_year must be >= 2017")
+        need(0 <= water.prob_threshold <= 1, "water.prob_threshold must be within [0, 1]")
+        need(0 <= water.freq_threshold <= 1, "water.freq_threshold must be within [0, 1]")
+        need(water.min_monthly_observations >= 1, "water.min_monthly_observations must be >= 1")
+        need(1 <= water.min_seasonal_valid_months <= 4, "water.min_seasonal_valid_months must be between 1 and 4")
+        need(water.min_annual_valid_seasons in (1, 2, 3, 4), "water.min_annual_valid_seasons must be between 1 and 4")
         need(0 < self.data_source.max_cloud_percent <= 100, "data_source.max_cloud_percent must be in (0,100]")
         need(self.data_source.valid_scl_classes and all(0 <= c <= 11 for c in self.data_source.valid_scl_classes), "data_source.valid_scl_classes must be SCL codes 0-11")
         c = self.classification
@@ -67,7 +73,7 @@ class Settings:
         need(int(c.min_high_ndvi_observations) >= 1, "classification.min_high_ndvi_observations must be >= 1")
         used = [m for ms in self.seasons.values() for m in ms]
         need(all(1 <= m <= 12 for m in used) and len(used) == len(set(used)), "seasons: months must be 1-12 and appear in at most one season")
-        need(self.processing.workers >= 1 and self.processing.chunk_size >= 64, "processing.workers >= 1 and chunk_size >= 64")
+        need(self.processing.chunk_size >= 64, "processing.chunk_size must be >= 64")
         need(self.limits.max_aoi_km2 > 0, "limits.max_aoi_km2 must be > 0")
         ids = [b["id"] for b in self.basemaps]
         need(ids and self.map.default_basemap in ids, "map.default_basemap must match a [[basemaps]] id")
@@ -89,8 +95,6 @@ class Settings:
             self.india_bounds_lonlat = tuple(self.india_geometry.bounds)
         return self.india_geometry
     @property
-    def store_path(self): return self.data_dir / "store" / "monthly.zarr"
-    @property
     def analyses_dir(self): return self.data_dir / "analyses"
     @property
     def logs_dir(self): return self.data_dir / "logs"
@@ -102,20 +106,38 @@ class Settings:
     def store_hash(self) -> str:
         """Identifies everything that determines the stored pixel values. start_year only sets the time axis (checked separately)."""
         ds = {k: v for k, v in self.raw["data_source"].items() if k != "start_year"}
-        if self.data_source.provider == "gee":
-            # The Earth Engine project selects the account/billing context, not
-            # the imagery or pixel processing, so changing it must not fork the cache.
-            ds.pop("gee_project_id", None)
-            # Isolate the new monthly-in-GEE product semantics from any earlier
-            # experimental daily-GEE cache groups.
-            ds["processing_version"] = "gee_monthly_metrics_v1"
+        # The Earth Engine project selects billing/auth context, not pixel values.
+        ds.pop("gee_project_id", None)
+        ds["processing_version"] = "gee_monthly_metrics_v1"
         boundary_stat = self.boundary_path.stat()
         processing = self.raw["processing"]
         blob = {"grid": self.raw["grid"],
-                "bounds": [round(x, 8) for x in self.bounds_lonlat] if self.cache.mode == "legacy" else "india_boundary",
+                "bounds": "india_boundary",
                 "boundary": {"path": str(self.boundary_path.resolve()), "size": boundary_stat.st_size, "mtime_ns": boundary_stat.st_mtime_ns},
                 "data_source": ds, "ndvi": self.raw["ndvi"],
-                "processing": {"gdal": processing["gdal"], "partial_coverage_below": processing["partial_coverage_below"]}}
+                "processing": {"partial_coverage_below": processing["partial_coverage_below"]}}
+        return hashlib.sha256(json.dumps(blob, sort_keys=True).encode()).hexdigest()[:16]
+
+    @property
+    def water_store_hash(self) -> str:
+        """Version monthly Dynamic World source metrics independently of classification thresholds."""
+        from .water import SOURCE_PROCESSING_VERSION, WATER_COLLECTION
+
+        boundary_stat = self.boundary_path.stat()
+        blob = {
+            "grid": self.raw["grid"],
+            "bounds": "india_boundary",
+            "boundary": {
+                "path": str(self.boundary_path.resolve()),
+                "size": boundary_stat.st_size,
+                "mtime_ns": boundary_stat.st_mtime_ns,
+            },
+            "source": {
+                "provider": "gee",
+                "collection": WATER_COLLECTION,
+                "processing_version": SOURCE_PROCESSING_VERSION,
+            },
+        }
         return hashlib.sha256(json.dumps(blob, sort_keys=True).encode()).hexdigest()[:16]
 
     def thresholds(self):
@@ -135,10 +157,9 @@ class Settings:
                 "nav_bounds": [max(-180, w - dx), max(-85, s - dy), min(180, e + dx), min(85, n + dy)],
                 "basemaps": self.basemaps, "default_basemap": self.map.default_basemap,
                 "classification": self.raw["classification"], "seasons": self.seasons, "max_aoi_km2": self.limits.max_aoi_km2,
-                "start_year": self.data_source.start_year, "max_cloud_percent": self.data_source.max_cloud_percent,
-                "source": ({"provider": "gee", "collection": self.data_source.gee_collection}
-                           if self.data_source.provider == "gee" else
-                           {"provider": "stac", "stac_url": self.data_source.stac_url, "collection": self.data_source.collection})}
+                "start_year": self.data_source.start_year, "water_start_year": self.water.start_year,
+                "max_cloud_percent": self.data_source.max_cloud_percent,
+                "source": {"provider": "gee", "collection": self.data_source.gee_collection}}
 
 def load(path: Path | None = None, overrides: dict | None = None) -> Settings:
     path = Path(path or DEFAULT_PATH)
@@ -154,17 +175,6 @@ def load(path: Path | None = None, overrides: dict | None = None) -> Settings:
     try: raw = tomllib.loads(path.read_text(encoding="utf8"))
     except tomllib.TOMLDecodeError as e: raise SettingsError(f"settings.toml has a syntax error: {e}")
     if overrides: _merge(raw, copy.deepcopy(overrides))
-    missing = [k for k in ("paths", "region", "grid", "cache", "data_source", "ndvi", "classification", "seasons", "processing", "update", "limits", "export", "server", "map", "basemaps") if k not in raw]
+    missing = [k for k in ("paths", "region", "grid", "cache", "data_source", "ndvi", "classification", "seasons", "processing", "limits", "export", "server", "map", "basemaps") if k not in raw]
     if missing: raise SettingsError("settings.toml is missing section(s): " + ", ".join(missing))
     return Settings(raw)
-
-
-def get_path(raw: dict, dotted: str):
-    cur = raw
-    for k in dotted.split("."): cur = cur[k]
-    return cur
-
-if __name__ == "__main__":      # python -m terrapulse.settings update.schedule_time   (used by the PowerShell scripts)
-    import sys
-    try: print(get_path(load().raw, sys.argv[1]))
-    except (SettingsError, KeyError) as e: print(f"ERROR: {e}", file=sys.stderr); raise SystemExit(2)

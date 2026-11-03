@@ -46,25 +46,6 @@ def from_i16(a):
     out = np.asarray(a).astype(np.float32) * np.float32(SCALE); out[np.asarray(a) == NODATA_I16] = np.nan; return out
 
 
-class MonthAccumulator:
-    """Streams daily NDVI rasters into monthly metrics without holding the whole month in memory."""
-    def __init__(self, shape, high=0.40):
-        self.high = np.float32(high)
-        self.max = np.full(shape, -np.inf, np.float32); self.min = np.full(shape, np.inf, np.float32)
-        self.n = np.zeros(shape, np.uint8); self.above = np.zeros(shape, np.uint8); self.days = 0
-
-    def add(self, v):
-        if v.shape != self.n.shape: raise ValueError(f"shape {v.shape} != accumulator {self.n.shape}")
-        ok = np.isfinite(v)
-        np.maximum(self.max, v, out=self.max, where=ok); np.minimum(self.min, v, out=self.min, where=ok)
-        self.n += ok; self.above += (ok & (v > self.high)); self.days += 1
-
-    def result(self):
-        has = self.n > 0
-        mx = np.where(has, self.max, np.nan).astype(np.float32); mn = np.where(has, self.min, np.nan).astype(np.float32)
-        return {"max_ndvi": to_i16(mx), "min_ndvi": to_i16(mn), "n_valid": self.n.copy(), "n_above": self.above.copy()}
-
-
 def classify(max_v, min_v, n_valid, n_high, th: Thresholds):
     """-> (class uint8: 0 non-veg / 1 veg / 255 nodata, limited_obs uint8). Inputs: float NDVI arrays and integer counts."""
     cls = np.full(max_v.shape, CLASS_NODATA, dtype=np.uint8); limited = np.zeros(max_v.shape, dtype=np.uint8)

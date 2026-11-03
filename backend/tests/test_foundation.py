@@ -5,7 +5,7 @@ from terrapulse.settings import load, SettingsError
 from terrapulse.grid import build_grid, GridError
 from terrapulse.core import *
 from terrapulse.analysis import add_season_month, annual_category_map, new_season_acc, season_class
-from terrapulse.store import RegionStore, StoreError, StoreMismatch, months_between
+from terrapulse.dates import months_between
 from terrapulse.db import DB
 from helpers import *
 
@@ -20,7 +20,7 @@ def test_default_settings_load_and_region_is_10km():
 def test_settings_validation_messages(tmp_path):
     for ov, msg in [({"grid": {"crs": "EPSG:99999999"}}, "grid.crs"), ({"data_source": {"max_cloud_percent": 0}}, "max_cloud"),
                     ({"data_source": {"start_year": 2010}}, "start_year"), ({"seasons": {"WN": [1, 2], "SM": [2, 3]}}, "seasons"),
-                    ({"processing": {"workers": 0}}, "workers"), ({"map": {"default_basemap": "nope"}}, "default_basemap")]:
+                    ({"processing": {"chunk_size": 0}}, "chunk_size"), ({"map": {"default_basemap": "nope"}}, "default_basemap")]:
         with pytest.raises(SettingsError, match=msg): load(overrides=ov)
     with pytest.raises(SettingsError, match="not found"): load(path=tmp_path / "x.toml")
     (tmp_path / "bad.toml").write_text("[paths\n"); 
@@ -48,15 +48,6 @@ def test_scl_mask_uses_configured_classes():
 def test_i16_roundtrip_keeps_nan():
     v = np.array([0.5, -0.1234, np.nan, 1.0], np.float32); r = from_i16(to_i16(v))
     assert np.allclose(r[[0, 1, 3]], v[[0, 1, 3]], atol=1e-4) and np.isnan(r[2])
-
-def test_accumulator_monthly_metrics():
-    acc = MonthAccumulator((1, 3), high=0.4)
-    for row in ([0.2, np.nan, 0.6], [0.6, np.nan, np.nan], [0.5, np.nan, 0.1]): acc.add(np.array([row], np.float32))
-    r = acc.result()
-    assert r["n_valid"][0].tolist() == [3, 0, 2] and r["n_above"][0].tolist() == [2, 0, 1]
-    assert from_i16(r["max_ndvi"])[0, 0] == pytest.approx(0.6) and from_i16(r["min_ndvi"])[0, 0] == pytest.approx(0.2)
-    assert r["max_ndvi"][0, 1] == NODATA_I16 and r["max_ndvi"].dtype == np.int16 and r["n_valid"].dtype == np.uint8
-    with pytest.raises(ValueError): acc.add(np.zeros((2, 2), np.float32))
 
 def test_classification_rules():
     th = Thresholds(); f = lambda mx, mn, n, h, t=th: classify(np.array([mx], np.float32), np.array([mn], np.float32), np.array([n]), np.array([h]), t)
@@ -160,32 +151,5 @@ def test_queued_jobs_can_be_cancelled_and_stay_cancelled_after_recovery(tmp_path
     assert db.job("cancel-b")["status"] == "cancelled"
     assert db.job("running-c")["status"] == "cancelled"
     assert db.get_analysis("running-c")["status"] == "interrupted"
-
-# ---------------- store
-def test_store_roundtrip_resize_and_persistence(tmp_path):
-    S = make_settings(tmp_path); g = build_grid(S); st = RegionStore(S, g).open("2020-03")
-    assert st.n_months == 3 and st.g["max_ndvi"].chunks[0] == 1
-    h, w = g.height, g.width; rng = np.random.default_rng(0)
-    arrs = {"max_ndvi": rng.integers(-1000, 9000, (h, w)).astype(np.int16), "min_ndvi": np.full((h, w), NODATA_I16, np.int16),
-            "n_valid": rng.integers(0, 5, (h, w)).astype(np.uint8), "n_above": np.zeros((h, w), np.uint8)}
-    st.write_month("2020-02", arrs)
-    st2 = RegionStore(S, g).open("2021-06")                         # reopen later: grows, keeps data
-    assert st2.n_months == 18 and (st2.read("2020-02", "max_ndvi") == arrs["max_ndvi"]).all()
-    assert (st2.read("2020-01", "max_ndvi") == NODATA_I16).all()    # untouched months stay nodata
-    assert st2.read("2020-02", "n_valid", (2, 5, 3, 9)).shape == (3, 6)
-    with pytest.raises(StoreError, match="outside"): st2.idx("2019-12")
-
-def test_store_data_contract_errors(tmp_path):
-    S = make_settings(tmp_path); g = build_grid(S); st = RegionStore(S, g).open("2020-01")
-    good = {"max_ndvi": np.zeros((g.height, g.width), np.int16), "min_ndvi": np.zeros((g.height, g.width), np.int16), "n_valid": np.zeros((g.height, g.width), np.uint8), "n_above": np.zeros((g.height, g.width), np.uint8)}
-    with pytest.raises(StoreError, match="dict of 2-D arrays"): st.write_month("2020-01", [good])      # the original list-vs-dict bug class
-    with pytest.raises(StoreError, match="keys"): st.write_month("2020-01", {k: v for k, v in good.items() if k != "n_valid"})
-    with pytest.raises(StoreError, match="shape"): st.write_month("2020-01", {**good, "n_valid": np.zeros((3, 3), np.uint8)})
-    with pytest.raises(StoreError, match="dtype"): st.write_month("2020-01", {**good, "n_valid": np.zeros((g.height, g.width), np.float32)})
-
-def test_store_refuses_mismatched_settings(tmp_path):
-    S = make_settings(tmp_path); RegionStore(S, build_grid(S)).open("2020-02")
-    S2 = make_settings(tmp_path, data_source={"max_cloud_percent": 30})
-    with pytest.raises(StoreMismatch, match="Rebuild"): RegionStore(S2, build_grid(S2)).open("2020-02")
 
 def test_months_between(): assert months_between("2020-11", "2021-02") == ["2020-11", "2020-12", "2021-01", "2021-02"]

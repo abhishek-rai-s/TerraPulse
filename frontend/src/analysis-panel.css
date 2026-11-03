@@ -75,6 +75,46 @@
   font-weight: 650;
 }
 
+.results-tabs button.water-tab.selected {
+  color: #075985;
+  border-color: #7dd3fc;
+  background: #effaff;
+}
+
+.combined-analysis-status {
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.analyse-step .analysis-products {
+  margin: 0 0 8px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.water-results .water-chart-legend {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+  font-size: 10px;
+}
+.water-results .water-chart-legend span { white-space: nowrap; }
+.water-results .water-chart-legend i {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-right: 4px;
+  border-radius: 50%;
+}
+.map-product-legend { padding: 4px 0; }
+.map-product-legend > label { display: flex; align-items: center; gap: 6px; margin: 0 0 3px; font-size: 11px; cursor: pointer; }
+.map-product-legend > label b { font-size: 11px; }
+.map-product-legend .layer-legend { padding: 0; }
+
+
 .climatology-panel { min-width: 0; padding-bottom: 12px; }
 .climate-parameters { padding: 9px 12px; border-bottom: 1px solid var(--line); }
 .climate-source-status { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; padding: 9px 12px 5px; }
@@ -157,6 +197,8 @@
   padding: 12px;
   border-bottom: 1px solid var(--line);
 }
+
+
 
 .annual-legend {
   display: flex;
@@ -1200,13 +1242,10 @@
 .boundary-line {
   display: inline-block;
   width: 18px;
+  height: 0;
   border-top-style: solid;
 }
 
-.boundary-state { border-top-width: 3px; border-top-color: #7a3d25; }
-.boundary-district { border-top-width: 2px; border-top-color: #315b7d; }
-.boundary-subdistrict { border-top-width: 1.5px; border-top-color: #a77a1c; }
-.boundary-village { border-top-width: 1px; border-top-color: #39443f; }
 
 .layer-period-label {
   display: grid;
@@ -1595,3 +1634,21 @@
     min-height: 128px;
   }
 }
+
+.maplibregl-popup-content {
+  background: #ffffff;
+  opacity: 1;
+  padding: 8px 12px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+.maplibregl-popup-tip {
+  border-top-color: #ffffff;
+  border-bottom-color: #ffffff;
+}
+
+.admin-boundary-popup { font-size: 13px; line-height: 1.4; color: #1f2a24; }
+
+/* Keep the name popup above the GL canvas, which Leaflet raises as an image layer. */
+.leaflet-gl-layer .maplibregl-popup { z-index: 1000; }
+.leaflet-gl-layer canvas { z-index: 1; }

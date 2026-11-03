@@ -7,14 +7,13 @@ from rasterio.transform import Affine
 from shapely.geometry import box, mapping
 
 from terrapulse.db import DB
-from terrapulse.fetch import make_discover
 from terrapulse.grid import build_grid
 from terrapulse.settings import load
 from terrapulse.spatial_cache import CellRasterStore
 from helpers import make_settings
 
 
-def test_gee_provider_is_selected_without_touching_live_credentials(monkeypatch):
+def test_gee_provider_is_selected_without_touching_live_credentials(monkeypatch, tmp_path):
     monkeypatch.setenv("GEE_PROJECT_ID", "test-project")
     calls = []
     def fake_discover(settings, bbox, start, end):
@@ -23,18 +22,19 @@ def test_gee_provider_is_selected_without_touching_live_credentials(monkeypatch)
 
     from terrapulse import gee
     monkeypatch.setattr(gee, "discover_gee", fake_discover)
-    settings = load(overrides={"data_source": {"provider": "gee"}})
-    fn = make_discover(settings)
-    result = fn((70, 20, 71, 21), __import__("datetime").date(2024, 1, 1), __import__("datetime").date(2024, 1, 31))
+    settings = make_settings(tmp_path)
+    cache = CellRasterStore(settings, DB(settings.db_path), build_grid(settings))
+    result = cache.discover((70, 20, 71, 21), dt.date(2024, 1, 1), dt.date(2024, 1, 31))
     assert result == (["scene"], [])
     assert calls and calls[0][0] == (70, 20, 71, 21)
 
 
-def test_provider_and_collection_are_part_of_sparse_product_hash(monkeypatch):
-    monkeypatch.setenv("GEE_PROJECT_ID", "test-project")
-    stac = load(overrides={"data_source": {"provider": "stac"}})
-    gee_settings = load(overrides={"data_source": {"provider": "gee"}})
-    assert stac.store_hash != gee_settings.store_hash
+def test_gee_collection_is_part_of_sparse_product_hash():
+    settings = load(overrides={"data_source": {"gee_project_id": "test-project"}})
+    other_collection = load(overrides={"data_source": {
+        "gee_project_id": "test-project", "gee_collection": "COPERNICUS/S2_SR"
+    }})
+    assert settings.store_hash != other_collection.store_hash
 
 
 def test_missing_gee_project_has_actionable_error(monkeypatch):
@@ -97,7 +97,6 @@ def test_gee_monthly_cache_fills_and_reuses_full_cells(tmp_path, monkeypatch):
     db = DB(S.db_path)
     scene = SimpleNamespace(id="mock-s2-scene", datetime=dt.datetime(2020, 1, 10, tzinfo=dt.timezone.utc),
                             red="B4", nir="B8", scl="SCL", baseline="COPERNICUS/S2_SR_HARMONIZED")
-    monkeypatch.setattr("terrapulse.spatial_cache.make_discover", lambda _settings: lambda *_args: ([scene], []))
     calls = []
 
     def fake_month(_settings, scenes, subgrid, valid_classes, retries):
@@ -109,7 +108,7 @@ def test_gee_monthly_cache_fills_and_reuses_full_cells(tmp_path, monkeypatch):
                 "n_above": np.full((subgrid.height, subgrid.width), 1, np.uint8)}, [{"id": scene.id, "status": "ok"}]
 
     monkeypatch.setattr("terrapulse.gee.read_month_gee", fake_month)
-    cache = CellRasterStore(S, db, grid)
+    cache = CellRasterStore(S, db, grid, discover_fn=lambda *_args: ([scene], []))
     lon, lat = S.region.center_lonlat
     initial = mapping(box(lon - .0007, lat - .0007, lon + .0002, lat + .0007))
     expanded = mapping(box(lon - .0007, lat - .0007, lon + .0014, lat + .0007))

@@ -1,13 +1,10 @@
-"""SQLite: metadata only (months, runs, analyses). Rasters live in the Zarr store / analysis folders."""
+"""SQLite persistence for analyses, worker jobs, scene metadata, and sparse-cache indexing."""
 from __future__ import annotations
-import sqlite3, json, hashlib, uuid, datetime as dt
+import sqlite3, json, hashlib, datetime as dt
 from contextlib import contextmanager
 
 MIGRATIONS = [
 """
-CREATE TABLE store_months(month TEXT PRIMARY KEY, status TEXT NOT NULL, scene_ids TEXT NOT NULL, n_scenes INTEGER NOT NULL,
-  n_days INTEGER NOT NULL, valid_fraction REAL, seconds REAL, warnings TEXT, processed_at TEXT NOT NULL, partial_period INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE runs(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, started TEXT NOT NULL, finished TEXT, status TEXT NOT NULL, summary TEXT);
 CREATE TABLE scene_log(scene_id TEXT PRIMARY KEY, acquired TEXT NOT NULL, red TEXT, nir TEXT, scl TEXT, baseline TEXT, first_seen TEXT NOT NULL);
 CREATE TABLE analyses(id TEXT PRIMARY KEY, hash TEXT NOT NULL, geometry TEXT NOT NULL, bbox TEXT NOT NULL, start_year INTEGER NOT NULL, end_year INTEGER NOT NULL,
   status TEXT NOT NULL, stage TEXT, progress TEXT, error TEXT, created TEXT NOT NULL, finished TEXT, signature TEXT,
@@ -46,6 +43,12 @@ CREATE TABLE spatial_cells(
   PRIMARY KEY(grid_version, product_hash, cell_id));
 CREATE INDEX spatial_cells_lookup ON spatial_cells(grid_version, product_hash, cell_x, cell_y);
 """,
+"""
+ALTER TABLE analyses ADD COLUMN product TEXT NOT NULL DEFAULT 'vegetation';
+""",
+"""
+ALTER TABLE cell_products ADD COLUMN product TEXT NOT NULL DEFAULT 'vegetation';
+""",
 ]
 
 def now() -> str: return dt.datetime.now(dt.timezone.utc).isoformat(timespec="microseconds")
@@ -83,44 +86,19 @@ class DB:
                         continue
         finally: c.close()
 
-    # ---- store months
-    def get_month(self, label):
-        r = self.q("SELECT * FROM store_months WHERE month=?", (label,)); return r[0] if r else None
-    def put_month(self, label, status, scene_ids, n_days, valid_fraction, seconds, warnings, partial_period=False):
-        with self.tx() as c:
-            c.execute("INSERT OR REPLACE INTO store_months VALUES(?,?,?,?,?,?,?,?,?,?)",
-                      (label, status, json.dumps(scene_ids), len(scene_ids), n_days, valid_fraction, seconds, json.dumps(warnings), now(), int(partial_period)))
-    def list_months(self): return self.q("SELECT * FROM store_months ORDER BY month")
     def log_scenes(self, scenes):
         with self.tx() as c:
             for s in scenes:
                 c.execute("INSERT OR IGNORE INTO scene_log VALUES(?,?,?,?,?,?,?)", (s.id, s.datetime.isoformat(), s.red, s.nir, s.scl, s.baseline, now()))
-    def month_signature(self, first, last):
-        """Changes whenever any month in the range is re-processed, gains/loses scenes or changes status."""
-        rows = self.q("SELECT month,status,scene_ids,processed_at FROM store_months WHERE month BETWEEN ? AND ? ORDER BY month", (first, last))
-        return hash_json([[r["month"], r["status"], r["scene_ids"], r["processed_at"]] for r in rows])
-
-    # ---- runs
-    def start_run(self, kind):
-        with self.tx() as c: return c.execute("INSERT INTO runs(kind,started,status) VALUES(?,?,'running')", (kind, now())).lastrowid
-    def finish_run(self, rid, status, summary):
-        with self.tx() as c: c.execute("UPDATE runs SET finished=?, status=?, summary=? WHERE id=?", (now(), status, json.dumps(summary), rid))
-    def update_run(self, rid, summary):
-        with self.tx() as c: c.execute("UPDATE runs SET summary=? WHERE id=?", (json.dumps({**summary, "updated": now()}), rid))
-    def interrupt_stale_runs(self):
-        with self.tx() as c: return c.execute("UPDATE runs SET status='interrupted', finished=? WHERE status='running'", (now(),)).rowcount
-    def last_run(self, kind=None):
-        r = self.q("SELECT * FROM runs " + ("WHERE kind=? " if kind else "") + "ORDER BY id DESC LIMIT 1", (kind,) if kind else ())
-        return r[0] if r else None
 
     # ---- analyses
-    def create_analysis(self, aid, h, geometry, bbox, y0, y1, signature):
+    def create_analysis(self, aid, h, geometry, bbox, y0, y1, signature, product="vegetation"):
         with self.tx() as c:
             existing = c.execute("SELECT id FROM analyses WHERE hash=? AND signature=? AND status IN ('queued','running') ORDER BY rowid DESC LIMIT 1",
                                  (h, signature)).fetchone()
             if existing: return existing["id"]
-            c.execute("INSERT INTO analyses(id,hash,geometry,bbox,start_year,end_year,status,stage,created,signature) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                      (aid, h, json.dumps(geometry), json.dumps(bbox), y0, y1, "queued", "queued", now(), signature))
+            c.execute("INSERT INTO analyses(id,hash,geometry,bbox,start_year,end_year,status,stage,created,signature,product) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                      (aid, h, json.dumps(geometry), json.dumps(bbox), y0, y1, "queued", "queued", now(), signature, product))
             c.execute("INSERT INTO processing_jobs(id,kind,status,available_at,created,updated) VALUES(?,'analysis','queued',?,?,?)",
                       (aid, now(), now(), now()))
             return aid
@@ -248,17 +226,17 @@ class DB:
         return rows[0] if rows else None
 
     def put_cell_product(self, grid_version, cell_id, month, product_hash, status, storage_path,
-                         covered_pixels, valid_pixels, scene_ids, warnings, seconds):
+                         covered_pixels, valid_pixels, scene_ids, warnings, seconds, product="vegetation"):
         try:
             _, cell_x, cell_y = cell_id.rsplit("_", 2)
             cell_x, cell_y = int(cell_x), int(cell_y)
         except (ValueError, AttributeError):
             cell_x = cell_y = None
         with self.tx() as c:
-            c.execute("INSERT INTO cell_products VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
-                      "ON CONFLICT(grid_version,cell_id,month,product_hash) DO UPDATE SET status=excluded.status,storage_path=excluded.storage_path,covered_pixels=excluded.covered_pixels,valid_pixels=excluded.valid_pixels,scene_ids=excluded.scene_ids,warnings=excluded.warnings,processed_at=excluded.processed_at,seconds=excluded.seconds",
+            c.execute("INSERT INTO cell_products(grid_version,cell_id,month,product_hash,status,storage_path,covered_pixels,valid_pixels,scene_ids,warnings,processed_at,seconds,product) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                      "ON CONFLICT(grid_version,cell_id,month,product_hash) DO UPDATE SET status=excluded.status,storage_path=excluded.storage_path,covered_pixels=excluded.covered_pixels,valid_pixels=excluded.valid_pixels,scene_ids=excluded.scene_ids,warnings=excluded.warnings,processed_at=excluded.processed_at,seconds=excluded.seconds,product=excluded.product",
                       (grid_version, cell_id, month, product_hash, status, str(storage_path), int(covered_pixels), valid_pixels,
-                       json.dumps(scene_ids), json.dumps(warnings), now(), seconds))
+                       json.dumps(scene_ids), json.dumps(warnings), now(), seconds, product))
             if cell_x is not None:
                 c.execute("INSERT OR IGNORE INTO spatial_cells VALUES(?,?,?,?,?)",
                           (grid_version, product_hash, cell_id, cell_x, cell_y))
@@ -276,7 +254,7 @@ class DB:
         if product_hash is not None: sql += " WHERE product_hash=?"; args = (product_hash,)
         return self.q(sql + " ORDER BY month,cell_id", args)
 
-    def cell_coverage_years(self, grid_version, product_hash=None):
+    def cell_coverage_years(self, grid_version, product_hash=None, product=None):
         """One row per cached cell/year with valid pixels, optionally across product versions."""
         sql = (
             "SELECT cell_id, CAST(substr(month,1,4) AS INTEGER) AS year, COUNT(DISTINCT month) AS months "
@@ -286,6 +264,9 @@ class DB:
         if product_hash is not None:
             sql += "AND product_hash=? "
             args.append(product_hash)
+        if product is not None:
+            sql += "AND product=? "
+            args.append(product)
         sql += ("AND status IN ('valid','partial') AND COALESCE(valid_pixels,0)>0 "
                 "GROUP BY cell_id, substr(month,1,4) ORDER BY cell_id, year")
         return self.q(sql, tuple(args))
@@ -296,7 +277,7 @@ class DB:
             batch = cell_ids[offset:offset+400]
             if not batch: continue
             marks = ",".join("?" for _ in batch)
-            results.extend(self.q(f"SELECT cell_id,month,status,covered_pixels,processed_at FROM cell_products "
+            results.extend(self.q(f"SELECT cell_id,month,status,storage_path,covered_pixels,processed_at FROM cell_products "
                 f"WHERE grid_version=? AND product_hash=? AND cell_id IN ({marks}) AND month BETWEEN ? AND ? ORDER BY month,cell_id",
                 (grid_version, product_hash, *batch, first_month, last_month)))
         return results

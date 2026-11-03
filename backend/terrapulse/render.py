@@ -9,9 +9,9 @@ from rasterio.warp import reproject, Resampling, calculate_default_transform
 
 RAMP_NDVI = [(-.1, (166, 134, 96)), (.1, (214, 200, 160)), (.3, (200, 214, 120)), (.5, (110, 170, 80)), (.7, (40, 120, 60)), (.9, (10, 70, 40))]
 RAMP_INT = [(0, (236, 232, 218)), (3, (190, 210, 140)), (6, (110, 170, 80)), (9, (40, 120, 60)), (12, (10, 70, 40))]
-CLASS_COL = {0: (197, 203, 199, 255), 1: (75, 150, 94, 255)}
+CLASS_COL = {0: (217, 201, 157, 255), 1: (75, 150, 94, 255)}
 ANNUAL_CATEGORY_ITEMS = [
-    {"value": 0, "label": "No season", "key": "no_season_km2", "color": "#c5cbc7"},
+    {"value": 0, "label": "No season", "key": "no_season_km2", "color": "#d9c99d"},
     {"value": 1, "label": "Single season", "key": "single_season_km2", "color": "#c7dfa3"},
     {"value": 2, "label": "Double seasons", "key": "double_seasons_km2", "color": "#8fbd68"},
     {"value": 3, "label": "Triple seasons", "key": "triple_seasons_km2", "color": "#4b965e"},

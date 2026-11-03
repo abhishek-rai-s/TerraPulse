@@ -11,9 +11,10 @@ export function previousYearPeriod(kind: string, period: string): string {
 export function comparisonLeftCandidates(kind: string, periods: string[], rightPeriod: string): string[] {
   const rightIndex = periods.indexOf(rightPeriod);
   if (rightIndex < 0) return [];
-  const previousYear = previousYearPeriod(kind, rightPeriod);
-  return [...new Set([previousYear, ...periods.slice(0, rightIndex).reverse()])]
-    .filter(period => period && period !== rightPeriod && periods.includes(period));
+  const earlier = periods.slice(0, rightIndex);
+  const slot = (period: string) => kind === "annual" ? "" : period.replace(/^\d{4}-/, "");
+  const sameSlot = earlier.filter(period => slot(period) === slot(rightPeriod));
+  return [...new Set([...sameSlot, ...earlier])].filter(period => period && period !== rightPeriod);
 }
 
 export async function findAvailablePeriod(

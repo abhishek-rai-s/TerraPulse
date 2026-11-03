@@ -1,9 +1,12 @@
-import { useEffect, useLayoutEffect, useRef } from "react";
+﻿import { Fragment, lazy, Suspense, useEffect, useLayoutEffect, useRef } from "react";
 import { MapContainer, TileLayer, GeoJSON, ImageOverlay, Pane, Polyline, Polygon, CircleMarker, Tooltip, useMap } from "react-leaflet";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { DrawState, DrawEvent, Pt, rectPolygon } from "../lib/drawing";
 import { Box, pad } from "../lib/bounds";
+import type { BoundaryTileManifest } from "./AdministrativeBoundaryTiles";
+
+const AdministrativeBoundaryTiles = lazy(() => import("./AdministrativeBoundaryTiles"));
 
 const toPt = (map: L.Map, e: MouseEvent | PointerEvent): Pt => { const cp = map.mouseEventToContainerPoint(e); const ll = map.containerPointToLatLng(cp); return { lat: ll.lat, lng: ll.lng, x: cp.x, y: cp.y }; };
 const fromLeaflet = (e: L.LeafletMouseEvent): Pt => ({ lat: e.latlng.lat, lng: e.latlng.lng, x: e.containerPoint.x, y: e.containerPoint.y });
@@ -76,8 +79,9 @@ function InvalidateOnResize() {
   }, [map]);
   return null;
 }
-function ComparePaneClip({ position, hasLeft, hasRight }: { position: number; hasLeft: boolean; hasRight: boolean }) {
+function ComparePaneClip({ position, layers }: { position: number; layers: ComparisonLayer[] }) {
   const map = useMap();
+  const signature = layers.map(layer => `${layer.id}:${layer.left ? 1 : 0}${layer.right ? 1 : 0}`).join("|");
   useLayoutEffect(() => {
     let zoomAnimating = false;
     let zoomFrame = 0;
@@ -97,8 +101,10 @@ function ComparePaneClip({ position, hasLeft, hasRight }: { position: number; ha
           ? `inset(0 ${100 - percent}% 0 0)`
           : `inset(0 0 0 ${percent}%)`;
       };
-      clipImage("compareLeft", "left", hasRight);
-      clipImage("compareRight", "right", hasLeft);
+      for (const layer of layers) {
+        clipImage(`compare-${layer.id}-left`, "left", !!layer.right);
+        clipImage(`compare-${layer.id}-right`, "right", !!layer.left);
+      }
     };
     const scheduleUpdate = () => {
       cancelAnimationFrame(updateFrame);
@@ -107,7 +113,7 @@ function ComparePaneClip({ position, hasLeft, hasRight }: { position: number; ha
     const observeImages = new MutationObserver(scheduleUpdate);
     const observedPanes = new Set<HTMLElement>();
     const observePanes = () => {
-      for (const name of ["compareLeft", "compareRight"]) {
+      for (const name of layers.flatMap(layer => [`compare-${layer.id}-left`, `compare-${layer.id}-right`])) {
         const pane = map.getPane(name);
         if (!pane || observedPanes.has(pane)) continue;
         observedPanes.add(pane);
@@ -154,7 +160,7 @@ function ComparePaneClip({ position, hasLeft, hasRight }: { position: number; ha
       map.off("zoomanim", onZoomAnimation);
       map.off("zoomend", onZoomEnd);
     };
-  }, [map, position, hasLeft, hasRight]);
+  }, [map, position, signature]); // eslint-disable-line
   return null;
 }
 
@@ -223,22 +229,14 @@ function ComparisonDivider({ position, leftPeriod, rightPeriod, onPositionChange
 
 export interface Overlay { url: string; bounds: [[number, number], [number, number]]; opacity: number }
 export interface Basemap { id: string; url: string; subdomains: string; max_zoom: number; attribution: string }
-export interface AdministrativeBoundaryLayer { id: string; features: any }
 export interface CoverageLayer { type: "FeatureCollection"; features: any[]; aggregated?: boolean; resolution_km?: number }
-const BOUNDARY_STYLES: Record<string, L.PathOptions> = {
-  states: { color: "#7a3d25", weight: 2.4, fill: false },
-  districts: { color: "#315b7d", weight: 1.6, fill: false },
-  subdistricts: { color: "#a77a1c", weight: 1.1, fill: false },
-  villages: { color: "#39443f", weight: 0.7, fill: false },
-};
 const coverageColor = (years: number) => years >= 7 ? "#087f5b" : years >= 4 ? "#34a47b" : years >= 2 ? "#f2b84b" : "#f6e7a6";
 const coverageShareColor = (percent: number) => percent >= 80 ? "#087f5b" : percent >= 50 ? "#34a47b" : percent >= 20 ? "#f2b84b" : percent >= 5 ? "#f6e7a6" : "#f3f1de";
-// Draw finer boundaries first so the state outline remains visible above them.
-const BOUNDARY_RENDER_ORDER: Record<string, number> = { villages: 0, subdistricts: 1, districts: 2, states: 3 };
-export interface ComparisonOverlays { left: Overlay | null; right: Overlay | null; position: number }
-interface Props { nav: Box; region: Box; indiaBoundary?: any; basemap: Basemap; aoi: any | null; overlay: Overlay | null; comparison?: ComparisonOverlays | null; onComparisonPositionChange?: (position: number) => void; compareLeftPeriod?: string; compareRightPeriod?: string; administrativeBoundaries?: AdministrativeBoundaryLayer[]; coverage?: CoverageLayer | null; draw: DrawState; dispatch: (e: DrawEvent) => void; onMap: (m: L.Map) => void; searchLocation?: SearchLocation | null; markerVisible?: boolean }
+export interface ComparisonLayer { id: string; zIndex: number; left: Overlay | null; right: Overlay | null }
+export interface ComparisonOverlays { layers: ComparisonLayer[]; position: number }
+interface Props { nav: Box; region: Box; basemap: Basemap; aoi: any | null; vegetationOverlay: Overlay | null; waterOverlay: Overlay | null; comparison?: ComparisonOverlays | null; onComparisonPositionChange?: (position: number) => void; compareLeftPeriod?: string; compareRightPeriod?: string; boundaryTiles?: BoundaryTileManifest | null; boundariesVisible?: boolean; boundariesInteractive?: boolean; onBoundaryTileError?: (message: string) => void; coverage?: CoverageLayer | null; draw: DrawState; dispatch: (e: DrawEvent) => void; onMap: (m: L.Map) => void; searchLocation?: SearchLocation | null; markerVisible?: boolean }
 
-export default function MapView({ nav, region, indiaBoundary, basemap, aoi, overlay, comparison = null, onComparisonPositionChange, compareLeftPeriod = "", compareRightPeriod = "", administrativeBoundaries = [], coverage = null, draw, dispatch, onMap, searchLocation = null, markerVisible = true }: Props) {
+export default function MapView({ nav, region, basemap, aoi, vegetationOverlay, waterOverlay, comparison = null, onComparisonPositionChange, compareLeftPeriod = "", compareRightPeriod = "", boundaryTiles = null, boundariesVisible = true, boundariesInteractive = true, onBoundaryTileError, coverage = null, draw, dispatch, onMap, searchLocation = null, markerVisible = true }: Props) {
   const ring = draw.vertices.map(v => [v.lat, v.lng] as [number, number]);
   const live = draw.hover && draw.phase === "drawing" ? [...ring, [draw.hover.lat, draw.hover.lng] as [number, number]] : ring;
   const rect = draw.phase === "dragging" && draw.start && draw.current ? rectPolygon(draw.start, draw.current).coordinates[0].map(([x, y]) => [y, x] as [number, number]) : null;
@@ -248,9 +246,9 @@ export default function MapView({ nav, region, indiaBoundary, basemap, aoi, over
       <TileLayer key={basemap.id} attribution={basemap.attribution} url={basemap.url} subdomains={sub.length ? sub : "abc"} maxZoom={basemap.max_zoom} />
       <Limits nav={nav} region={region} searchLocation={searchLocation} /><DrawController state={draw} dispatch={dispatch} /><Expose onMap={onMap} /><InvalidateOnResize />
       
-      {indiaBoundary && <GeoJSON key="india-country-outline" data={indiaBoundary} style={{ color: "#f02011", weight: 2.4, fill: false, opacity: 0.9 }} interactive={false} />}
       
-      {overlay && <ImageOverlay key={overlay.url} url={overlay.url} bounds={overlay.bounds} opacity={overlay.opacity} />}
+      {vegetationOverlay && <Pane name="vegetationRaster" style={{ zIndex: 400 }}><ImageOverlay key={vegetationOverlay.url} url={vegetationOverlay.url} bounds={vegetationOverlay.bounds} opacity={vegetationOverlay.opacity} /></Pane>}
+      {waterOverlay && <Pane name="waterRaster" style={{ zIndex: 405 }}><ImageOverlay key={waterOverlay.url} url={waterOverlay.url} bounds={waterOverlay.bounds} opacity={waterOverlay.opacity} /></Pane>}
       {coverage && <GeoJSON key={`coverage-${coverage.features.map(feature => `${feature.properties?.cell_id}-${feature.properties?.year_count}-${feature.properties?.coverage_pct}`).join("|")}`} data={coverage as any} style={feature => ({
         color: coverage.aggregated ? "#68766d" : coverageColor(Number(feature?.properties?.year_count ?? 0)),
         weight: coverage.aggregated ? 0.8 : 0.7,
@@ -271,17 +269,25 @@ export default function MapView({ nav, region, indiaBoundary, basemap, aoi, over
         }
       }} />}
       {comparison && <>
-        {comparison.left && <Pane name="compareLeft" style={{ zIndex: 350 }}><ImageOverlay key={comparison.left.url} url={comparison.left.url} bounds={comparison.left.bounds} opacity={comparison.left.opacity} /></Pane>}
-        {comparison.right && <Pane name="compareRight" style={{ zIndex: 350 }}><ImageOverlay key={comparison.right.url} url={comparison.right.url} bounds={comparison.right.bounds} opacity={comparison.right.opacity} /></Pane>}
-        {(comparison.left || comparison.right) && <ComparePaneClip position={comparison.position} hasLeft={!!comparison.left} hasRight={!!comparison.right} />}
-        {comparison.left && comparison.right && onComparisonPositionChange && <ComparisonDivider position={comparison.position} leftPeriod={compareLeftPeriod} rightPeriod={compareRightPeriod} onPositionChange={onComparisonPositionChange} />}
+        {comparison.layers.map(layer => <Fragment key={layer.id}>
+          {layer.left && <Pane name={`compare-${layer.id}-left`} style={{ zIndex: layer.zIndex }}><ImageOverlay key={layer.left.url} url={layer.left.url} bounds={layer.left.bounds} opacity={layer.left.opacity} /></Pane>}
+          {layer.right && <Pane name={`compare-${layer.id}-right`} style={{ zIndex: layer.zIndex }}><ImageOverlay key={layer.right.url} url={layer.right.url} bounds={layer.right.bounds} opacity={layer.right.opacity} /></Pane>}
+        </Fragment>)}
+        {comparison.layers.length > 0 && <ComparePaneClip position={comparison.position} layers={comparison.layers} />}
+        {comparison.layers.some(layer => layer.left && layer.right) && onComparisonPositionChange && <ComparisonDivider position={comparison.position} leftPeriod={compareLeftPeriod} rightPeriod={compareRightPeriod} onPositionChange={onComparisonPositionChange} />}
       </>}
-      {[...administrativeBoundaries].sort((a, b) => (BOUNDARY_RENDER_ORDER[a.id] ?? -1) - (BOUNDARY_RENDER_ORDER[b.id] ?? -1)).map(boundary => <GeoJSON key={boundary.id} data={boundary.features} style={BOUNDARY_STYLES[boundary.id] ?? BOUNDARY_STYLES.districts} interactive={false} />)}
-      {aoi && <GeoJSON key={JSON.stringify(aoi).length + ":" + JSON.stringify(aoi).slice(-24)} data={aoi} style={{ color: "#0f3d2a", weight: 2.2, fill: false }} />}
+      {boundaryTiles && <Pane name="adminBoundaries" style={{ zIndex: 410, pointerEvents: "none" }}>
+        <Suspense fallback={null}>
+          <AdministrativeBoundaryTiles manifest={boundaryTiles} visible={boundariesVisible} interactive={boundariesInteractive} onError={message => onBoundaryTileError?.(message)} />
+        </Suspense>
+      </Pane>}
+      <Pane name="adminDrawing" style={{ zIndex: 420 }}>
+        {aoi && <GeoJSON key={JSON.stringify(aoi).length + ":" + JSON.stringify(aoi).slice(-24)} data={aoi} style={{ color: "#0f3d2a", weight: 2.2, fill: false }} />}
+        {rect && <Polygon positions={rect} pathOptions={{ color: "#c26a00", weight: 2, fillOpacity: 0.1 }} />}
+        {draw.tool === "polygon" && live.length > 1 && (live.length > 2 ? <Polygon positions={live} pathOptions={{ color: "#c26a00", weight: 2, fillOpacity: 0.1, dashArray: "4 4" }} /> : <Polyline positions={live} pathOptions={{ color: "#c26a00", weight: 2 }} />)}
+        {draw.vertices.map((v, i) => <CircleMarker key={i} center={[v.lat, v.lng]} radius={4} pathOptions={{ color: "#c26a00", fillOpacity: 1 }} />)}
+      </Pane>
       {searchLocation && markerVisible && <SearchMarker location={searchLocation} />}
-      {rect && <Polygon positions={rect} pathOptions={{ color: "#c26a00", weight: 2, fillOpacity: 0.1 }} />}
-      {draw.tool === "polygon" && live.length > 1 && (live.length > 2 ? <Polygon positions={live} pathOptions={{ color: "#c26a00", weight: 2, fillOpacity: 0.1, dashArray: "4 4" }} /> : <Polyline positions={live} pathOptions={{ color: "#c26a00", weight: 2 }} />)}
-      {draw.vertices.map((v, i) => <CircleMarker key={i} center={[v.lat, v.lng]} radius={4} pathOptions={{ color: "#c26a00", fillOpacity: 1 }} />)}
     </MapContainer>
   );
 }

@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+﻿import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { CSSProperties, FormEvent } from "react";
 import L from "leaflet";
 import { get, post, upload, preview, searchPlaces, ApiError } from "./api";
 import Logo from "./components/Logo";
-import MapView, { AdministrativeBoundaryLayer, ComparisonOverlays, CoverageLayer, Overlay, SearchLocation } from "./components/MapView";
+import MapView, { CoverageLayer, Overlay, SearchLocation } from "./components/MapView";
+import { BOUNDARY_LEVELS, BOUNDARY_STYLES, CSS_LINE_TYPES } from "./boundaryStyles";
+import type { BoundaryTileManifest } from "./components/AdministrativeBoundaryTiles";
 import ResultsPanel from "./components/ResultsPanel";
 import WorkspaceStatusBar from "./components/WorkspaceStatusBar";
 import type { MapViewSummary } from "./components/WorkspaceStatusBar";
@@ -14,10 +16,15 @@ import { storeChip } from "./lib/format";
 
 const KINDS: [string, string][] = [["class", "Monthly"], ["season", "Season"], ["annual", "Annual"]];
 const DONE = ["completed", "failed", "interrupted"];
+function mapLayer(product: string, kind: string, period: string) {
+  if (product !== "water") return `${kind}:${period}`;
+  if (kind === "annual") return `annual:${period}`;
+  if (kind === "season") return `season:${period}`;
+  return `class:${period}`;
+}
 function defaultComparisonPeriods(kind: string, periods: string[]): [string, string] {
   const latest = periods[periods.length - 1] ?? "";
-  const previous = previousYearPeriod(kind, latest);
-  return [periods.includes(previous) ? previous : periods[periods.length - 2] ?? latest, latest];
+  return [comparisonLeftCandidates(kind, periods, latest)[0] ?? latest, latest];
 }
 
 export default function App() {
@@ -25,25 +32,32 @@ export default function App() {
   const [draw, dispatch] = useReducer(reduce, initial);
   const [geom, setGeom] = useState<any>(null); const [info, setInfo] = useState<any>(null); const [aoiErr, setAoiErr] = useState("");
   const [y0, setY0] = useState<number | "">(""); const [y1, setY1] = useState<number | "">("");
-  const [a, setA] = useState<any>(null); const [runErr, setRunErr] = useState("");
+  const [vegetationAnalysis, setVegetationAnalysis] = useState<any>(null);
+  const [waterAnalysis, setWaterAnalysis] = useState<any>(null);
+  const [analysisProduct, setAnalysisProduct] = useState<"vegetation" | "water">("vegetation");
+  const a = analysisProduct === "water" ? waterAnalysis : vegetationAnalysis;
+  const [submitting, setSubmitting] = useState(false);
+  const [runErr, setRunErr] = useState("");
   const [basemapId, setBasemapId] = useState(""); const [layers, setLayers] = useState<any>(null);
   const [showBasemaps, setShowBasemaps] = useState(false);
   const [kind, setKind] = useState("class"); const [sel, setSel] = useState(""); const [opacity, setOpacity] = useState(0.85);
   const [mapDisplayMode, setMapDisplayMode] = useState<"timeline" | "compare">("timeline");
   const [compareLeftPeriod, setCompareLeftPeriod] = useState(""); const [compareRightPeriod, setCompareRightPeriod] = useState("");
   const [comparePosition, setComparePosition] = useState(50);
-  const [compareOverlays, setCompareOverlays] = useState<{ left: Overlay | null; right: Overlay | null } | null>(null);
-  const [compareLegends, setCompareLegends] = useState<{ left: any | null; right: any | null } | null>(null);
+  const [compareOverlays, setCompareOverlays] = useState<Record<string, { left: Overlay | null; right: Overlay | null }> | null>(null);
+  const [compareLegends, setCompareLegends] = useState<Record<string, { left: any | null; right: any | null }> | null>(null);
   const [compareError, setCompareError] = useState("");
   const [showOpacity, setShowOpacity] = useState(false);
   const [vegetationVisible, setVegetationVisible] = useState(true);
+  const [waterVisible, setWaterVisible] = useState(true);
   const [boundariesVisible, setBoundariesVisible] = useState(false);
   const [coverageVisible, setCoverageVisible] = useState(false);
   const [coverage, setCoverage] = useState<CoverageLayer | null>(null);
   const [coverageMessage, setCoverageMessage] = useState("");
-  const [boundaryLayers, setBoundaryLayers] = useState<AdministrativeBoundaryLayer[]>([]);
   const [boundaryBusy, setBoundaryBusy] = useState(false);
   const [boundaryError, setBoundaryError] = useState("");
+  const [boundaryTileManifest, setBoundaryTileManifest] = useState<BoundaryTileManifest | null>(null);
+  const [boundaryMode, setBoundaryMode] = useState<"disabled" | "loading" | "tiles" | "error">("disabled");
   const [playing, setPlaying] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState<SearchLocation[]>([]);
@@ -53,7 +67,11 @@ export default function App() {
   const [searchError, setSearchError] = useState("");
   const [searchBusy, setSearchBusy] = useState(false);
   const [markerVisible, setMarkerVisible] = useState(false);
-  const [overlay, setOverlay] = useState<Overlay | null>(null); const [legend, setLegend] = useState<any>(null); const [ovErr, setOvErr] = useState("");
+  const [vegetationOverlay, setVegetationOverlay] = useState<Overlay | null>(null);
+  const [waterOverlay, setWaterOverlay] = useState<Overlay | null>(null);
+  const [vegetationLegend, setVegetationLegend] = useState<any>(null);
+  const [waterLegend, setWaterLegend] = useState<any>(null);
+  const [ovErr, setOvErr] = useState("");
   const [climateSelection, setClimateSelection] = useState<{ geometry: any; startYear: number | ""; endYear: number | "" } | null>(null);
   const [previewSettledKey, setPreviewSettledKey] = useState("");
   const [helpOpen, setHelpOpen] = useState(false);
@@ -70,7 +88,7 @@ export default function App() {
   const opacityToggle = useRef<HTMLButtonElement>(null);
   const opacityPopover = useRef<HTMLDivElement>(null);
 
-  useEffect(() => { get("/api/config").then(c => { setCfg(c); setStore(c.store); setBasemapId(c.default_basemap); setY0(c.start_year); setY1(new Date().getFullYear()); }).catch(e => setFatal(e.message)); }, []);
+  useEffect(() => { get("/api/config").then(c => { setCfg(c); setStore(c.store); setBasemapId(c.default_basemap); setY0(Math.max(c.start_year, c.water_start_year ?? c.start_year)); setY1(new Date().getFullYear()); }).catch(e => setFatal(e.message)); }, []);
   useEffect(() => { const h = setInterval(() => get("/api/store/status").then(setStore).catch(() => {}), 8000); return () => clearInterval(h); }, []);
   useEffect(() => {
     if (!helpOpen) return;
@@ -149,50 +167,38 @@ export default function App() {
     };
   }, [mapInstance]);
   useEffect(() => {
-    if (!mapInstance || !boundariesVisible) {
-      setBoundaryLayers([]);
+    if (!mapInstance) return;
+    if (!boundariesVisible) {
+      setBoundaryMode(boundaryTileManifest ? "tiles" : "disabled");
       setBoundaryBusy(false);
       return;
     }
-    let disposed = false;
-    let timer = 0;
-    let requestId = 0;
-    const loadBoundaries = async (id: number) => {
-      const bounds = mapInstance.getBounds();
-      const params = new URLSearchParams({
-        west: bounds.getWest().toFixed(6),
-        south: bounds.getSouth().toFixed(6),
-        east: bounds.getEast().toFixed(6),
-        north: bounds.getNorth().toFixed(6),
-        zoom: String(Math.floor(mapInstance.getZoom())),
-      });
-      setBoundaryBusy(true);
+    if (boundaryTileManifest) {
+      setBoundaryMode("tiles");
+      setBoundaryBusy(false);
       setBoundaryError("");
-      try {
-        const response = await get<{ layers: AdministrativeBoundaryLayer[] }>(`/api/boundaries?${params}`);
-        if (!disposed && id === requestId) setBoundaryLayers(response.layers);
-      } catch (error) {
-        if (!disposed && id === requestId) {
-          setBoundaryLayers([]);
-          setBoundaryError(error instanceof Error ? error.message : "Could not load administrative boundaries.");
-        }
-      } finally {
-        if (!disposed && id === requestId) setBoundaryBusy(false);
-      }
-    };
-    const scheduleLoad = () => {
-      const id = ++requestId;
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => { void loadBoundaries(id); }, 250);
-    };
-    mapInstance.on("moveend", scheduleLoad);
-    scheduleLoad();
-    return () => {
-      disposed = true;
-      window.clearTimeout(timer);
-      mapInstance.off("moveend", scheduleLoad);
-    };
-  }, [mapInstance, boundariesVisible]);
+      return;
+    }
+    let disposed = false;
+    setBoundaryMode("loading");
+    setBoundaryBusy(true);
+    setBoundaryError("");
+    get<BoundaryTileManifest>("/api/boundaries/tiles/manifest")
+      .then(manifest => {
+        if (disposed) return;
+        setBoundaryTileManifest(manifest);
+        setBoundaryMode("tiles");
+      })
+      .catch(error => {
+        if (disposed) return;
+        setBoundaryMode("error");
+        setBoundaryError(error instanceof Error ? error.message : "Could not load administrative boundaries.");
+      })
+      .finally(() => {
+        if (!disposed) setBoundaryBusy(false);
+      });
+    return () => { disposed = true; };
+  }, [mapInstance, boundariesVisible, boundaryTileManifest]);
   useEffect(() => {
     if (!mapInstance || !coverageVisible) {
       setCoverage(null);
@@ -237,7 +243,8 @@ export default function App() {
     };
   }, [mapInstance, coverageVisible, store?.last_processed_at]);
   const years: number[] = store?.years_available ?? [];
-  const selectableYears = cfg ? Array.from({ length: new Date().getFullYear() - cfg.start_year + 1 }, (_, i) => cfg.start_year + i) : [];
+  const firstSelectableYear = cfg ? Math.max(cfg.start_year, cfg.water_start_year ?? cfg.start_year) : 0;
+  const selectableYears = cfg ? Array.from({ length: new Date().getFullYear() - firstSelectableYear + 1 }, (_, i) => firstSelectableYear + i) : [];
 
   // ---- area of interest
   const accept = useCallback(async (g: any, pre?: any) => {
@@ -250,7 +257,7 @@ export default function App() {
     void post<{ cancelled: number; requested: number }>("/api/jobs/cancel-all", {}).catch(error => {
       setRunErr(`Could not cancel background jobs: ${error instanceof Error ? error.message : "request failed"}`);
     });
-    setGeom(null); setInfo(null); setAoiErr(""); setA(null); setOverlay(null); setLegend(null); setLayers(null); setClimateSelection(null); setPlaying(false); setMapDisplayMode("timeline"); setCompareOverlays(null); setCompareLegends(null); setCompareError(""); dispatch({ t: "selectTool", tool: "none" });
+    setGeom(null); setInfo(null); setAoiErr(""); setVegetationAnalysis(null); setWaterAnalysis(null); setVegetationOverlay(null); setWaterOverlay(null); setVegetationLegend(null); setWaterLegend(null); setLayers(null); setClimateSelection(null); setPlaying(false); setMapDisplayMode("timeline"); setCompareOverlays(null); setCompareLegends(null); setCompareError(""); dispatch({ t: "selectTool", tool: "none" });
   };
   const zoomAoi = () => {
     if (!info || !map.current) return;
@@ -262,14 +269,39 @@ export default function App() {
 
   // ---- analysis lifecycle
   const run = async () => {
-    setRunErr(""); setA(null); setOverlay(null); setLegend(null); setLayers(null); setPlaying(false); setMapDisplayMode("timeline"); setCompareOverlays(null); setCompareLegends(null); setCompareError(""); setVegetationVisible(true); exportStarted.current = null;
+    setSubmitting(true);
+    setRunErr(""); setVegetationAnalysis(null); setWaterAnalysis(null); setAnalysisProduct("vegetation"); setVegetationOverlay(null); setWaterOverlay(null); setVegetationLegend(null); setWaterLegend(null); setLayers(null); setPlaying(false); setMapDisplayMode("timeline"); setCompareOverlays(null); setCompareLegends(null); setCompareError(""); setVegetationVisible(true); setWaterVisible(true); exportStarted.current = null;
     setClimateSelection({ geometry: geom, startYear: y0, endYear: y1 });
-    try { const r = await post("/api/analyses", { geometry: geom, start_year: y0, end_year: y1 }); setA(await get(`/api/analyses/${r.id}`)); } catch (e) { setRunErr((e as ApiError).message); }
+    const body = { geometry: geom, start_year: y0, end_year: y1 };
+    const submitted = await Promise.allSettled([
+      post("/api/analyses", { ...body, product: "vegetation" }),
+      post("/api/analyses", { ...body, product: "water" }),
+    ]);
+    const results = await Promise.all(submitted.map(async (response) => {
+      if (response.status === "rejected") return response;
+      try { return { status: "fulfilled" as const, value: await get(`/api/analyses/${response.value.id}`) }; }
+      catch (reason) { return { status: "rejected" as const, reason }; }
+    }));
+    if (results[0].status === "fulfilled") setVegetationAnalysis(results[0].value);
+    if (results[1].status === "fulfilled") setWaterAnalysis(results[1].value);
+    const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+    if (failed) setRunErr(`Could not start both analyses: ${failed.reason instanceof Error ? failed.reason.message : "request failed"}`);
+    setSubmitting(false);
   };
   useEffect(() => {
-    if (!a || (DONE.includes(a.status) && !["queued", "running"].includes(a.export?.status))) return;
-    const h = setInterval(async () => { const n = await get(`/api/analyses/${a.id}`).catch(() => null); if (n) setA(n); }, 1000); return () => clearInterval(h);
-  }, [a?.id, a?.status, a?.export?.status]);
+    const pending = [
+      { analysis: vegetationAnalysis, update: setVegetationAnalysis },
+      { analysis: waterAnalysis, update: setWaterAnalysis },
+    ].filter(({ analysis }) => analysis && (!DONE.includes(analysis.status) || ["queued", "running"].includes(analysis.export?.status)));
+    if (!pending.length) return;
+    const h = setInterval(() => {
+      pending.forEach(({ analysis, update }) => {
+        void get(`/api/analyses/${analysis.id}`).then(update).catch(() => {});
+      });
+    }, 1000);
+    return () => clearInterval(h);
+  }, [vegetationAnalysis?.id, vegetationAnalysis?.status, vegetationAnalysis?.export?.status,
+    waterAnalysis?.id, waterAnalysis?.status, waterAnalysis?.export?.status]);
   useEffect(() => {
     if (a?.status !== "completed") return; get(`/api/analyses/${a.id}/layers`).then(l => {
       setLayers(l); setKind("class"); setSel(l.months[l.months.length - 1] ?? "");
@@ -293,7 +325,7 @@ export default function App() {
     const resolveDefaults = async () => {
       const isAvailable = async (period: string) => {
         try {
-          const image = await preview(a.id, `${kind}:${period}`);
+          const image = await preview(a.id, mapLayer(a.product, kind, period));
           URL.revokeObjectURL(image.url);
           return true;
         } catch (error) {
@@ -323,73 +355,85 @@ export default function App() {
     return () => window.clearTimeout(frame);
   }, [playing, options, sel]);
   useEffect(() => {
-    if (mapDisplayMode !== "timeline" || !a || a.status !== "completed" || !sel || !options.includes(sel)) return; let dead = false; const key = `${a.id}:${kind}:${sel}`; setPreviewSettledKey(""); setOvErr("");
-    preview(a.id, `${kind}:${sel}`).then(p => { if (!dead) { setOverlay({ url: p.url, bounds: p.bounds, opacity }); setLegend(p.legend); setPreviewSettledKey(key); } else URL.revokeObjectURL(p.url); }).catch(e => {
-      if (!dead) {
-        if (e instanceof ApiError && e.code === "layer_not_found") {
-          const currentIndex = options.indexOf(sel);
-          const previousPeriods = currentIndex > 0 ? options.slice(0, currentIndex) : [];
-          const isAvailable = async (period: string) => {
-            try {
-              const image = await preview(a.id, `${kind}:${period}`);
-              URL.revokeObjectURL(image.url);
-              return true;
-            } catch (error) {
-              if (error instanceof ApiError && error.code === "layer_not_found") return false;
-              throw error;
-            }
-          };
-          void findAvailablePeriod(previousPeriods.reverse(), isAvailable).then(period => {
-            if (dead) return;
-            if (period) {
-              setOverlay(null);
-              setOvErr("");
-              setSel(period);
-            } else {
-              setOvErr("No valid vegetation map is available for this period or any earlier period.");
-              setOverlay(null);
-            }
-          }).catch(error => {
-            if (!dead) setOvErr(error instanceof Error ? error.message : "Could not load an available map period.");
-          });
-          return;
+    if (mapDisplayMode !== "timeline" || !sel || !options.includes(sel) ||
+        ![vegetationAnalysis, waterAnalysis].some(analysis => analysis?.status === "completed")) return;
+    let dead = false;
+    const key = `${a?.id}:${kind}:${sel}`;
+    setPreviewSettledKey("");
+    setOvErr("");
+    const products = [
+      { product: "vegetation", analysis: vegetationAnalysis },
+      { product: "water", analysis: waterAnalysis },
+    ] as const;
+    const requests = products.map(async ({ product, analysis }) => {
+      if (analysis?.status !== "completed") return { product, image: null, error: null };
+      try {
+        const image = await preview(analysis.id, mapLayer(product, kind, sel));
+        return { product, image, error: null };
+      } catch (error) {
+        if (error instanceof ApiError && error.code === "layer_not_found") {
+          return { product, image: null, error: null };
         }
-        const message = e instanceof ApiError ? e.message : "Could not load the selected map layer.";
-        setOvErr(message === "No valid data in this period" || message.startsWith("No data for ") ? "No valid data in this period" : message);
-        setOverlay(null);
-        setPreviewSettledKey(key);
+        return { product, image: null, error };
       }
     });
+    void Promise.all(requests).then(results => {
+      if (dead) {
+        results.forEach(result => { if (result.image) URL.revokeObjectURL(result.image.url); });
+        return;
+      }
+      const vegetation = results.find(result => result.product === "vegetation");
+      const water = results.find(result => result.product === "water");
+      setVegetationOverlay(vegetation?.image ? { ...vegetation.image, opacity } : null);
+      setWaterOverlay(water?.image ? { ...water.image, opacity } : null);
+      setVegetationLegend(vegetation?.image?.legend ?? null);
+      setWaterLegend(water?.image?.legend ?? null);
+      const errors = results.filter(result => result.error).map(result =>
+        `${result.product === "water" ? "Surface Water" : "Vegetation"}: ${result.error instanceof Error ? result.error.message : "Could not load the map layer."}`,
+      );
+      setOvErr(errors.join(" "));
+      setPreviewSettledKey(key);
+    });
     return () => { dead = true; };
-  }, [a?.id, a?.status, kind, sel, layers, mapDisplayMode]); // eslint-disable-line
+  }, [vegetationAnalysis?.id, vegetationAnalysis?.status, waterAnalysis?.id, waterAnalysis?.status,
+    a?.id, kind, sel, layers, mapDisplayMode, options]);
   useEffect(() => {
-    if (mapDisplayMode !== "compare" || !vegetationVisible || !a || a.status !== "completed" || !options.includes(compareLeftPeriod) || !options.includes(compareRightPeriod)) {
+    const completed = ([["vegetation", vegetationAnalysis], ["water", waterAnalysis]] as const)
+      .filter(([, analysis]) => analysis?.status === "completed");
+    if (mapDisplayMode !== "compare" || !completed.length || !options.includes(compareLeftPeriod) || !options.includes(compareRightPeriod)) {
       setCompareOverlays(null); setCompareLegends(null); setCompareError("");
       return;
     }
     let cancelled = false;
-    let urls: string[] = [];
+    const urls: string[] = [];
     setCompareOverlays(null); setCompareLegends(null); setCompareError("");
-    Promise.allSettled([
-      preview(a.id, `${kind}:${compareLeftPeriod}`),
-      preview(a.id, `${kind}:${compareRightPeriod}`),
-    ]).then(results => {
-      const left = results[0].status === "fulfilled" ? results[0].value : null;
-      const right = results[1].status === "fulfilled" ? results[1].value : null;
-      if (cancelled) { if (left) URL.revokeObjectURL(left.url); if (right) URL.revokeObjectURL(right.url); return; }
-      if (left) urls.push(left.url);
-      if (right) urls.push(right.url);
-      if (!left && !right) {
-        const failure = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
-        setCompareError(failure?.reason instanceof Error ? failure.reason.message : "Neither selected period has a map available for this AOI.");
+    Promise.all(completed.map(async ([product, analysis]) => {
+      const [left, right] = await Promise.allSettled([
+        preview(analysis!.id, mapLayer(product, kind, compareLeftPeriod)),
+        preview(analysis!.id, mapLayer(product, kind, compareRightPeriod)),
+      ]);
+      return { product, left, right };
+    })).then(results => {
+      const value = (result: PromiseSettledResult<any>) => result.status === "fulfilled" ? result.value : null;
+      const loaded = results.map(({ product, left, right }) => ({ product, left: value(left), right: value(right), failure: [left, right].find((r): r is PromiseRejectedResult => r.status === "rejected") }));
+      if (cancelled) { loaded.forEach(item => { if (item.left) URL.revokeObjectURL(item.left.url); if (item.right) URL.revokeObjectURL(item.right.url); }); return; }
+      loaded.forEach(item => { if (item.left) urls.push(item.left.url); if (item.right) urls.push(item.right.url); });
+      if (!loaded.some(item => item.left || item.right)) {
+        setCompareError(loaded.find(item => item.failure)?.failure?.reason?.message ?? "Neither selected period has a map available for this AOI.");
         return;
       }
-      setCompareOverlays({ left: left ? { ...left, opacity } : null, right: right ? { ...right, opacity } : null });
-      setCompareLegends({ left: left?.legend ?? null, right: right?.legend ?? null });
-      if (!left || !right) setCompareError(`No valid vegetation map is available for the ${left ? "right" : "left"} period in this AOI. Choose another period to compare.`);
+      const overlays: Record<string, { left: Overlay | null; right: Overlay | null }> = {};
+      const legends: Record<string, { left: any | null; right: any | null }> = {};
+      loaded.forEach(item => {
+        overlays[item.product] = { left: item.left ? { ...item.left, opacity } : null, right: item.right ? { ...item.right, opacity } : null };
+        legends[item.product] = { left: item.left?.legend ?? null, right: item.right?.legend ?? null };
+      });
+      setCompareOverlays(overlays); setCompareLegends(legends);
+      const missing = loaded.filter(item => !item.left || !item.right).map(item => `${item.product === "water" ? "Surface Water" : "Vegetation"} (${item.left ? "right" : "left"} period)`);
+      if (missing.length) setCompareError(`No valid map for ${missing.join(", ")} in this AOI. Choose another period to compare.`);
     });
     return () => { cancelled = true; urls.forEach(url => URL.revokeObjectURL(url)); };
-  }, [mapDisplayMode, vegetationVisible, a?.id, a?.status, kind, compareLeftPeriod, compareRightPeriod, options]);
+  }, [mapDisplayMode, vegetationAnalysis?.id, vegetationAnalysis?.status, waterAnalysis?.id, waterAnalysis?.status, kind, compareLeftPeriod, compareRightPeriod, options]);
   useEffect(() => {
     if (!a || a.status !== "completed" || !a.result || !layers || !sel || !options.includes(sel) ||
         previewSettledKey !== `${a.id}:${kind}:${sel}` || autoZoomedAnalysis.current === a.id) return;
@@ -439,7 +483,12 @@ export default function App() {
 
   const startExport = async () => {
     if (!a) return; if (a.export?.status === "ready") { window.location.href = `/api/analyses/${a.id}/download/zip`; return; }
-    try { await post(`/api/analyses/${a.id}/export`); exportStarted.current = a.id; setA(await get(`/api/analyses/${a.id}`)); } catch (e) { setRunErr((e as ApiError).message); }
+    try {
+      await post(`/api/analyses/${a.id}/export`);
+      exportStarted.current = a.id;
+      const updated = await get(`/api/analyses/${a.id}`);
+      if (analysisProduct === "water") setWaterAnalysis(updated); else setVegetationAnalysis(updated);
+    } catch (e) { setRunErr((e as ApiError).message); }
   };
   useEffect(() => { if (a?.export?.status === "ready" && exportStarted.current === a.id) { exportStarted.current = null; window.location.href = `/api/analyses/${a.id}/download/zip`; } }, [a?.export?.status, a?.id]);
   const resizePanel = (clientX: number) => {
@@ -452,13 +501,19 @@ export default function App() {
   if (fatal) return <div style={{ padding: 32 }}><h2>Backend not reachable</h2><p className="err">{fatal}</p><p>Start it with <code>scripts\start-backend.ps1</code>, then reload.</p></div>;
   if (!cfg || !basemap) return <div style={{ padding: 32 }} className="muted">Loading…</div>;
 
-  const busy = a && !DONE.includes(a.status); const canRun = !!geom && y0 !== "" && y1 !== "" && y0 <= y1 && !busy && store?.ready;
-  const showAnalysisPanel = a?.status === "completed" && !!a.result;
-  const pr = a?.progress; const pct = pr?.total ? Math.round(100 * pr.done / pr.total) : 0; const ar = store?.active_run;
+  const busy = submitting || [vegetationAnalysis, waterAnalysis].some(analysis => analysis && !DONE.includes(analysis.status));
+  const canRun = !!geom && y0 !== "" && y1 !== "" && y0 <= y1 && !busy && store?.ready;
+  const showAnalysisPanel = [vegetationAnalysis, waterAnalysis].some(analysis => analysis?.status === "completed" && !!analysis.result);
+  const pendingAnalyses = [vegetationAnalysis, waterAnalysis].filter(analysis => analysis && !DONE.includes(analysis.status));
+  const runningAnalysis = pendingAnalyses.find(analysis => analysis.status !== "queued") ?? pendingAnalyses[0];
+  const waitingProducts = pendingAnalyses.filter(analysis => analysis !== runningAnalysis).map(analysis => analysis.product === "water" ? "Surface Water" : "Vegetation");
+  const statusAnalysis = runningAnalysis ?? a;
+  const completedProducts = [
+    vegetationAnalysis?.status === "completed" && vegetationAnalysis.result ? "Vegetation" : null,
+    waterAnalysis?.status === "completed" && waterAnalysis.result ? "Surface Water" : null,
+  ].filter(Boolean);
+  const pr = statusAnalysis?.progress; const pct = pr?.total ? Math.round(100 * pr.done / pr.total) : 0;
   const downloadStatus = store ? storeChip(store) : null;
-  const missingYears = y0 !== "" && y1 !== "" && y1 >= y0 && store?.by_year
-    ? years.filter(y => y >= y0 && y <= y1 && store.by_year[y] && store.by_year[y].done < store.by_year[y].expected)
-    : [];
 
   const renderLegendContent = (value: any) => value && <div className="layer-legend">
     {value.type === "classes" ? value.items.map((item: any) => <div key={item.label}><span className={item.color ? "sw" : "sw no-data"} style={{ background: item.color ?? "repeating-linear-gradient(45deg,#d5dad7,#d5dad7 2px,#fff 2px,#fff 4px)" }} />{item.label}</div>)
@@ -546,6 +601,7 @@ export default function App() {
             <label className="field">To<select value={y1} onChange={e => { const v = Number(e.target.value); setY1(v); if (y0 !== "" && v < y0) setY0(v); }} disabled={!selectableYears.length}>{selectableYears.map(y => <option key={y}>{y}</option>)}</select></label></div>
         </section>
         <section className="step analyse-step"><h3><b>3</b> Analysis</h3>
+          <p className="analysis-products"> </p>
           <button className="primary block analysis-run-button" disabled={!canRun} onClick={run}>
             {!busy && <svg aria-hidden="true" viewBox="0 0 16 16"><path d="M5 3.5 12 8l-7 4.5v-9Z" /></svg>}
             {busy ? "Working…" : "Run analysis"}
@@ -556,6 +612,7 @@ export default function App() {
             {a?.status === "completed"
               ? <a className="download-link" href={`/api/analyses/${a.id}/download/monthly.csv`}>Monthly CSV</a>
               : <button className="download-link" disabled>Monthly CSV</button>}
+
             <button className="download-link" onClick={startExport} disabled={a?.status !== "completed" || ["queued", "running"].includes(a?.export?.status)}
               title={["queued", "running"].includes(a?.export?.status) ? "Preparing ZIP download" : "Download all results as a ZIP"}>
               {["queued", "running"].includes(a?.export?.status) ? `ZIP ${a.export.progress?.total ? `${a.export.progress.done}/${a.export.progress.total}` : "…"}` : a?.export?.status === "ready" ? "All (ZIP) ↓" : "All (ZIP)"}
@@ -563,19 +620,18 @@ export default function App() {
           </div>
         </section>
     </aside>
-    <div className={`controls-statusbar${busy ? " is-busy" : ""}`} role={runErr || a?.status === "failed" || aoiErr || draw.error ? "alert" : "status"} aria-live="polite">
+    <div className={`controls-statusbar${busy ? " is-busy" : ""}`} role={runErr || vegetationAnalysis?.status === "failed" || waterAnalysis?.status === "failed" || aoiErr || draw.error ? "alert" : "status"} aria-live="polite">
       {busy ? <>
         <div className="controls-progress" role="progressbar" aria-label="Analysis progress" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}><i style={{ width: `${pct}%` }} /></div>
-        <span className="controls-status-message">{a.status === "queued" ? "Queued…" : pr?.label ? `${a.stage === "cache_check" ? "Checking cached data" : a.stage === "cache" ? "Downloading new data" : "Analyzing"} · ${pr.done}/${pr.total}` : "Starting analysis…"}</span>
+        <span className="controls-status-message">{completedProducts.length ? `${completedProducts.join(" and ")} complete · ` : ""}{statusAnalysis?.status === "queued" ? "Starting analysis…" : pr?.label ? `${statusAnalysis.product === "water" ? "Surface Water" : "Vegetation"} · ${statusAnalysis.stage === "cache_check" ? "Checking cached data" : statusAnalysis.stage === "cache" ? "Preparing monthly products" : "Analyzing"} · ${pr.done}/${pr.total}` : "Starting analyses…"}{waitingProducts.length && statusAnalysis?.status !== "queued" ? ` · ${waitingProducts.join(" and ")} next` : ""}</span>
       </> : runErr ? <span className="controls-status-message is-error">{runErr}</span>
-        : a?.status === "failed" || a?.status === "interrupted" ? <span className={`controls-status-message${a.status === "failed" ? " is-error" : " is-warning"}`}>{a.error}</span>
+        : vegetationAnalysis?.status === "failed" || waterAnalysis?.status === "failed" || vegetationAnalysis?.status === "interrupted" || waterAnalysis?.status === "interrupted" ? <span className={`controls-status-message${vegetationAnalysis?.status === "failed" || waterAnalysis?.status === "failed" ? " is-error" : " is-warning"}`}>{vegetationAnalysis?.status === "failed" || vegetationAnalysis?.status === "interrupted" ? `Vegetation: ${vegetationAnalysis.error}` : `Surface Water: ${waterAnalysis?.error}`}</span>
           : a?.export?.error ? <span className="controls-status-message is-error">{a.export.error}</span>
             : draw.error || aoiErr ? <span className="controls-status-message is-error">{draw.error || aoiErr}</span>
-              : !store?.ready ? <span className="controls-status-message is-warning">{ar ? `Data download in progress. Analysis will be available when data is stored (${ar.current}).` : store?.problem ?? "No data downloaded yet. Run scripts\\bootstrap.ps1 once; it can be paused and resumed."}</span>
+              : !store?.ready ? <span className="controls-status-message is-warning">{store?.problem ?? "Analysis storage is unavailable."}</span>
                 : draw.tool === "polygon" ? <span className="controls-status-message">{draw.vertices.length} vertices. Click to add; double-click or press Enter to finish; Esc cancels.</span>
                   : draw.tool === "rectangle" ? <span className="controls-status-message">Press and drag on the map.</span>
-                    : missingYears.length ? <span className="controls-status-message is-warning">Not fully downloaded: {missingYears.map(y => `${y} (${store.by_year[y].done}/${store.by_year[y].expected})`).join(", ")}. Gaps appear as “not downloaded”.</span>
-                      : store?.failed_months?.length ? <span className="controls-status-message is-warning">{store.failed_months.length} month(s) failed; the next update will retry them.</span>
+                    : store?.failed_months?.length ? <span className="controls-status-message is-warning">{store.failed_months.length} cell-month product(s) failed; retry the analysis to try again.</span>
                         : <span className="controls-status-message is-empty">&nbsp;</span>}
       {info?.area_km2 != null && <strong className="controls-status-area">AOI area: {Number(info.area_km2).toFixed(2)} km²</strong>}
     </div>
@@ -583,7 +639,7 @@ export default function App() {
       <main ref={main} className={`main${showAnalysisPanel ? " has-results" : ""}`} style={{ "--analysis-panel-width": `${panelWidth}%` } as CSSProperties}>
         <div className="mapbox">
           <aside className="map-left-dock" aria-label="Map layers and legend">
-            {layers && <section className="map-period-selector" aria-label="Vegetation map period">
+            {layers && <section className="map-period-selector" aria-label="Map period">
               <label className="layer-period-label">
                 <span>Map period</span>
                 <select value={kind} onChange={event => { setPlaying(false); setKind(event.target.value); }} aria-label="Month, season, or year">
@@ -591,29 +647,47 @@ export default function App() {
                 </select>
               </label>
             </section>}
-            {layers && <section className="layer-legend-panel vegetation-layer-legend" aria-label="Vegetation legend">
+            {layers && <section className="layer-legend-panel vegetation-layer-legend" aria-label="Analysis layers">
               <div className="vegetation-legend-heading">
-                <label className="layer-group-title muted layer-legend-title"><input type="checkbox" checked={vegetationVisible} onChange={event => setVegetationVisible(event.target.checked)} />Vegetation</label>
-                <button ref={opacityToggle} className="opacity-icon-toggle" type="button" aria-label="Vegetation layer opacity" aria-expanded={showOpacity} title={`Layer opacity: ${Math.round(opacity * 100)}%`} onClick={() => setShowOpacity(value => !value)}>
+                <span className="layer-group-title muted layer-legend-title">Analysis layers</span>
+                <button ref={opacityToggle} className="opacity-icon-toggle" type="button" aria-label="Analysis layer opacity" aria-expanded={showOpacity} title={`Layer opacity: ${Math.round(opacity * 100)}%`} onClick={() => setShowOpacity(value => !value)}>
                   <svg aria-hidden="true" viewBox="0 0 24 24"><defs><clipPath id="vegetation-opacity-icon-clip"><circle cx="12" cy="12" r="8.5" /></clipPath></defs><g clipPath="url(#vegetation-opacity-icon-clip)"><path d="M12 3.5v17m2.5-17v17m2.5-17v17m2.5-17v17m2.5-17v17" /></g><circle cx="12" cy="12" r="8.5" /></svg>
                 </button>
-                {showOpacity && <div ref={opacityPopover} className="opacity-popover" role="group" aria-label="Vegetation layer opacity"><label htmlFor="layer-opacity-slider">Layer opacity <output>{Math.round(opacity * 100)}%</output></label><input id="layer-opacity-slider" type="range" min="0.2" max="1" step="0.05" value={opacity} onChange={event => setOpacity(Number(event.target.value))} /></div>}
+                {showOpacity && <div ref={opacityPopover} className="opacity-popover" role="group" aria-label="Analysis layer opacity"><label htmlFor="layer-opacity-slider">Layer opacity <output>{Math.round(opacity * 100)}%</output></label><input id="layer-opacity-slider" type="range" min="0.2" max="1" step="0.05" value={opacity} onChange={event => setOpacity(Number(event.target.value))} /></div>}
               </div>
-              {vegetationVisible && mapDisplayMode === "timeline" && renderLegendContent(legend)}
-              {vegetationVisible && mapDisplayMode === "compare" && renderLegendContent(compareLegends?.left ?? compareLegends?.right)}
-              {vegetationVisible && mapDisplayMode === "compare" && compareError && <span className="compare-error" role="alert">{compareError}</span>}
-              {vegetationVisible && mapDisplayMode === "compare" && !compareLegends && !compareError && <span className="muted" role="status">Loading comparison maps…</span>}
+              {(mapDisplayMode === "timeline" ? vegetationOverlay : compareOverlays?.vegetation) && <div className="map-product-legend">
+                <label><input type="checkbox" checked={vegetationVisible} onChange={event => setVegetationVisible(event.target.checked)} /><b>Vegetation</b></label>
+                {vegetationVisible && mapDisplayMode === "timeline" && renderLegendContent(vegetationLegend)}
+                {vegetationVisible && mapDisplayMode === "compare" && renderLegendContent(compareLegends?.vegetation?.left ?? compareLegends?.vegetation?.right)}
+              </div>}
+              {(mapDisplayMode === "timeline" ? waterOverlay : compareOverlays?.water) && <div className="map-product-legend water-map-legend">
+                <label><input type="checkbox" checked={waterVisible} onChange={event => setWaterVisible(event.target.checked)} /><b>Surface Water</b></label>
+                {waterVisible && mapDisplayMode === "timeline" && renderLegendContent(waterLegend)}
+                {waterVisible && mapDisplayMode === "compare" && renderLegendContent(compareLegends?.water?.left ?? compareLegends?.water?.right)}
+              </div>}
+              {mapDisplayMode === "compare" && compareError && <span className="compare-error" role="alert">{compareError}</span>}
+              {mapDisplayMode === "compare" && !compareLegends && !compareError && <span className="muted" role="status">Loading comparison maps…</span>}
               {ovErr && <span className="err" role="status">{ovErr}</span>}
             </section>}
             {/* Keep administrative boundaries last; new map layers belong above this section. */}
             <section className="layer-settings admin-boundary-settings" aria-label="Administrative boundaries">
               <label className="layer-group-title muted layer-legend-title"><input type="checkbox" checked={boundariesVisible} onChange={event => setBoundariesVisible(event.target.checked)} />Administrative Boundaries</label>
-              {boundariesVisible && <div className="boundary-levels layer-legend" aria-label="Administrative boundaries legend"><div><i className="boundary-line boundary-state" />State</div><div><i className="boundary-line boundary-district" />District</div><div><i className="boundary-line boundary-subdistrict" />Sub-district</div><div><i className="boundary-line boundary-village" />Village</div></div>}
-              {boundaryBusy && <span className="muted" role="status">Loading administrative boundaries…</span>}{boundaryError && <span className="err" role="alert">{boundaryError}</span>}
+              {boundariesVisible && <div className="boundary-levels layer-legend" aria-label="Administrative boundaries legend">{BOUNDARY_LEVELS.map(level => { const s = BOUNDARY_STYLES[level]; return <div key={level}><i className="boundary-line" style={{ borderTop: `${s.width}px ${CSS_LINE_TYPES[s.lineType]} ${s.color}`, opacity: s.opacity }} />{s.label}</div>; })}</div>}
+              {(boundaryBusy || boundaryMode === "loading") && <span className="muted" role="status">Loading administrative boundaries…</span>}{boundaryError && <span className="err" role="alert">{boundaryError}</span>}
             </section>
           </aside>
           <div className="map-canvas">
-            <MapView nav={cfg.nav_bounds as Box} region={cfg.region_bounds as Box} indiaBoundary={cfg.india_boundary} basemap={basemap} aoi={geom} overlay={mapDisplayMode === "timeline" && overlay && vegetationVisible ? { ...overlay, opacity } : null} comparison={mapDisplayMode === "compare" && vegetationVisible && compareOverlays ? { left: compareOverlays.left ? { ...compareOverlays.left, opacity } : null, right: compareOverlays.right ? { ...compareOverlays.right, opacity } : null, position: comparePosition } : null} onComparisonPositionChange={setComparePosition} compareLeftPeriod={compareLeftPeriod} compareRightPeriod={compareRightPeriod} administrativeBoundaries={boundariesVisible ? boundaryLayers : []} coverage={coverageVisible ? coverage : null} draw={draw} dispatch={dispatch} onMap={m => { map.current = m; setMapInstance(m); }} searchLocation={searchLocation} markerVisible={markerVisible} />
+            <MapView nav={cfg.nav_bounds as Box} region={cfg.region_bounds as Box} basemap={basemap} aoi={geom}
+              vegetationOverlay={mapDisplayMode === "timeline" && vegetationVisible && vegetationOverlay ? { ...vegetationOverlay, opacity } : null}
+              waterOverlay={mapDisplayMode === "timeline" && waterVisible && waterOverlay ? { ...waterOverlay, opacity } : null}
+              comparison={mapDisplayMode === "compare" && compareOverlays ? { position: comparePosition, layers: [
+                ...(vegetationVisible && compareOverlays.vegetation ? [{ id: "vegetation", zIndex: 350, ...compareOverlays.vegetation }] : []),
+                ...(waterVisible && compareOverlays.water ? [{ id: "water", zIndex: 355, ...compareOverlays.water }] : []),
+              ].map(layer => ({ ...layer, left: layer.left && { ...layer.left, opacity }, right: layer.right && { ...layer.right, opacity } })) } : null}
+              onComparisonPositionChange={setComparePosition} compareLeftPeriod={compareLeftPeriod} compareRightPeriod={compareRightPeriod}
+              boundaryTiles={boundaryTileManifest} boundariesVisible={boundariesVisible} boundariesInteractive={draw.tool === "none"}
+              onBoundaryTileError={message => setBoundaryError(message)} coverage={coverageVisible ? coverage : null} draw={draw} dispatch={dispatch}
+              onMap={m => { map.current = m; setMapInstance(m); }} searchLocation={searchLocation} markerVisible={markerVisible} />
             <div className="float base-map-controls" aria-label="Base map settings">
               <button ref={basemapToggle} className="basemap-toggle" type="button" aria-label="Choose base map" aria-expanded={showBasemaps} title="Choose base map" onClick={() => { setShowOpacity(false); setShowBasemaps(value => !value); }}>
                 <span className="basemap-icon">
@@ -646,7 +720,8 @@ export default function App() {
             onPointerMove={e => { if (resizing.current) resizePanel(e.clientX); }}
             onPointerUp={finishResize} onPointerCancel={finishResize} onLostPointerCapture={finishResize}
             onKeyDown={e => { if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); setPanelWidth(w => Math.max(22, Math.min(65, w + (e.key === "ArrowLeft" ? -2 : 2)))); } }} />
-          <ResultsPanel a={a} geometry={climateSelection?.geometry ?? geom} startYear={climateSelection?.startYear ?? y0} endYear={climateSelection?.endYear ?? y1} />
+          <ResultsPanel a={vegetationAnalysis} waterAnalysis={waterAnalysis} activeProduct={analysisProduct} onProductChange={setAnalysisProduct}
+            geometry={climateSelection?.geometry ?? geom} startYear={climateSelection?.startYear ?? y0} endYear={climateSelection?.endYear ?? y1} />
         </>}
       </main>
     </div>
