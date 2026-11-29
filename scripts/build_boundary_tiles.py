@@ -22,6 +22,7 @@ import sys
 import tempfile
 
 import geopandas as gpd
+import pandas as pd
 import pyarrow as pa
 import pyogrio
 import shapely
@@ -62,9 +63,9 @@ LAYERS = (
      "key_fields": ("id",), "bbox": True, "min_zoom": 8, "max_zoom": 13},
 
     {"id": "villages", "file": "INDIA_VILLAGES.gpkg", "source_layer": "INDIA_VILLAGES",
-     "fields": ("pc11_state_id", "pc11_district_id", "pc11_subdistrict_id",
-                "pc11_town_village_id", "town_village_name", "mdds_og"),
-     "key_fields": ("pc11_state_id", "pc11_district_id", "pc11_subdistrict_id", "pc11_town_village_id"),
+     "fields": ("id", "village", "vlcode", "sdcode", "dtcode", "stcode"),
+     "rename": {"village": "town_village_name"},
+     "key_fields": ("id",),
      "parents": True,
      "min_zoom": 10, "max_zoom": 15},
 )

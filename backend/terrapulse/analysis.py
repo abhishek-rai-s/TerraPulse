@@ -1,6 +1,7 @@
 """An analysis = pure, local computation on the downloaded store for a user-chosen AOI and year range. No network access."""
 from __future__ import annotations
-import csv, datetime as dt, io, json, logging, os, shutil, uuid, zipfile
+import csv, datetime as dt, io, json, logging, os, shutil, time, uuid, zipfile
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 import numpy as np, rasterio
@@ -14,6 +15,7 @@ from .core import classify, from_i16, CLASS_VEG, CLASS_NODATA
 from .db import hash_json
 from .dates import current_label
 from .render import ANNUAL_CATEGORY_ITEMS, annual_category_layer, class_layer, ndvi_layer, to_png_mercator
+from .run_logging import RunLogger
 
 log = logging.getLogger("terrapulse.analysis")
 HAVE = ("valid", "partial", "all_invalid")           # months whose arrays hold data
@@ -342,6 +344,308 @@ class AnalysisService:
         from .spatial_cache import CellRasterStore
         self.water_store = CellRasterStore(S, db, grid, product="water")
         self.futures = {}
+        self.run_logger = RunLogger(S.root)
+        self._active_run_id = None
+        self._active_batch_stage_id = None
+        self._active_gee_operations = 0
+        self._active_gee_discoveries = 0
+
+    def submit_batch(self, geometry, y0, y1, run_id=None):
+        if y0 > y1:
+            raise AnalysisError("The start year is after the end year")
+        if y1 > (self.today or dt.date.today()).year:
+            raise AnalysisError("The end year is in the future")
+        geom, _, _ = normalize_aoi(geometry)
+        prepare(self.S, self.grid, geom)
+        batch_id = "batch-" + uuid.uuid4().hex[:16]
+        self.db.create_analysis_batch(batch_id, geom, y0, y1, run_id)
+        return batch_id
+
+    def _cache_snapshot(self, product, geometry, y0, y1):
+        from .spatial_cache import labels_for_years
+
+        source_store = self.water_store if product == "water" else self.store
+        labels = labels_for_years(y0, y1, self.today)
+        cells = source_store.request_cells(geometry)
+        cell_ids = sorted({self.grid.cell_id(ix, iy) for ix, iy, _, _ in cells})
+        pixels_per_cell = int((self.S.grid.cell_size_m / self.S.grid.pixel_size) ** 2)
+        requested_pixels = len(cell_ids) * len(labels) * pixels_per_cell
+        rows = self.db.cell_product_versions(
+            self.S.grid.version,
+            cell_ids,
+            labels[0],
+            labels[-1],
+            source_store.product_hash,
+        ) if cell_ids and labels else []
+        cached_pixels = sum(
+            min(pixels_per_cell, max(0, int(row["covered_pixels"] or 0)))
+            for row in rows
+        )
+        covered_by_cell_month = {
+            (row["cell_id"], row["month"]): max(0, int(row["covered_pixels"] or 0))
+            for row in rows
+        }
+        requested_operations = len(cell_ids) * len(labels)
+        cached_operations = sum(value > 0 for value in covered_by_cell_month.values())
+        complete_operations = sum(value >= pixels_per_cell for value in covered_by_cell_month.values())
+        fresh_operations = requested_operations - complete_operations
+        return requested_pixels, cached_pixels, requested_operations, cached_operations, fresh_operations
+
+    def enqueue_terrain_runoff(self, aid):
+        output = self.S.analyses_dir / aid
+        result = json.loads((output / "result.json").read_text(encoding="utf-8"))
+        rasters = result.get("rasters", {})
+        versions = [(output / rasters[name]).stat().st_mtime_ns
+                    for name in ("downstream_index", "contributing_area_km2")]
+        job_id = "runoff-" + hash_json([aid, "context-p90", versions, 15])
+        result_file = output / "runoff" / f"{job_id}.geojson"
+        self.db.enqueue_runoff(job_id, aid, None, result_file.is_file())
+        return job_id
+
+    def _run_batch(self, batch_id, worker_id):
+        from .spatial_cache import SpatialCacheError
+
+        initial_batch = self.db.analysis_batch(batch_id)
+        if not initial_batch:
+            raise AnalysisError("Analysis batch is missing")
+        run_id = initial_batch.get("run_id")
+        parent_stage_id = self.run_logger.start_processing(run_id) if run_id else None
+        previous_run_id = self._active_run_id
+        self._active_run_id = run_id
+        if run_id:
+            try:
+                metadata = self.run_logger.get_eecu_metadata(run_id)
+                from .eecu import initialize_eecu_tracking
+                initialize_eecu_tracking(self.S, metadata["workload_tag"])
+            except Exception as exc:
+                log.warning("Could not initialize Earth Engine workload tracking for run %s: %s", run_id, exc)
+                self.run_logger.add_error(
+                    run_id,
+                    f"Could not initialize Earth Engine workload tagging: {exc}",
+                    category="GEE monitoring",
+                )
+        def wait_for_job(job_id):
+            while True:
+                if self.db.cancellation_requested(batch_id):
+                    raise JobCancelled("Cancelled from terminal.")
+                job = self.db.job(job_id)
+                if not job:
+                    raise AnalysisError(f"Batch job {job_id} is missing")
+                if job["status"] in ("completed", "failed", "cancelled"):
+                    return job
+                if job["status"] == "queued" and self.run_one(worker_id, job_id):
+                    continue
+                time.sleep(1)
+
+        sequences = {
+            1: ("terrain", "runoff", "vegetation", "water", "area_profile"),
+            2: ("area_profile", "terrain", "runoff", "vegetation", "water"),
+        }
+        if initial_batch["sequence_version"] not in sequences:
+            raise AnalysisError("Unknown analysis batch sequence version")
+        steps = sequences[initial_batch["sequence_version"]]
+        try:
+            while True:
+                batch = self.db.analysis_batch(batch_id)
+                if not batch:
+                    raise AnalysisError("Analysis batch is missing")
+                step = batch["step"]
+                if step >= len(steps):
+                    break
+                name = steps[step]
+                label = "Site Profile" if name == "area_profile" else name.title()
+                if name == "area_profile":
+                    from .lulc_source import GEE_COLLECTION
+                errors = json.loads(batch["errors"])
+                stage_id = self.run_logger.start_stage(
+                    run_id,
+                    f"{label} processing",
+                    "Local" if name in ("terrain", "runoff") else "GEE / Local",
+                    module=name,
+                    dataset=GEE_COLLECTION if name == "area_profile" else None,
+                    parent_id=parent_stage_id,
+                ) if run_id else None
+                cache_before = None
+                if name in ("vegetation", "water"):
+                    geometry = json.loads(batch["geometry"])
+                    cache_before = self._cache_snapshot(
+                        name, geometry, batch["start_year"], batch["end_year"]
+                    )
+                self._active_batch_stage_id = stage_id
+                self._active_gee_operations = 0
+                self._active_gee_discoveries = 0
+                step_status = "Completed"
+                step_error = None
+                try:
+                    if name == "runoff":
+                        terrain = self.db.get_analysis(batch["terrain_id"]) if batch["terrain_id"] else None
+                        if not terrain or terrain["status"] != "completed":
+                            raise AnalysisError("Runoff skipped because terrain did not complete")
+                        job_id = batch["runoff_id"] or self.enqueue_terrain_runoff(terrain["id"])
+                        if not batch["runoff_id"]:
+                            self.db.update_analysis_batch(batch_id, runoff_id=job_id)
+                        job = wait_for_job(job_id)
+                    else:
+                        key = f"{name}_id"
+                        aid = batch[key]
+                        if not aid:
+                            geometry = json.loads(batch["geometry"])
+                            if name == "terrain":
+                                aid, _ = self.submit_terrain(geometry)
+                            elif name == "area_profile":
+                                aid, _ = self.submit_area_profile(geometry, batch["start_year"], batch["end_year"])
+                            else:
+                                aid, _ = self.submit(geometry, batch["start_year"], batch["end_year"], name)
+                            self.db.update_analysis_batch(batch_id, **{key: aid})
+                        analysis = self.db.get_analysis(aid)
+                        if analysis["status"] == "completed":
+                            job = {"status": "completed", "last_error": None}
+                        else:
+                            job = wait_for_job(aid)
+                    if job["status"] != "completed":
+                        raise AnalysisError(job["last_error"] or job["status"])
+                except JobCancelled:
+                    step_status = "Cancelled"
+                    step_error = "Cancelled from terminal."
+                    raise
+                except (AnalysisError, SpatialCacheError, KeyError, OSError) as exc:
+                    step_status = "Failed"
+                    step_error = str(exc)
+                    errors.append(f"{label}: {exc}")
+                    if run_id:
+                        self.run_logger.add_error(run_id, str(exc), category=label)
+                except Exception:
+                    step_status = "Failed"
+                    step_error = f"Unexpected error while processing {name}."
+                    log.exception("Batch %s failed while starting %s", batch_id, name)
+                    errors.append(f"{label}: unexpected error (reference {batch_id}; see the log file)")
+                    if run_id:
+                        self.run_logger.add_error(run_id, step_error, category=label)
+                finally:
+                    if run_id:
+                        self.run_logger.close_open_stages(
+                            run_id,
+                            step_status,
+                            step_error,
+                            exclude_ids=tuple(
+                                value for value in (parent_stage_id, stage_id) if value
+                            ),
+                        )
+                        if name in ("vegetation", "water") and cache_before is not None:
+                            cache_after = self._cache_snapshot(
+                                name, geometry, batch["start_year"], batch["end_year"]
+                            )
+                            self.run_logger.update_cache(
+                                run_id,
+                                name,
+                                cache_before[0],
+                                cache_before[1],
+                                cache_after[1],
+                                self._active_gee_operations,
+                                self._active_gee_discoveries,
+                                cache_before[2],
+                                cache_before[3],
+                                cache_before[4],
+                            )
+                        if stage_id:
+                            self.run_logger.finish_stage(
+                                run_id, stage_id, step_status, step_error
+                            )
+                    self._active_batch_stage_id = None
+                self.db.update_analysis_batch(batch_id, step=step + 1, errors=errors)
+            final_batch = self.db.analysis_batch(batch_id)
+            final_errors = json.loads(final_batch["errors"]) if final_batch else []
+            if run_id and parent_stage_id:
+                self.run_logger.finish_stage(run_id, parent_stage_id, "Completed")
+                parent_stage_id = None
+                self.run_logger.finish_run(
+                    run_id, "Completed with errors" if final_errors else "Completed"
+                )
+        except JobCancelled as exc:
+            if run_id:
+                self.run_logger.close_open_stages(run_id, "Cancelled", str(exc))
+                self.run_logger.finish_run(run_id, "Cancelled", str(exc))
+            raise
+        except Exception as exc:
+            if run_id:
+                self.run_logger.close_open_stages(run_id, "Failed", str(exc))
+                self.run_logger.finish_run(run_id, "Failed", str(exc))
+            raise
+        finally:
+            self._active_run_id = previous_run_id
+
+    def submit_terrain(self, geometry):
+        geom, _, _ = normalize_aoi(geometry)
+        prepare(self.S, self.grid, geom)
+        geom = mapping(supported_aoi(self.S, self.grid, geom))
+        geometry_hash = hash_json(geom)
+        signature = hash_json({
+            "dataset": "GEM-15-v1",
+            "grid_version": self.S.grid.version,
+            "resolution_m": 15,
+            "context_m": 3000,
+            "processing": "terrain-core-v6",
+        })
+        analysis_hash = hash_json({
+            "product": "terrain",
+            "geometry": geometry_hash,
+            "signature": signature,
+        })
+        existing = self.db.find_analysis(analysis_hash, signature)
+        if existing and (
+            existing["status"] in ("queued", "running")
+            or (
+                existing["status"] == "completed"
+                and (self.S.analyses_dir / existing["id"] / "result.json").exists()
+            )
+        ):
+            return existing["id"], True
+        aid = uuid.uuid4().hex[:10]
+        actual_id = self.db.create_analysis(
+            aid, analysis_hash, geom, list(shape(geom).bounds), 0, 0, signature, "terrain"
+        )
+        self.futures[actual_id] = None
+        return actual_id, actual_id != aid
+
+    def submit_area_profile(self, geometry, y0, y1):
+        if y0 > y1:
+            raise AnalysisError("The start year is after the end year")
+        if y0 < 2017:
+            raise AnalysisError("Annual LULC data starts in 2017")
+        if y1 > (self.today or dt.date.today()).year:
+            raise AnalysisError("The end year is in the future")
+        geom, _, _ = normalize_aoi(geometry)
+        prepare(self.S, self.grid, geom)
+        geom = mapping(supported_aoi(self.S, self.grid, geom))
+        geometry_hash = hash_json(geom)
+        from .area_profile import PROCESSING_VERSION, TRANSITION_VERSION, product_hash
+        signature = hash_json({
+            "dataset": "earth-engine-esri-annual-lulc",
+            "processing_version": PROCESSING_VERSION,
+            "transition_version": TRANSITION_VERSION,
+            "cache_product_hash": product_hash(self.S),
+            "years": [int(y0), int(y1)],
+        })
+        analysis_hash = hash_json({
+            "product": "area_profile",
+            "geometry": geometry_hash,
+            "signature": signature,
+        })
+        existing = self.db.find_analysis(analysis_hash, signature)
+        if existing and (
+            existing["status"] in ("queued", "running")
+            or (
+                existing["status"] == "completed"
+                and (self.S.analyses_dir / existing["id"] / "result.json").exists()
+            )
+        ):
+            return existing["id"], True
+        aid = uuid.uuid4().hex[:10]
+        actual_id = self.db.create_analysis(
+            aid, analysis_hash, geom, list(shape(geom).bounds), y0, y1, signature, "area_profile"
+        )
+        self.futures[actual_id] = None
+        return actual_id, actual_id != aid
 
     def submit(self, geometry, y0, y1, product="vegetation"):
         S = self.S
@@ -360,21 +664,30 @@ class AnalysisService:
         product_store.index_compatible_cache(geom, labels)
         sig = product_store.analysis_signature(geom, labels)
         retry_unavailable = False
-        if product == "water" and labels:
+        if labels:
+            from .dates import retry_no_imagery
             cells = product_store.request_cells(geom)
             cell_ids = sorted({self.grid.cell_id(ix, iy) for ix, iy, _, _ in cells})
             products = self.db.cell_product_versions(
                 S.grid.version, cell_ids, labels[0], labels[-1], product_store.product_hash
             )
-            covered = {
-                (item["cell_id"], item["month"])
+            retry_unavailable = any(
+                item["status"] == "no_imagery" and retry_no_imagery(item["month"], self.today)
                 for item in products
-                if item["status"] in ("valid", "partial", "all_invalid")
-                and int(item["covered_pixels"] or 0) >= int(
-                    (S.grid.cell_size_m / S.grid.pixel_size) ** 2
-                )
-            }
-            retry_unavailable = len(covered) < len(cell_ids) * len(labels)
+            )
+            if product == "water":
+                covered = {
+                    (item["cell_id"], item["month"])
+                    for item in products
+                    if (
+                        item["status"] in ("valid", "partial", "all_invalid")
+                        or (item["status"] == "no_imagery" and not retry_no_imagery(item["month"], self.today))
+                    )
+                    and int(item["covered_pixels"] or 0) >= int(
+                        (S.grid.cell_size_m / S.grid.pixel_size) ** 2
+                    )
+                }
+                retry_unavailable = retry_unavailable or len(covered) < len(cell_ids) * len(labels)
         if product == "water":
             from .water import water_thresholds
             full = hash_json({
@@ -398,14 +711,103 @@ class AnalysisService:
 
     def _run(self, aid):
         row = self.db.get_analysis(aid); out = self.S.analyses_dir / aid
+        run_id = self._active_run_id
+        active_stage_id = None
+        active_stage = None
         def prog(stage, i, n, label):
+            nonlocal active_stage_id, active_stage
             if self.db.cancellation_requested(aid): raise JobCancelled("Cancelled from terminal.")
+            if stage == "cache":
+                self._active_gee_operations += 1
+            elif stage == "gee_discovery":
+                self._active_gee_discoveries += 1
+            if run_id and stage != active_stage:
+                if active_stage_id:
+                    self.run_logger.finish_stage(run_id, active_stage_id)
+                module = row.get("product", "vegetation")
+                dataset = (
+                    self.S.data_source.gee_collection
+                    if module == "vegetation"
+                    else "GOOGLE/DYNAMICWORLD/V1" if module == "water" else None
+                )
+                names = {
+                    "cache_check": ("Cache checking", "Cache"),
+                    "gee_discovery": ("Earth Engine scene discovery", "GEE"),
+                    "cache": ("Monthly Earth Engine retrieval", "GEE"),
+                    "months": ("Local statistical analysis", "Local"),
+                    "terrain": ("Terrain acquisition and raster processing", "Local"),
+                }
+                process, process_type = names.get(stage, (stage.replace("_", " ").title(), "Local"))
+                active_stage_id = self.run_logger.start_stage(
+                    run_id,
+                    process,
+                    process_type,
+                    module=module,
+                    dataset=dataset,
+                    parent_id=self._active_batch_stage_id,
+                )
+                active_stage = stage
             self.db.update_analysis(aid, stage=stage, progress={"done": i, "total": n, "label": label})
         out.mkdir(parents=True, exist_ok=True)
+        if row.get("product") == "terrain":
+            self._run_terrain(row, out, prog)
+            return
+        if row.get("product") == "area_profile":
+            from .area_profile import AreaProfileError, compute_area_profile
+            from .lulc_source import GEE_COLLECTION, LULCProvider, LULCSourceError
+            from .run_logging import collect_timings
+
+            geometry = json.loads(row["geometry"])
+            ctx = prepare(self.S, self.grid, geometry)
+            timings = []
+            def record_timing(item):
+                timings.append({**item, "parent_id": active_stage_id or self._active_batch_stage_id})
+            try:
+                with collect_timings(record_timing) if run_id else nullcontext():
+                    result = compute_area_profile(
+                        self.S, self.grid, self.db, self.water_store, LULCProvider(settings=self.S),
+                        geometry, row["start_year"], row["end_year"], ctx, prog,
+                    )
+            except (AreaProfileError, LULCSourceError) as exc:
+                raise AnalysisError(str(exc)) from exc
+            finally:
+                if run_id and timings:
+                    self.run_logger.record_timed_stages(run_id, "area_profile", GEE_COLLECTION, timings)
+            (out / "result.json").write_text(json.dumps(result))
+            (out / "metadata.json").write_text(json.dumps({
+                "analysis": {"id": row["id"], "created": row["created"],
+                             "years": result["years"], "aoi": geometry,
+                             "aoi_summary": result["aoi"]},
+                "source": result["source"],
+                "software": result["software"],
+                "class_schema": result["classes"],
+                "definitions": {
+                    "unclassified": "Source no-data is shown separately; unexpected class codes are rejected.",
+                    "transitions": "Pixel-wise first-to-last flows include pixels classified in either endpoint year. One-sided no-data flows are not confirmed class changes; pixels unclassified in both years are excluded.",
+                    "area": "Pixel area is weighted using TerraPulse's local projected-grid ground-area correction.",
+                },
+            }, indent=1))
+            return
         from .spatial_cache import labels_for_years
         labels = labels_for_years(row["start_year"], row["end_year"], self.today)
         source_store = self.water_store if row.get("product", "vegetation") == "water" else self.store
-        statuses = source_store.ensure_request(json.loads(row["geometry"]), labels, prog)
+        if run_id:
+            from .gee import collect_profiles
+            from .run_logging import collect_timings
+            profiles = []
+            timings = []
+            def record_timing(item):
+                timings.append({**item, "parent_id": active_stage_id or self._active_batch_stage_id})
+            try:
+                with collect_profiles(profiles.append), collect_timings(record_timing):
+                    statuses = source_store.ensure_request(json.loads(row["geometry"]), labels, prog, today=self.today)
+            finally:
+                if profiles:
+                    self.run_logger.record_gee_profiles(run_id, source_store.product, source_store.source_collection, profiles)
+                if timings:
+                    self.run_logger.record_timed_stages(run_id, source_store.product, source_store.source_collection, timings)
+        else:
+            statuses = source_store.ensure_request(json.loads(row["geometry"]), labels, prog, today=self.today)
         row = self.db.get_analysis(aid)
         if row.get("product", "vegetation") == "water":
             from .water import compute_water
@@ -443,9 +845,94 @@ class AnalysisService:
             result, ctx = compute(self.S, self.grid, source_store, json.loads(row["geometry"]),
                                   row["start_year"], row["end_year"], prog, self.today, statuses)
             metadata = metadata_doc(self.S, self.db, source_store, row, result)
+        response_stage_id = self.run_logger.start_stage(
+            run_id,
+            "Result and metadata preparation",
+            "API",
+            module=row.get("product", "vegetation"),
+            parent_id=self._active_batch_stage_id,
+        ) if run_id else None
         (out / "result.json").write_text(json.dumps(result))
         (out / "metadata.json").write_text(json.dumps(metadata, indent=1, default=str))
         self.db.update_analysis(aid, signature=source_store.analysis_signature(json.loads(row["geometry"]), labels))
+        if run_id and response_stage_id:
+            self.run_logger.finish_stage(run_id, response_stage_id)
+        if run_id and active_stage_id:
+            self.run_logger.finish_stage(run_id, active_stage_id)
+
+    def _run_terrain(self, row, out, progress):
+        from .terrain import process_terrain_aoi
+        from .terrain_processing import TerrainProcessingError
+        from .terrain_source import TerrainSourceError
+
+        try:
+            products = process_terrain_aoi(
+                shape(json.loads(row["geometry"])),
+                self.grid,
+                self.S.data_dir,
+                lambda done, total, label: progress("terrain", done, total, label),
+            )
+        except (TerrainSourceError, TerrainProcessingError, ValueError) as exc:
+            raise AnalysisError(str(exc)) from exc
+
+        grid = products.pop("grid")
+        rasters = products.pop("rasters")
+        result = {
+            "product": "terrain",
+            "summary": products.pop("summary"),
+            "contours": products.pop("contours"),
+            "source": products.pop("metadata"),
+            "rasters": {},
+        }
+        response_stage_id = self.run_logger.start_stage(
+            self._active_run_id,
+            "Result and metadata preparation",
+            "API",
+            module="terrain",
+            parent_id=self._active_batch_stage_id,
+        ) if self._active_run_id else None
+        raster_dir = out / "rasters"
+        raster_dir.mkdir(parents=True, exist_ok=True)
+        for name, array in rasters.items():
+            path = raster_dir / f"{name}.tif"
+            if np.issubdtype(array.dtype, np.floating):
+                nodata = np.nan
+                dtype = "float32"
+                values = array.astype(np.float32, copy=False)
+            else:
+                nodata = -1
+                dtype = "int64" if array.dtype.itemsize > 4 else "int8"
+                values = array.astype(dtype, copy=False)
+            with rasterio.open(
+                path, "w", driver="GTiff", width=grid.width, height=grid.height,
+                count=1, dtype=dtype, crs=grid.crs, transform=grid.transform,
+                nodata=nodata, compress="DEFLATE",
+            ) as dataset:
+                dataset.write(values, 1)
+                dataset.update_tags(
+                    dataset="GEM-15",
+                    vertical_datum=result["source"]["vertical_datum"],
+                    attribution=result["source"]["attribution"],
+                    license=result["source"]["license"],
+                    aoi_id=row["id"],
+                )
+            result["rasters"][name] = f"rasters/{path.name}"
+
+        (out / "result.json").write_text(json.dumps(result))
+        (out / "metadata.json").write_text(json.dumps({
+            "analysis": {"id": row["id"], "aoi": json.loads(row["geometry"])},
+            "source": result["source"],
+            "definitions": {
+                "elevation_m": "GEM-15 DTM elevation in metres, EGM96 vertical datum.",
+                "slope_degrees": "Horn 3x3 slope in degrees.",
+                "contributing_area_km2": "D8 upstream contributing area including the cell itself.",
+                "twi": "Natural logarithm of specific catchment area divided by tangent of slope.",
+                "twi_class": "AOI-relative median/MAD classes: low, moderate, high, very high.",
+            },
+            "summary": result["summary"],
+        }, indent=1))
+        if self._active_run_id and response_stage_id:
+            self.run_logger.finish_stage(self._active_run_id, response_stage_id)
 
     def export(self, aid):
         row = self.db.get_analysis(aid)
@@ -462,18 +949,41 @@ class AnalysisService:
         aid = job["id"][:-2] if job["kind"] == "export" else job["id"]
         try:
             if job["kind"] == "analysis": self._run(aid)
+            elif job["kind"] == "batch": self._run_batch(job["id"], worker_id)
+            elif job["kind"] == "runoff":
+                from .runoff import build_runoff
+                request = self.db.runoff_job(job["id"])
+                if not request:
+                    raise AnalysisError("Runoff job parameters are missing")
+                aid = request["analysis_id"]
+                row = self.db.get_analysis(aid)
+                if not row or row.get("status") != "completed" or row.get("product") != "terrain":
+                    raise AnalysisError("Terrain results are not ready")
+                def check_runoff_cancel():
+                    if self.db.cancellation_requested(job["id"]):
+                        raise JobCancelled("Cancelled from terminal.")
+                try:
+                    build_runoff(self.S.analyses_dir / aid, shape(json.loads(row["geometry"])),
+                                 request["threshold_km2"], job["id"], check_runoff_cancel)
+                except (ValueError, OSError) as exc:
+                    raise AnalysisError(str(exc)) from exc
             elif job["kind"] == "export":
                 def export_progress(i, n, label):
                     if self.db.cancellation_requested(job["id"]): raise JobCancelled("Cancelled from terminal.")
                     self.db.update_analysis(aid, export_progress={"done": i, "total": n, "label": label})
                 row = self.db.get_analysis(aid)
-                if row.get("product", "vegetation") == "water":
+                if row.get("product") == "terrain":
+                    from .terrain import build_terrain_export
+                    build_terrain_export(self.S, self.db, aid, export_progress)
+                elif row.get("product", "vegetation") == "water":
                     from .water import build_water_export
                     build_water_export(self.S, self.db, self.water_store, self.grid, aid,
                                        export_progress, self.today)
                 else:
                     build_export(self.S, self.db, self.store, self.grid, aid,
                         export_progress, self.today)
+            else:
+                raise AnalysisError(f"Unknown job kind '{job['kind']}'")
             self.db.finish_job(job["id"], True)
         except JobCancelled:
             self.db.finish_job(job["id"], False, "Cancelled from terminal.", retryable=False)

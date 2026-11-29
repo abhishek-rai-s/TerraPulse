@@ -1,12 +1,17 @@
-﻿import { Fragment, lazy, Suspense, useEffect, useLayoutEffect, useRef } from "react";
-import { MapContainer, TileLayer, GeoJSON, ImageOverlay, Pane, Polyline, Polygon, CircleMarker, Tooltip, useMap } from "react-leaflet";
+import { Fragment, lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { MapContainer, TileLayer, GeoJSON, ImageOverlay, Pane, Polyline, Polygon, CircleMarker, Marker, Tooltip, useMap } from "react-leaflet";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { DrawState, DrawEvent, Pt, rectPolygon } from "../lib/drawing";
 import { Box, pad } from "../lib/bounds";
+import { placeFlowSymbols, type FlowArrowCandidate, type FlowConfluenceCandidate, type PlacedFlowSymbol } from "../lib/flow-symbol-placement";
+import { runoffAreaColor, runoffAreaRange, runoffAreaWidth } from "../lib/runoff";
+import { formatMeasurement } from "../lib/format";
 import type { BoundaryTileManifest } from "./AdministrativeBoundaryTiles";
+import type { Feature, FeatureCollection, Geometry, LineString, MultiLineString, MultiPolygon, Point, Polygon as GeoJSONPolygon } from "geojson";
 
 const AdministrativeBoundaryTiles = lazy(() => import("./AdministrativeBoundaryTiles"));
+const ContourLabels = lazy(() => import("./ContourLabels"));
 
 const toPt = (map: L.Map, e: MouseEvent | PointerEvent): Pt => { const cp = map.mouseEventToContainerPoint(e); const ll = map.containerPointToLatLng(cp); return { lat: ll.lat, lng: ll.lng, x: cp.x, y: cp.y }; };
 const fromLeaflet = (e: L.LeafletMouseEvent): Pt => ({ lat: e.latlng.lat, lng: e.latlng.lng, x: e.containerPoint.x, y: e.containerPoint.y });
@@ -27,6 +32,16 @@ function Limits({ nav, region, searchLocation }: { nav: Box; region: Box; search
     map.setMinZoom(Math.max(1, map.getBoundsZoom(lb, false)));
   }, [map, nav, region, searchLocation]);
   useEffect(() => { map.fitBounds([[region[1], region[0]], [region[3], region[2]]]); }, [map]); // eslint-disable-line
+  return null;
+}
+function AreaProfileMapClick({ enabled, onClick }: { enabled: boolean; onClick?: (point: { lat: number; lng: number }) => void }) {
+  const map = useMap();
+  useEffect(() => {
+    if (!enabled || !onClick) return;
+    const handleClick = (event: L.LeafletMouseEvent) => onClick({ lat: event.latlng.lat, lng: event.latlng.lng });
+    map.on("click", handleClick);
+    return () => { map.off("click", handleClick); };
+  }, [enabled, map, onClick]);
   return null;
 }
 function SearchMarker({ location }: { location: SearchLocation }) {
@@ -66,6 +81,15 @@ function DrawController({ state, dispatch }: { state: DrawState; dispatch: (e: D
   return null;
 }
 function Expose({ onMap }: { onMap: (m: L.Map) => void }) { const m = useMap(); useEffect(() => onMap(m), [m]); return null; } // eslint-disable-line
+function ClearRunoffOnMapClick({ enabled, onClear }: { enabled: boolean; onClear?: () => void }) {
+  const map = useMap();
+  useEffect(() => {
+    if (!enabled || !onClear) return;
+    map.on("click", onClear);
+    return () => { map.off("click", onClear); };
+  }, [enabled, map, onClear]);
+  return null;
+}
 function InvalidateOnResize() {
   const map = useMap();
   useEffect(() => {
@@ -102,8 +126,8 @@ function ComparePaneClip({ position, layers }: { position: number; layers: Compa
           : `inset(0 0 0 ${percent}%)`;
       };
       for (const layer of layers) {
-        clipImage(`compare-${layer.id}-left`, "left", !!layer.right);
-        clipImage(`compare-${layer.id}-right`, "right", !!layer.left);
+        clipImage(`compare-${layer.id}-left`, "left", layer.id === "area_profile" || !!layer.right);
+        clipImage(`compare-${layer.id}-right`, "right", layer.id === "area_profile" || !!layer.left);
       }
     };
     const scheduleUpdate = () => {
@@ -234,21 +258,276 @@ const coverageColor = (years: number) => years >= 7 ? "#087f5b" : years >= 4 ? "
 const coverageShareColor = (percent: number) => percent >= 80 ? "#087f5b" : percent >= 50 ? "#34a47b" : percent >= 20 ? "#f2b84b" : percent >= 5 ? "#f6e7a6" : "#f3f1de";
 export interface ComparisonLayer { id: string; zIndex: number; left: Overlay | null; right: Overlay | null }
 export interface ComparisonOverlays { layers: ComparisonLayer[]; position: number }
-interface Props { nav: Box; region: Box; basemap: Basemap; aoi: any | null; vegetationOverlay: Overlay | null; waterOverlay: Overlay | null; comparison?: ComparisonOverlays | null; onComparisonPositionChange?: (position: number) => void; compareLeftPeriod?: string; compareRightPeriod?: string; boundaryTiles?: BoundaryTileManifest | null; boundariesVisible?: boolean; boundariesInteractive?: boolean; onBoundaryTileError?: (message: string) => void; coverage?: CoverageLayer | null; draw: DrawState; dispatch: (e: DrawEvent) => void; onMap: (m: L.Map) => void; searchLocation?: SearchLocation | null; markerVisible?: boolean }
+export interface TerrainOverlay { id: string; label: string; overlay: Overlay; legend: any; visible: boolean }
+export interface RunoffProperties { id: string; downstream_index: number; contributing_area_km2: number; length_km: number; aoi_length_km: number }
+export type RunoffFeature = Feature<LineString | MultiLineString, RunoffProperties>;
+export interface FlowConfluenceProperties {
+  downstream_index: number;
+  downstream_value: number;
+  significance: number;
+  inflowing_cells: number;
+}
+export type FlowConfluenceFeature = Feature<Point, FlowConfluenceProperties>;
+export type CatchmentFeature = Feature<GeoJSONPolygon | MultiPolygon, {
+  feature_id: string; downstream_index: number; area_km2: number; aoi_area_km2: number;
+  aoi_share_pct: number | null; mean_elevation_m: number | null; mean_slope_degrees: number | null;
+  upstream_corridors: number; raster_edge_clipped: boolean;
+  natural_boundary: Geometry | null; clipped_boundary: Geometry | null;
+  full_corridor: LineString;
+}>;
+export interface ContributingAreaDistribution {
+  binning?: string;
+  min: number; max: number; count: number;
+  mean: number; q1: number; median: number; q3: number; p90: number;
+  bins: Array<{ start: number; end: number; count: number }>;
+}
+export interface CorridorLengthDistribution {
+  binning: string;
+  length_basis: string;
+  corridor_count: number;
+  min_length_km: number | null;
+  max_length_km: number | null;
+  min_catchment_area_km2: number | null;
+  max_catchment_area_km2: number | null;
+  bins: Array<{
+    index: number;
+    start_km: number;
+    end_km: number;
+    center_km: number;
+    corridor_count: number;
+    median_catchment_area_km2: number | null;
+  }>;
+}
+export interface RunoffNetwork extends FeatureCollection<LineString | MultiLineString, RunoffProperties> {
+  threshold_km2: number;
+  threshold_method?: string;
+  network_method?: string;
+  contributing_area_distribution?: ContributingAreaDistribution;
+  corridor_length_distribution?: CorridorLengthDistribution;
+  qualified_cells: number;
+  longest_corridor?: { aoi_length_km: number; upstream_aoi_area_km2: number } | null;
+  confluences?: FlowConfluenceFeature[];
+}
+interface Props { nav: Box; region: Box; basemap: Basemap; aoi: any | null; vegetationOverlay: Overlay | null; waterOverlay: Overlay | null; areaProfileOverlay?: Overlay | null; onAreaProfileClick?: (point: { lat: number; lng: number }) => void; terrainOverlays?: TerrainOverlay[]; terrainContours?: any | null; terrainContoursVisible?: boolean; onContourLabelError?: (message: string) => void; runoff?: RunoffNetwork | null; runoffVisible?: boolean; flowSymbolsVisible?: boolean; catchment?: CatchmentFeature | null; runoffKey?: string; selectedRunoffId?: string | null; onSelectRunoff?: (feature: RunoffFeature) => void; onClearRunoff?: () => void; comparison?: ComparisonOverlays | null; onComparisonPositionChange?: (position: number) => void; compareLeftPeriod?: string; compareRightPeriod?: string; boundaryTiles?: BoundaryTileManifest | null; boundariesVisible?: boolean; boundariesInteractive?: boolean; onBoundaryTileError?: (message: string) => void; coverage?: CoverageLayer | null; draw: DrawState; dispatch: (e: DrawEvent) => void; onMap: (m: L.Map) => void; searchLocation?: SearchLocation | null; markerVisible?: boolean }
 
-export default function MapView({ nav, region, basemap, aoi, vegetationOverlay, waterOverlay, comparison = null, onComparisonPositionChange, compareLeftPeriod = "", compareRightPeriod = "", boundaryTiles = null, boundariesVisible = true, boundariesInteractive = true, onBoundaryTileError, coverage = null, draw, dispatch, onMap, searchLocation = null, markerVisible = true }: Props) {
+interface PreparedFlowPath {
+  feature: RunoffFeature;
+  pathIndex: number;
+  coordinates: number[][];
+  bounds: L.LatLngBounds;
+}
+
+function prepareFlowPaths(network: RunoffNetwork): PreparedFlowPath[] {
+  return network.features.flatMap(feature => {
+    const paths = feature.geometry.type === "LineString"
+      ? [feature.geometry.coordinates]
+      : feature.geometry.coordinates;
+    return paths.map((coordinates, pathIndex) => {
+      let south = Infinity;
+      let west = Infinity;
+      let north = -Infinity;
+      let east = -Infinity;
+      for (const [lng, lat] of coordinates) {
+        south = Math.min(south, lat);
+        west = Math.min(west, lng);
+        north = Math.max(north, lat);
+        east = Math.max(east, lng);
+      }
+      return { feature, pathIndex, coordinates, bounds: L.latLngBounds([south, west], [north, east]) };
+    });
+  });
+}
+
+function arrowCandidatesForPath(
+  feature: RunoffFeature,
+  coordinates: number[][],
+  pathIndex: number,
+  threshold: number,
+  map: L.Map,
+  limits: { minX: number; minY: number; maxX: number; maxY: number },
+): FlowArrowCandidate[] {
+  const value = feature.properties.contributing_area_km2;
+  const width = runoffAreaWidth(value, threshold, map.getZoom());
+  const size = Math.max(3.6, 1.7 * width);
+  const candidates: FlowArrowCandidate[] = [];
+  if (coordinates.length < 2) return candidates;
+  const points = coordinates.map(([lng, lat]) => map.latLngToContainerPoint([lat, lng]));
+  const lengths = points.slice(1).map((point, index) => point.distanceTo(points[index]));
+  const total = lengths.reduce((sum, length) => sum + length, 0);
+  if (total <= 0) return candidates;
+  const targets: number[] = [];
+  if (total < 60) targets.push(total / 2);
+  else for (let target = 18; target < total; target += 100) targets.push(target);
+  let segment = 0;
+  let startDistance = 0;
+  for (const [order, target] of targets.entries()) {
+    while (segment < lengths.length - 1 && startDistance + lengths[segment] <= target) {
+      startDistance += lengths[segment++];
+    }
+    const length = lengths[segment];
+    if (!length) continue;
+    const from = points[segment];
+    const to = points[segment + 1];
+    const fraction = Math.max(0, Math.min(1, (target - startDistance) / length));
+    const x = from.x + (to.x - from.x) * fraction;
+    const y = from.y + (to.y - from.y) * fraction;
+    if (x < limits.minX || x > limits.maxX || y < limits.minY || y > limits.maxY) continue;
+    // Each unsimplified corridor edge connects a D8 source cell to its downstream cell.
+    candidates.push({
+      id: `${feature.properties.id}:${pathIndex}:${order}`,
+      corridorId: feature.properties.id,
+      x, y, size, value, corridorValue: value,
+      angle: Math.atan2(to.y - from.y, to.x - from.x),
+      order,
+    });
+  }
+  return candidates;
+}
+
+function FlowSymbolLayer({ network, range }: { network: RunoffNetwork; range: { min: number; max: number } | null }) {
+  const map = useMap();
+  const [symbols, setSymbols] = useState<PlacedFlowSymbol[]>([]);
+  const paths = useMemo(() => prepareFlowPaths(network), [network]);
+  useEffect(() => {
+    let frame = 0;
+    const update = () => {
+      const size = map.getSize();
+      const margin = 80;
+      const viewport = { minX: -margin, minY: -margin, maxX: size.x + margin, maxY: size.y + margin };
+      const geographicViewport = L.latLngBounds(
+        map.containerPointToLatLng([-margin, -margin]),
+        map.containerPointToLatLng([size.x + margin, size.y + margin]),
+      );
+      const arrows = paths.filter(path => path.bounds.intersects(geographicViewport))
+        .flatMap(path => arrowCandidatesForPath(
+          path.feature, path.coordinates, path.pathIndex, network.threshold_km2, map, viewport,
+        ));
+      const confluences: FlowConfluenceCandidate[] = (network.confluences ?? [])
+        .filter(feature => geographicViewport.contains([feature.geometry.coordinates[1], feature.geometry.coordinates[0]]))
+        .map(feature => {
+        const point = map.latLngToContainerPoint([feature.geometry.coordinates[1], feature.geometry.coordinates[0]]);
+        const radius = Math.max(1, 0.5 * runoffAreaWidth(
+          feature.properties.downstream_value, network.threshold_km2, map.getZoom(),
+        ) + 1.5);
+        return {
+          id: String(feature.properties.downstream_index),
+          x: point.x, y: point.y, radius,
+          value: feature.properties.downstream_value,
+          significance: feature.properties.significance,
+          inflowingCells: feature.properties.inflowing_cells,
+        };
+      });
+      setSymbols(placeFlowSymbols(arrows, confluences, viewport));
+    };
+    const schedule = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(update);
+    };
+    map.on("moveend zoomend resize viewreset", schedule);
+    update();
+    return () => {
+      map.off("moveend zoomend resize viewreset", schedule);
+      cancelAnimationFrame(frame);
+    };
+  }, [map, network, paths, range]);
+
+  return <>{symbols.map(symbol => {
+    const position = map.containerPointToLatLng([symbol.x, symbol.y]);
+    const color = runoffAreaColor(symbol.value, range);
+    if (symbol.kind === "confluence") return <CircleMarker key={`confluence-${symbol.id}`} center={position}
+      radius={symbol.radius} interactive={false}
+      pathOptions={{ color, weight: Math.max(0.3, symbol.radius * 0.3), fillColor: "#fff", fillOpacity: 1 }} />;
+    const diameter = symbol.size * 2;
+    const html = `<svg xmlns="http://www.w3.org/2000/svg" width="${diameter}" height="${diameter}" viewBox="0 0 16 12" style="transform:rotate(${symbol.angle}rad);overflow:visible"><path d="M2 2l4 4-4 4M8 2l4 4-4 4" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/><path d="M2 2l4 4-4 4M8 2l4 4-4 4" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    return <Marker key={`arrow-${symbol.id}`} position={position} interactive={false}
+      icon={L.divIcon({ className: "flow-direction-arrow", html, iconSize: [diameter, diameter], iconAnchor: [diameter / 2, diameter / 2] })} />;
+  })}</>;
+}
+
+export default function MapView({ nav, region, basemap, aoi, vegetationOverlay, waterOverlay, areaProfileOverlay = null, onAreaProfileClick, terrainOverlays = [], terrainContours = null, terrainContoursVisible = false, onContourLabelError, runoff = null, runoffVisible = true, flowSymbolsVisible = false, catchment = null, runoffKey = "", selectedRunoffId = null, onSelectRunoff, onClearRunoff, comparison = null, onComparisonPositionChange, compareLeftPeriod = "", compareRightPeriod = "", boundaryTiles = null, boundariesVisible = true, boundariesInteractive = true, onBoundaryTileError, coverage = null, draw, dispatch, onMap, searchLocation = null, markerVisible = true }: Props) {
   const ring = draw.vertices.map(v => [v.lat, v.lng] as [number, number]);
   const live = draw.hover && draw.phase === "drawing" ? [...ring, [draw.hover.lat, draw.hover.lng] as [number, number]] : ring;
   const rect = draw.phase === "dragging" && draw.start && draw.current ? rectPolygon(draw.start, draw.current).coordinates[0].map(([x, y]) => [y, x] as [number, number]) : null;
   const sub = basemap.subdomains ? basemap.subdomains.split("") : [];
+  const runoffRange = useMemo(() => runoff ? runoffAreaRange(runoff) : null, [runoff]);
+  const selectedRunoff = runoff?.features.find(feature => feature.properties.id === selectedRunoffId);
   return (
     <MapContainer center={[(region[1] + region[3]) / 2, (region[0] + region[2]) / 2]} zoom={9} maxZoom={basemap.max_zoom} zoomSnap={0.5} style={{ height: "100%" }}>
       <TileLayer key={basemap.id} attribution={basemap.attribution} url={basemap.url} subdomains={sub.length ? sub : "abc"} maxZoom={basemap.max_zoom} />
       <Limits nav={nav} region={region} searchLocation={searchLocation} /><DrawController state={draw} dispatch={dispatch} /><Expose onMap={onMap} /><InvalidateOnResize />
+      <ClearRunoffOnMapClick enabled={draw.tool === "none" && !!selectedRunoffId} onClear={onClearRunoff} />
+      <AreaProfileMapClick enabled={draw.tool === "none" && (!!areaProfileOverlay || !!comparison?.layers.some(layer => layer.id === "area_profile" && (layer.left || layer.right)))} onClick={onAreaProfileClick} />
       
       
       {vegetationOverlay && <Pane name="vegetationRaster" style={{ zIndex: 400 }}><ImageOverlay key={vegetationOverlay.url} url={vegetationOverlay.url} bounds={vegetationOverlay.bounds} opacity={vegetationOverlay.opacity} /></Pane>}
       {waterOverlay && <Pane name="waterRaster" style={{ zIndex: 405 }}><ImageOverlay key={waterOverlay.url} url={waterOverlay.url} bounds={waterOverlay.bounds} opacity={waterOverlay.opacity} /></Pane>}
+      {areaProfileOverlay && <Pane name="areaProfileRaster" style={{ zIndex: 408 }}><ImageOverlay key={areaProfileOverlay.url} url={areaProfileOverlay.url} bounds={areaProfileOverlay.bounds} opacity={areaProfileOverlay.opacity} /></Pane>}
+      {terrainOverlays.filter(layer => layer.visible && layer.id !== "hillshade").map((layer, index) => <Pane key={layer.id} name={`terrain-${layer.id}`} style={{ zIndex: 412 + index }}>
+        <ImageOverlay url={layer.overlay.url} bounds={layer.overlay.bounds} opacity={layer.overlay.opacity} />
+      </Pane>)}
+      {/* Center the 45° flat-ground illumination before enhancing contrast. */}
+      {terrainOverlays.filter(layer => layer.visible && layer.id === "hillshade").map(layer => <Pane key={layer.id} name="terrain-hillshade" style={{ zIndex: 417, mixBlendMode: "soft-light", filter: "brightness(0.707) contrast(6)", pointerEvents: "none" }}>
+        <ImageOverlay url={layer.overlay.url} bounds={layer.overlay.bounds} opacity={layer.overlay.opacity} />
+      </Pane>)}
+      {terrainContoursVisible && terrainContours && <Pane name="terrainContours" style={{ zIndex: 418 }}>
+        <GeoJSON data={terrainContours} interactive={false} style={{ color: "#ffffff", weight: 2, opacity: 0.85 }} />
+        <GeoJSON data={terrainContours} style={{ color: "#5e470e", weight: 1.1, opacity: 0.75 }} />
+      </Pane>}
+      {terrainContoursVisible && terrainContours && <Pane name="terrainContourLabels" style={{ zIndex: 419, pointerEvents: "none" }}>
+        <Suspense fallback={null}><ContourLabels contours={terrainContours} onError={onContourLabelError} /></Suspense>
+      </Pane>}
+      <Pane name="terrainCatchmentTooltip" style={{ zIndex: 1300, pointerEvents: "none" }} />
+      {runoffVisible && catchment && selectedRunoff && catchment.properties.feature_id === selectedRunoff.properties.id && <Pane name="terrainCatchment" style={{ zIndex: 416 }}>
+        <GeoJSON key={`${runoffKey}-${catchment.properties.feature_id}-fill`} data={catchment} interactive={draw.tool === "none"}
+          style={{ stroke: false, fillColor: "#f5a43a", fillOpacity: 0.3 }}>
+          <Tooltip pane="terrainCatchmentTooltip" className="catchment-tooltip" sticky direction="top">
+            <table aria-label="Corridor and catchment">
+              <thead><tr><th scope="col"></th><th scope="col">Total</th><th scope="col">Within AOI</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">Corridor ID</th><td colSpan={2}>{catchment.properties.feature_id}</td></tr>
+                <tr><th scope="row">Corridor length</th><td>{formatMeasurement(selectedRunoff.properties.length_km, 3)} km</td>
+                  <td>{formatMeasurement(selectedRunoff.properties.aoi_length_km, 3)} km</td></tr>
+                <tr><th scope="row">Catchment area</th><td>{formatMeasurement(catchment.properties.area_km2, 3)} km²</td>
+                  <td>{formatMeasurement(catchment.properties.aoi_area_km2, 3)} km²</td></tr>
+                <tr><th scope="row">Upstream mapped corridors</th><td colSpan={2}>{catchment.properties.upstream_corridors}</td></tr>
+                <tr><th scope="row">Share of analysis AOI</th><td colSpan={2}>{catchment.properties.aoi_share_pct == null ? "Unavailable" : `${formatMeasurement(catchment.properties.aoi_share_pct)}%`}</td></tr>
+                <tr><th scope="row">Mean elevation</th><td colSpan={2}>{catchment.properties.mean_elevation_m == null ? "Unavailable" : `${formatMeasurement(catchment.properties.mean_elevation_m, 1)} m`}</td></tr>
+                <tr><th scope="row">Mean slope</th><td colSpan={2}>{catchment.properties.mean_slope_degrees == null ? "Unavailable" : `${formatMeasurement(catchment.properties.mean_slope_degrees, 1)}°`}</td></tr>
+              </tbody>
+            </table>
+
+            {catchment.properties.raster_edge_clipped && <p>Boundary reaches the raster or NoData edge</p>}
+          </Tooltip>
+        </GeoJSON>
+        {catchment.properties.natural_boundary && <GeoJSON key={`${runoffKey}-${catchment.properties.feature_id}-natural`}
+          data={catchment.properties.natural_boundary} interactive={false}
+          style={{ color: "#b65e13", weight: 2, opacity: 0.9 }} />}
+        {catchment.properties.clipped_boundary && <GeoJSON key={`${runoffKey}-${catchment.properties.feature_id}-clipped`}
+          data={catchment.properties.clipped_boundary} interactive={false}
+          style={{ color: "#b606d9", weight: 3, opacity: 1, dashArray: "6 4" }} />}
+      </Pane>}
+      {runoff && runoffVisible && <Pane name="terrainRunoff" style={{ zIndex: 420 }}>
+        <GeoJSON key={`${runoffKey}-${draw.tool === "none"}`} data={runoff} interactive={draw.tool === "none"}
+          style={feature => ({
+            color: runoffAreaColor(feature?.properties?.contributing_area_km2, runoffRange),
+            weight: runoffAreaWidth(feature?.properties?.contributing_area_km2, runoff.threshold_km2),
+            opacity: 0.95,
+          })}
+          onEachFeature={(feature, layer) => {
+            layer.on("click", event => {
+              L.DomEvent.stopPropagation(event);
+              onSelectRunoff?.(feature as RunoffFeature);
+            });
+          }} />
+      </Pane>}
+      {runoff && runoffVisible && flowSymbolsVisible && <Pane name="terrainFlowSymbols" style={{ zIndex: 422, pointerEvents: "none" }}>
+        <FlowSymbolLayer network={runoff} range={runoffRange} />
+      </Pane>}
+      {runoffVisible && selectedRunoff && <Pane name="terrainSelectedRunoff" style={{ zIndex: 421, pointerEvents: "none" }}>
+        <GeoJSON key={`${runoffKey}-${selectedRunoffId}-${catchment ? "full" : "visible"}-line`}
+          data={catchment?.properties.feature_id === selectedRunoffId ? catchment.properties.full_corridor : selectedRunoff.geometry}
+          interactive={false} style={{ color: "#ffe44d", weight: 3, opacity: 0.95 }} />
+      </Pane>}
       {coverage && <GeoJSON key={`coverage-${coverage.features.map(feature => `${feature.properties?.cell_id}-${feature.properties?.year_count}-${feature.properties?.coverage_pct}`).join("|")}`} data={coverage as any} style={feature => ({
         color: coverage.aggregated ? "#68766d" : coverageColor(Number(feature?.properties?.year_count ?? 0)),
         weight: coverage.aggregated ? 0.8 : 0.7,
@@ -265,7 +544,14 @@ export default function MapView({ nav, region, basemap, aoi, vegetationOverlay, 
           const total = Number(feature.properties.total_cells ?? 0);
           layer.bindTooltip(`${feature.properties.coverage_pct}% of cells cached (${covered}/${total})`, { sticky: true });
         } else {
-          layer.bindTooltip(`${count} year${count === 1 ? "" : "s"} available`, { sticky: true });
+          const vegetation = Array.isArray(feature.properties?.vegetation_years) ? feature.properties.vegetation_years : [];
+          const water = Array.isArray(feature.properties?.water_years) ? feature.properties.water_years : [];
+          const lulc = Array.isArray(feature.properties?.lulc_years) ? feature.properties.lulc_years : [];
+          const status = count >= 7 ? "7+ years" : count >= 4 ? "4–6 years" : count >= 2 ? "2–3 years" : "1 year";
+          layer.bindTooltip(
+            `<b>Average cache status: ${status}</b><br/>Vegetation: ${vegetation.length} year${vegetation.length === 1 ? "" : "s"}<br/>Surface Water: ${water.length} year${water.length === 1 ? "" : "s"}<br/>Land Cover: ${lulc.length} year${lulc.length === 1 ? "" : "s"}`,
+            { sticky: true },
+          );
         }
       }} />}
       {comparison && <>

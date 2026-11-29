@@ -1,7 +1,10 @@
 import datetime as dt
+import io
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import rasterio
 from rasterio.transform import Affine
 from shapely.geometry import box, mapping
@@ -11,6 +14,93 @@ from terrapulse.grid import build_grid
 from terrapulse.settings import load
 from terrapulse.spatial_cache import CellRasterStore
 from helpers import make_settings
+
+
+def test_initialize_eecu_tracking_sets_default_workload_tag(monkeypatch):
+    from terrapulse.eecu import initialize_eecu_tracking
+
+    calls = []
+    ee = SimpleNamespace(
+        data=SimpleNamespace(setDefaultWorkloadTag=lambda tag: calls.append(tag))
+    )
+    monkeypatch.setattr("terrapulse.gee.initialize_earth_engine", lambda _settings: ee)
+    settings = SimpleNamespace(
+        data_source=SimpleNamespace(gee_project_id="test-project")
+    )
+    project = initialize_eecu_tracking(
+        settings,
+        "terrapulse-20261125-abc123",
+    )
+    assert project == "test-project"
+    assert calls == ["terrapulse-20261125-abc123"]
+
+
+def test_discovery_captures_profiles_for_each_request(monkeypatch):
+    from terrapulse import gee
+
+    @contextmanager
+    def profile_printing(destination):
+        yield
+        destination.write(" EECU·s PeakMem Count Description\n 0.123 1k 1 Test\n")
+
+    class Collection:
+        def filterBounds(self, _value): return self
+        def filterDate(self, *_values): return self
+        def sort(self, _value): return self
+        def aggregate_array(self, key):
+            return SimpleNamespace(getInfo=lambda: ["asset"] if key == "system:id" else [0])
+
+    ee = SimpleNamespace(
+        EEException=RuntimeError, profilePrinting=profile_printing,
+        ImageCollection=lambda _collection: Collection(),
+        Geometry=SimpleNamespace(Rectangle=lambda *_args, **_kwargs: None),
+    )
+    monkeypatch.setattr(gee, "_ee", lambda _settings: ee)
+    captured = []
+    with gee.collect_profiles(captured.append):
+        scenes, _ = gee.discover_dynamic_world(None, (0, 0, 1, 1), dt.date(2020, 1, 1), dt.date(2020, 1, 31))
+    assert len(scenes) == 1
+    assert [item["operation"] for item in captured] == ["2020-01 scene IDs", "2020-01 acquisition times"]
+    assert all("0.123" in item["profile"] and item["error"] is None for item in captured)
+
+
+def test_profiler_failure_does_not_hide_request_result_or_request_error():
+    from terrapulse.gee import _profile_call, collect_profiles
+
+    @contextmanager
+    def failing_profiler(destination):
+        yield
+        raise RuntimeError("profile retrieval failed")
+
+    ee = SimpleNamespace(EEException=RuntimeError, profilePrinting=failing_profiler)
+    captured = []
+    with collect_profiles(captured.append):
+        assert _profile_call(ee, "success", lambda: 42) == 42
+        with pytest.raises(ValueError, match="request failed"):
+            _profile_call(ee, "failure", lambda: (_ for _ in ()).throw(ValueError("request failed")))
+    assert "profile retrieval failed" in captured[0]["error"]
+    assert captured[1]["error"] == "Earth Engine request failed."
+
+
+def test_raster_download_is_timed_separately(tmp_path, monkeypatch):
+    from terrapulse import gee
+    from terrapulse.run_logging import collect_timings
+
+    settings = make_settings(tmp_path)
+    scene = SimpleNamespace(id="scene", datetime=dt.datetime(2020, 1, 10))
+    grid = SimpleNamespace(transform=Affine.identity(), crs="EPSG:4326", width=1, height=1)
+    monkeypatch.setattr(gee, "_ee", lambda _settings: object())
+    monkeypatch.setattr(gee, "_monthly_image", lambda *_args: SimpleNamespace(getDownloadURL=lambda _params: "test"))
+    monkeypatch.setattr(gee.urllib.request, "urlopen", lambda *_args, **_kwargs: io.BytesIO(b"raster"))
+    monkeypatch.setattr(gee, "validate_monthly_geotiff", lambda *_args: {
+        "max_ndvi": np.ones((1, 1), dtype=np.int16), "min_ndvi": np.ones((1, 1), dtype=np.int16),
+        "n_valid": np.ones((1, 1), dtype=np.uint8), "n_above": np.ones((1, 1), dtype=np.uint8),
+    })
+    timings = []
+    with collect_timings(timings.append):
+        gee.read_month_gee(settings, [scene], grid, ())
+    assert [(item["process"], item["status"]) for item in timings] == [("Raster download", "Completed")]
+    assert timings[0]["duration_seconds"] >= 0
 
 
 def test_gee_provider_is_selected_without_touching_live_credentials(monkeypatch, tmp_path):

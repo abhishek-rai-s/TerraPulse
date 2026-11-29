@@ -1,21 +1,64 @@
-﻿import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { CSSProperties, FormEvent } from "react";
 import L from "leaflet";
-import { get, post, upload, preview, searchPlaces, ApiError } from "./api";
+import { get, post, upload, preview, terrainPreview, areaProfilePreview, searchPlaces, ApiError } from "./api";
 import Logo from "./components/Logo";
-import MapView, { CoverageLayer, Overlay, SearchLocation } from "./components/MapView";
+import MapView, { CoverageLayer, Overlay, SearchLocation, TerrainOverlay } from "./components/MapView";
+import type { CatchmentFeature, RunoffFeature, RunoffNetwork } from "./components/MapView";
+import RunoffControls from "./components/RunoffControls";
 import { BOUNDARY_LEVELS, BOUNDARY_STYLES, CSS_LINE_TYPES } from "./boundaryStyles";
 import type { BoundaryTileManifest } from "./components/AdministrativeBoundaryTiles";
 import ResultsPanel from "./components/ResultsPanel";
+import DownloadDialog from "./components/DownloadDialog";
+import TerrainResults from "./components/TerrainResults";
 import WorkspaceStatusBar from "./components/WorkspaceStatusBar";
 import type { MapViewSummary } from "./components/WorkspaceStatusBar";
 import { reduce, initial, Tool } from "./lib/drawing";
 import { Box, boxPolygon } from "./lib/bounds";
 import { comparisonLeftCandidates, findAvailablePeriod, previousYearPeriod } from "./lib/comparison";
-import { storeChip } from "./lib/format";
+import { chartDecimalPlaces, chartNumber, formatMeasurement, storeChip } from "./lib/format";
 
 const KINDS: [string, string][] = [["class", "Monthly"], ["season", "Season"], ["annual", "Annual"]];
 const DONE = ["completed", "failed", "interrupted"];
+type AnalysisBatch = {
+  id: string;
+  run_id: string | null;
+  status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  step: number;
+  sequence_version: number;
+  terrain_id: string | null;
+  runoff_id: string | null;
+  vegetation_id: string | null;
+  water_id: string | null;
+  area_profile_id: string | null;
+  errors: string[];
+  last_error: string | null;
+};
+type RunTiming = {
+  runId: string;
+  clickedAt: string;
+  clickedPerf: number;
+  responseReceivedAt: string;
+  responsePerf: number;
+  reported: boolean;
+};
+export function batchProgress(batch: Pick<AnalysisBatch, "step" | "status"> & { sequence_version?: number }, analysis?: {
+  status?: string; stage?: string; progress?: { done: number; total: number };
+} | null) {
+  let fraction = 0;
+  const progress = analysis?.progress;
+  if (batch.status === "running" && analysis?.status === "running" && progress && progress.total > 0) {
+    const completed = Math.max(0, Math.min(1, (progress.done - 1) / progress.total));
+    const legacy = batch.sequence_version === 1;
+    if (batch.step === (legacy ? 0 : 1) && analysis.stage === "terrain") fraction = completed * 0.8;
+    if (legacy ? batch.step === 2 || batch.step === 3 : batch.step === 3 || batch.step === 4) {
+      if (analysis.stage === "cache" || analysis.stage === "cache_check") fraction = completed * 0.8;
+      if (analysis.stage === "months") fraction = 0.8 + completed * 0.19;
+    }
+    if (batch.step === (legacy ? 4 : 0) && analysis.stage === "lulc_cells") fraction = completed * 0.99;
+  }
+  return batch.status === "completed" ? 100 : Math.min(99, Math.floor(100 * (batch.step + fraction) / 5));
+}
 function mapLayer(product: string, kind: string, period: string) {
   if (product !== "water") return `${kind}:${period}`;
   if (kind === "annual") return `annual:${period}`;
@@ -27,6 +70,43 @@ function defaultComparisonPeriods(kind: string, periods: string[]): [string, str
   return [comparisonLeftCandidates(kind, periods, latest)[0] ?? latest, latest];
 }
 
+export function MapLayerLegend({ name, legend, visible, onChange }: {
+  name: string;
+  legend: any;
+  visible: boolean;
+  onChange: () => void;
+}) {
+  const unit = legend?.type === "ramp" && legend.unit ? ` (${legend.unit})` : "";
+  const title = `${name}${unit}`;
+  const limits = [legend?.min, legend?.max];
+  const preciseLimits = limits.every(value => typeof value === "number" && Number.isFinite(value)) &&
+    limits[0] !== limits[1] && formatMeasurement(limits[0]) === formatMeasurement(limits[1]);
+  const formatLabel = (label: any) => typeof label === "number" && Number.isFinite(label)
+    ? preciseLimits ? chartNumber(label, chartDecimalPlaces(limits)) : formatMeasurement(label) : label;
+  return <>
+    <label className="map-layer-toggle"><input type="checkbox" checked={visible} onChange={onChange} /><span>{title}</span></label>
+    {visible && legend && <div className="layer-legend">
+      {legend.type === "classes" ? legend.items.map((item: any) => <div key={item.label}><span className={item.color ? "sw" : "sw no-data"} style={{ background: item.color ?? "repeating-linear-gradient(45deg,#d5dad7,#d5dad7 2px,#fff 2px,#fff 4px)" }} />{item.label}</div>)
+        : <><div className="grad" style={{ background: `linear-gradient(90deg, ${legend.stops.map((stop: any) => stop[1]).join(",")})` }} /><div className="lbls"><span>{formatLabel(legend.min)}</span><span>{formatLabel(legend.max)}</span></div></>}
+      {legend.note && <div className="muted layer-legend-note">{legend.note}</div>}
+    </div>}
+  </>;
+}
+
+export function ContourToggle({ interval, visible, onChange }: {
+  interval: number | null | undefined;
+  visible: boolean;
+  onChange: () => void;
+}) {
+  const label = interval === undefined ? "10 m contours"
+    : interval === null ? "Contours (no elevation range)"
+      : Number.isFinite(interval) && interval > 0 ? `${interval < 0.01 ? formatMeasurement(interval) : interval} m contours`
+        : "Contours (interval unavailable)";
+  return <label className="map-layer-toggle">
+    <input type="checkbox" checked={visible} disabled={interval === null} onChange={onChange} /><span>{label}</span>
+  </label>;
+}
+
 export default function App() {
   const [cfg, setCfg] = useState<any>(null); const [fatal, setFatal] = useState(""); const [store, setStore] = useState<any>(null);
   const [draw, dispatch] = useReducer(reduce, initial);
@@ -34,8 +114,39 @@ export default function App() {
   const [y0, setY0] = useState<number | "">(""); const [y1, setY1] = useState<number | "">("");
   const [vegetationAnalysis, setVegetationAnalysis] = useState<any>(null);
   const [waterAnalysis, setWaterAnalysis] = useState<any>(null);
+  const [terrainAnalysis, setTerrainAnalysis] = useState<any>(null);
+  const [areaProfileAnalysis, setAreaProfileAnalysis] = useState<any>(null);
+  const [areaProfileYear, setAreaProfileYear] = useState<number | null>(null);
+  const [areaProfileClass, setAreaProfileClass] = useState<number | null>(null);
+  const [areaProfileOverlay, setAreaProfileOverlay] = useState<Overlay | null>(null);
+  const [areaProfileLegend, setAreaProfileLegend] = useState<any>(null);
+  const [areaProfileVisible, setAreaProfileVisible] = useState(false);
+  const [areaProfileError, setAreaProfileError] = useState("");
+  const areaProfileIdentifyRequest = useRef(0);
+  const [analysisBatch, setAnalysisBatch] = useState<AnalysisBatch | null>(null);
+  const [terrainOverlays, setTerrainOverlays] = useState<TerrainOverlay[]>([]);
+  const [terrainOverlayAnalysisId, setTerrainOverlayAnalysisId] = useState<string | null>(null);
+  const [terrainVisibility, setTerrainVisibility] = useState<Record<string, boolean>>({ elevation_m: false });
+  const [terrainContoursVisible, setTerrainContoursVisible] = useState(false);
+  const [terrainRefresh, setTerrainRefresh] = useState(0);
+  const [runoffRequest, setRunoffRequest] = useState<{ analysisId: string; revision: number; jobId?: string } | null>(null);
+  const [runoff, setRunoff] = useState<RunoffNetwork | null>(null);
+  const [runoffJob, setRunoffJob] = useState("");
+  const [runoffVisible, setRunoffVisible] = useState(false);
+  const [flowSymbolsVisible, setFlowSymbolsVisible] = useState(false);
+  const [selectedRunoff, setSelectedRunoff] = useState<RunoffFeature | null>(null);
+  const [catchmentRequest, setCatchmentRequest] = useState<{ analysisId: string; jobId: string; featureId: string; revision: number } | null>(null);
+  const [catchment, setCatchment] = useState<CatchmentFeature | null>(null);
+  const [catchmentLoading, setCatchmentLoading] = useState(false);
+  const [catchmentError, setCatchmentError] = useState("");
+  const [runoffStatus, setRunoffStatus] = useState<"idle" | "starting" | "loading" | "queued" | "ready" | "error">("idle");
+  const [runoffError, setRunoffError] = useState("");
+  const [terrainError, setTerrainError] = useState("");
+  const [contourLabelError, setContourLabelError] = useState("");
   const [analysisProduct, setAnalysisProduct] = useState<"vegetation" | "water">("vegetation");
   const a = analysisProduct === "water" ? waterAnalysis : vegetationAnalysis;
+  const layersLoaded = useRef(false);
+  const runTiming = useRef<RunTiming | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [runErr, setRunErr] = useState("");
   const [basemapId, setBasemapId] = useState(""); const [layers, setLayers] = useState<any>(null);
@@ -51,7 +162,7 @@ export default function App() {
   const [vegetationVisible, setVegetationVisible] = useState(true);
   const [waterVisible, setWaterVisible] = useState(true);
   const [boundariesVisible, setBoundariesVisible] = useState(false);
-  const [coverageVisible, setCoverageVisible] = useState(false);
+  const [coverageVisible, setCoverageVisible] = useState(true);
   const [coverage, setCoverage] = useState<CoverageLayer | null>(null);
   const [coverageMessage, setCoverageMessage] = useState("");
   const [boundaryBusy, setBoundaryBusy] = useState(false);
@@ -73,13 +184,12 @@ export default function App() {
   const [waterLegend, setWaterLegend] = useState<any>(null);
   const [ovErr, setOvErr] = useState("");
   const [climateSelection, setClimateSelection] = useState<{ geometry: any; startYear: number | ""; endYear: number | "" } | null>(null);
-  const [previewSettledKey, setPreviewSettledKey] = useState("");
   const [helpOpen, setHelpOpen] = useState(false);
   const [mapView, setMapView] = useState<MapViewSummary | null>(null);
   const [mapInstance, setMapInstance] = useState<L.Map | null>(null);
-  const map = useRef<L.Map | null>(null); const exportStarted = useRef<string | null>(null); const main = useRef<HTMLElement | null>(null); const searchRequest = useRef(0); const markerTimer = useRef<number | null>(null);
+  const map = useRef<L.Map | null>(null); const main = useRef<HTMLElement | null>(null); const searchRequest = useRef(0); const markerTimer = useRef<number | null>(null);
+  const [downloadOpen, setDownloadOpen] = useState(false);
   const [panelWidth, setPanelWidth] = useState(45); const resizing = useRef(false);
-  const autoZoomedAnalysis = useRef<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const searchPanel = useRef<HTMLDivElement>(null);
   const helpPanel = useRef<HTMLDivElement>(null);
@@ -254,73 +364,237 @@ export default function App() {
   useEffect(() => { if (draw.result) { const g = draw.result; dispatch({ t: "consume" }); accept(g); } }, [draw.result, accept]);
   const tool = (t: Tool) => dispatch({ t: "selectTool", tool: draw.tool === t ? "none" : t });
   const clear = () => {
+    runTiming.current = null;
     void post<{ cancelled: number; requested: number }>("/api/jobs/cancel-all", {}).catch(error => {
       setRunErr(`Could not cancel background jobs: ${error instanceof Error ? error.message : "request failed"}`);
     });
-    setGeom(null); setInfo(null); setAoiErr(""); setVegetationAnalysis(null); setWaterAnalysis(null); setVegetationOverlay(null); setWaterOverlay(null); setVegetationLegend(null); setWaterLegend(null); setLayers(null); setClimateSelection(null); setPlaying(false); setMapDisplayMode("timeline"); setCompareOverlays(null); setCompareLegends(null); setCompareError(""); dispatch({ t: "selectTool", tool: "none" });
+    setGeom(null); setInfo(null); setAoiErr(""); setVegetationAnalysis(null); setWaterAnalysis(null); setTerrainAnalysis(null); setAreaProfileAnalysis(null); setAreaProfileYear(null); setAreaProfileClass(null); setAreaProfileOverlay(null); setAreaProfileError(""); setAnalysisBatch(null); setTerrainOverlays([]); setTerrainVisibility({ elevation_m: false }); setTerrainContoursVisible(false); setVegetationOverlay(null); setWaterOverlay(null); setVegetationLegend(null); setWaterLegend(null); setLayers(null); setClimateSelection(null); setPlaying(false); setMapDisplayMode("timeline"); setCompareOverlays(null); setCompareLegends(null); setCompareError(""); dispatch({ t: "selectTool", tool: "none" });
   };
-  const zoomAoi = () => {
+  const zoomAoi = useCallback(() => {
     if (!info || !map.current) return;
     map.current.invalidateSize({ pan: false });
     map.current.fitBounds([[info.bbox[1], info.bbox[0]], [info.bbox[3], info.bbox[2]]], { padding: [40, 40] });
-  };
+  }, [info]);
   const onFile = async (f?: File) => { if (!f) return; try { accept(null, await upload("/api/aoi/upload", f)); } catch (e) { setAoiErr((e as ApiError).message); } };
   const useView = () => { const b = map.current!.getBounds(); accept(boxPolygon([b.getWest(), b.getSouth(), b.getEast(), b.getNorth()])); };
 
   // ---- analysis lifecycle
   const run = async () => {
+    const clickedAt = new Date().toISOString();
+    const clickedPerf = performance.now();
+    runTiming.current = null;
     setSubmitting(true);
-    setRunErr(""); setVegetationAnalysis(null); setWaterAnalysis(null); setAnalysisProduct("vegetation"); setVegetationOverlay(null); setWaterOverlay(null); setVegetationLegend(null); setWaterLegend(null); setLayers(null); setPlaying(false); setMapDisplayMode("timeline"); setCompareOverlays(null); setCompareLegends(null); setCompareError(""); setVegetationVisible(true); setWaterVisible(true); exportStarted.current = null;
+    setCoverageVisible(false);
+    setRunErr(""); setVegetationAnalysis(null); setWaterAnalysis(null); setTerrainAnalysis(null); setAreaProfileAnalysis(null); setAreaProfileYear(null); setAreaProfileClass(null); setAreaProfileOverlay(null); setAreaProfileError(""); setAnalysisBatch(null); setTerrainOverlays([]); setTerrainVisibility({ elevation_m: false }); setTerrainContoursVisible(false); setTerrainError(""); setContourLabelError(""); setAnalysisProduct("vegetation"); setVegetationOverlay(null); setWaterOverlay(null); setVegetationLegend(null); setWaterLegend(null); setLayers(null); setKind("class"); setSel(""); setPlaying(false); setMapDisplayMode("timeline"); setCompareOverlays(null); setCompareLegends(null); setCompareError(""); setVegetationVisible(true); setWaterVisible(true); setAreaProfileVisible(false);
     setClimateSelection({ geometry: geom, startYear: y0, endYear: y1 });
     const body = { geometry: geom, start_year: y0, end_year: y1 };
-    const submitted = await Promise.allSettled([
-      post("/api/analyses", { ...body, product: "vegetation" }),
-      post("/api/analyses", { ...body, product: "water" }),
-    ]);
-    const results = await Promise.all(submitted.map(async (response) => {
-      if (response.status === "rejected") return response;
-      try { return { status: "fulfilled" as const, value: await get(`/api/analyses/${response.value.id}`) }; }
-      catch (reason) { return { status: "rejected" as const, reason }; }
-    }));
-    if (results[0].status === "fulfilled") setVegetationAnalysis(results[0].value);
-    if (results[1].status === "fulfilled") setWaterAnalysis(results[1].value);
-    const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
-    if (failed) setRunErr(`Could not start both analyses: ${failed.reason instanceof Error ? failed.reason.message : "request failed"}`);
-    setSubmitting(false);
+    try {
+      const { id, run_id: runId } = await post<{ id: string; run_id: string }>("/api/analysis-batches", {
+        ...body,
+        client_started_at: clickedAt,
+        aoi_area_km2: info?.area_km2,
+      });
+      const responseReceivedAt = new Date().toISOString();
+      runTiming.current = {
+        runId,
+        clickedAt,
+        clickedPerf,
+        responseReceivedAt,
+        responsePerf: performance.now(),
+        reported: false,
+      };
+      void post(`/api/run-logs/${encodeURIComponent(runId)}/response-received`, {
+        received_at: responseReceivedAt,
+      }).catch(error => {
+        setRunErr(`Could not record run response timing: ${error instanceof Error ? error.message : "request failed"}`);
+      });
+      setAnalysisBatch({ id, run_id: runId, status: "queued", step: 0, sequence_version: 2, terrain_id: null, runoff_id: null,
+        vegetation_id: null, water_id: null, area_profile_id: null, errors: [], last_error: null });
+    } catch (reason) {
+      setRunErr(`Could not start analyses: ${reason instanceof Error ? reason.message : "request failed"}`);
+    } finally {
+      setSubmitting(false);
+    }
   };
+  useEffect(() => {
+    if (!analysisBatch || !["queued", "running"].includes(analysisBatch.status)) return;
+    let cancelled = false;
+    const timer = setInterval(() => {
+      void get<AnalysisBatch>(`/api/analysis-batches/${analysisBatch.id}`).then(value => {
+        if (!cancelled) {
+          setAnalysisBatch(value);
+          setRunErr(current => current.startsWith("Could not update analysis progress:") ? "" : current);
+        }
+      }).catch(reason => {
+        if (!cancelled) setRunErr(`Could not update analysis progress: ${reason instanceof Error ? reason.message : "request failed"}`);
+      });
+    }, 1000);
+    return () => { cancelled = true; clearInterval(timer); };
+  }, [analysisBatch?.id, analysisBatch?.status]);
+  useEffect(() => {
+    if (!analysisBatch) return;
+    let cancelled = false;
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const pending = [
+      { id: analysisBatch.terrain_id, current: terrainAnalysis?.id, path: "/api/terrain/analyses", update: setTerrainAnalysis },
+      { id: analysisBatch.vegetation_id, current: vegetationAnalysis?.id, path: "/api/analyses", update: setVegetationAnalysis },
+      { id: analysisBatch.water_id, current: waterAnalysis?.id, path: "/api/analyses", update: setWaterAnalysis },
+      { id: analysisBatch.area_profile_id, current: areaProfileAnalysis?.id, path: "/api/area-profiles", update: setAreaProfileAnalysis },
+    ].filter(item => item.id && item.id !== item.current);
+    pending.forEach(item => {
+      const load = () => {
+        void get(`${item.path}/${item.id}`).then(value => {
+          if (!cancelled) item.update(value);
+        }).catch(reason => {
+          if (!cancelled) {
+            setRunErr(reason instanceof Error ? reason.message : "Could not load analysis status.");
+            timers.push(setTimeout(load, 2000));
+          }
+        });
+      };
+      load();
+    });
+    return () => { cancelled = true; timers.forEach(clearTimeout); };
+  }, [analysisBatch?.terrain_id, analysisBatch?.vegetation_id, analysisBatch?.water_id, analysisBatch?.area_profile_id,
+    terrainAnalysis?.id, vegetationAnalysis?.id, waterAnalysis?.id, areaProfileAnalysis?.id]);
+  useEffect(() => {
+    if (!areaProfileAnalysis?.id || !["queued", "running"].includes(areaProfileAnalysis.status)) return;
+    let disposed = false;
+    const refresh = () => {
+      void get(`/api/area-profiles/${areaProfileAnalysis.id}`).then(value => {
+        if (!disposed) setAreaProfileAnalysis(value);
+      }).catch(reason => {
+        if (!disposed) setAreaProfileError(reason instanceof Error ? reason.message : "Could not update Site Profile progress.");
+      });
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 1000);
+    return () => { disposed = true; window.clearInterval(timer); };
+  }, [areaProfileAnalysis?.id, areaProfileAnalysis?.status]);
+  useEffect(() => {
+    const available = areaProfileAnalysis?.result?.years as number[] | undefined;
+    if (!available?.length) return;
+    const periodYear = Number(sel.slice(0, 4));
+    setAreaProfileYear(Number.isFinite(periodYear) && sel ? periodYear : available[available.length - 1]);
+  }, [areaProfileAnalysis?.result, sel]);
+  useEffect(() => {
+    const id = areaProfileAnalysis?.id;
+    if (!id || areaProfileAnalysis?.status !== "completed" || areaProfileYear == null || !areaProfileVisible ||
+        mapDisplayMode !== "timeline" || !areaProfileAnalysis.result?.years.includes(areaProfileYear)) {
+      setAreaProfileOverlay(null);
+      setAreaProfileLegend(null);
+      return;
+    }
+    let disposed = false;
+    setAreaProfileOverlay(null);
+    void areaProfilePreview(id, areaProfileYear, areaProfileClass).then(value => {
+      if (disposed) { URL.revokeObjectURL(value.url); return; }
+      setAreaProfileOverlay({ url: value.url, bounds: value.bounds, opacity });
+      setAreaProfileLegend(value.legend);
+      setAreaProfileError("");
+    }).catch(reason => {
+      if (disposed) return;
+      setAreaProfileOverlay(null);
+      setAreaProfileError(reason instanceof Error ? reason.message : "Could not load the Site Profile map.");
+    });
+    return () => { disposed = true; };
+  }, [areaProfileAnalysis?.id, areaProfileAnalysis?.status, areaProfileYear, areaProfileClass, areaProfileVisible, opacity, mapDisplayMode]);
+  useEffect(() => () => {
+    if (areaProfileOverlay?.url) URL.revokeObjectURL(areaProfileOverlay.url);
+  }, [areaProfileOverlay?.url]);
+  useEffect(() => () => { areaProfileIdentifyRequest.current++; },
+    [areaProfileAnalysis?.id, areaProfileYear, mapDisplayMode, compareLeftPeriod, compareRightPeriod]);
+  const identifyAreaProfilePoint = useCallback(async (point: { lat: number; lng: number }) => {
+    const request = ++areaProfileIdentifyRequest.current;
+    if (!areaProfileAnalysis?.id || areaProfileYear == null) return;
+    const comparisonYear = mapDisplayMode === "compare" && map.current
+      ? Number((map.current.latLngToContainerPoint([point.lat, point.lng]).x < map.current.getSize().x * comparePosition / 100
+        ? compareLeftPeriod : compareRightPeriod).slice(0, 4))
+      : areaProfileYear;
+    if (!areaProfileAnalysis.result?.years.includes(comparisonYear)) return;
+    const params = new URLSearchParams({
+      year: String(comparisonYear), lon: String(point.lng), lat: String(point.lat),
+    });
+    try {
+      const value = await get<{ code: number | null }>(
+        `/api/area-profiles/${areaProfileAnalysis.id}/class-at-point?${params}`
+      );
+      if (request !== areaProfileIdentifyRequest.current) return;
+      setAreaProfileClass(value.code);
+      setAreaProfileError("");
+    } catch (reason) {
+      if (request !== areaProfileIdentifyRequest.current) return;
+      if (reason instanceof ApiError && reason.code === "outside_aoi") {
+        setAreaProfileClass(null);
+        setAreaProfileError("");
+      } else {
+        setAreaProfileError(reason instanceof Error ? reason.message : "Could not identify the land-cover class.");
+      }
+    }
+  }, [areaProfileAnalysis?.id, areaProfileAnalysis?.result, areaProfileYear, mapDisplayMode, comparePosition, compareLeftPeriod, compareRightPeriod]);
   useEffect(() => {
     const pending = [
       { analysis: vegetationAnalysis, update: setVegetationAnalysis },
       { analysis: waterAnalysis, update: setWaterAnalysis },
+      { analysis: terrainAnalysis, update: setTerrainAnalysis, terrain: true },
     ].filter(({ analysis }) => analysis && (!DONE.includes(analysis.status) || ["queued", "running"].includes(analysis.export?.status)));
     if (!pending.length) return;
     const h = setInterval(() => {
-      pending.forEach(({ analysis, update }) => {
-        void get(`/api/analyses/${analysis.id}`).then(update).catch(() => {});
+      pending.forEach(({ analysis, update, terrain }) => {
+        const path = terrain ? `/api/terrain/analyses/${analysis.id}` : `/api/analyses/${analysis.id}`;
+        void get(path).then(update).catch(reason => setRunErr(reason instanceof Error ? reason.message : "Could not update analysis status."));
       });
     }, 1000);
     return () => clearInterval(h);
   }, [vegetationAnalysis?.id, vegetationAnalysis?.status, vegetationAnalysis?.export?.status,
-    waterAnalysis?.id, waterAnalysis?.status, waterAnalysis?.export?.status]);
+    waterAnalysis?.id, waterAnalysis?.status, waterAnalysis?.export?.status,
+    terrainAnalysis?.id, terrainAnalysis?.status, terrainAnalysis?.export?.status]);
+  useEffect(() => {
+    if (a?.status === "completed") return;
+    if (analysisProduct === "vegetation" && waterAnalysis?.status === "completed") setAnalysisProduct("water");
+    else if (analysisProduct === "water" && vegetationAnalysis?.status === "completed") setAnalysisProduct("vegetation");
+  }, [a?.status, analysisProduct, vegetationAnalysis?.status, waterAnalysis?.status]);
   useEffect(() => {
     if (a?.status !== "completed") return; get(`/api/analyses/${a.id}/layers`).then(l => {
-      setLayers(l); setKind("class"); setSel(l.months[l.months.length - 1] ?? "");
+      // Switching product tabs keeps the current map state once layers are loaded.
+      if (layersLoaded.current) { setLayers(l); return; }
+      layersLoaded.current = true;
+      setLayers(l); setSel(current => current || l.months[l.months.length - 1] || "");
       const [left, right] = defaultComparisonPeriods("class", l.months);
       setCompareLeftPeriod(left); setCompareRightPeriod(right); setMapDisplayMode("timeline");
     }).catch(() => {});
   }, [a?.id, a?.status]);
+  useEffect(() => { if (!vegetationAnalysis && !waterAnalysis) layersLoaded.current = false; }, [vegetationAnalysis, waterAnalysis]);
+  const profileYears: number[] = areaProfileAnalysis?.result?.years ?? [];
+  const defaultProfileYear = profileYears.includes(2025) ? 2025 : profileYears.length ? Math.max(...profileYears) : null;
+  const lulcDefaultApplied = useRef(false);
+  useEffect(() => {
+    if (!areaProfileAnalysis) { lulcDefaultApplied.current = false; return; }
+    if (lulcDefaultApplied.current || areaProfileAnalysis.status !== "completed" || defaultProfileYear == null) return;
+    lulcDefaultApplied.current = true;
+    setPlaying(false); setKind("annual"); setSel(String(defaultProfileYear));
+    setVegetationVisible(false); setWaterVisible(false); setAreaProfileVisible(true);
+  }, [areaProfileAnalysis?.id, areaProfileAnalysis?.status, defaultProfileYear]); // eslint-disable-line
+  const mapLayers = layers ?? (areaProfileVisible && profileYears.length ? { years: [], months: [], seasons: [] } : null);
   const options: string[] = useMemo(
-    () => !layers ? [] : kind === "annual" ? layers.years.map(String) : kind === "season" ? layers.seasons : layers.months,
-    [layers, kind],
+    () => !mapLayers ? [] : kind === "annual"
+      ? [...new Set<number>([...mapLayers.years, ...(areaProfileVisible ? profileYears : [])])].sort((a, b) => a - b).map(String)
+      : kind === "season" ? mapLayers.seasons : mapLayers.months,
+    [layers, kind, areaProfileVisible, areaProfileAnalysis?.result?.years],
   );
-  useEffect(() => { if (layers && !options.includes(sel)) setSel(options[options.length - 1] ?? ""); }, [kind, layers]); // eslint-disable-line
+  useEffect(() => { if (mapLayers && !options.includes(sel)) setSel(options[options.length - 1] ?? ""); }, [layers, options, sel]);
   useEffect(() => {
     if (!layers) return;
-    const [left, right] = defaultComparisonPeriods(kind, options);
+    const profileRight = kind === "annual" && areaProfileVisible && defaultProfileYear != null
+      ? String(defaultProfileYear) : null;
+    const [left, right] = profileRight && options.includes(profileRight)
+      ? [comparisonLeftCandidates(kind, options, profileRight)[0] ?? profileRight, profileRight]
+      : defaultComparisonPeriods(kind, options);
     setCompareLeftPeriod(left); setCompareRightPeriod(right);
   }, [kind, layers]); // eslint-disable-line
   useEffect(() => {
-    if (mapDisplayMode !== "compare" || !a || a.status !== "completed" || !options.length) return;
+    if (mapDisplayMode !== "compare" || !a || a.status !== "completed" || !options.length ||
+        (areaProfileVisible && kind === "annual")) return;
     let cancelled = false;
     const resolveDefaults = async () => {
       const isAvailable = async (period: string) => {
@@ -344,7 +618,7 @@ export default function App() {
       if (!cancelled) setCompareError(error instanceof Error ? error.message : "Could not check comparison periods.");
     });
     return () => { cancelled = true; };
-  }, [mapDisplayMode, a?.id, a?.status, kind, layers]); // eslint-disable-line
+  }, [mapDisplayMode, a?.id, a?.status, kind, layers, areaProfileVisible]); // eslint-disable-line
   useEffect(() => {
     if (!playing) return;
     const frame = window.setTimeout(() => {
@@ -358,45 +632,195 @@ export default function App() {
     if (mapDisplayMode !== "timeline" || !sel || !options.includes(sel) ||
         ![vegetationAnalysis, waterAnalysis].some(analysis => analysis?.status === "completed")) return;
     let dead = false;
-    const key = `${a?.id}:${kind}:${sel}`;
-    setPreviewSettledKey("");
     setOvErr("");
     const products = [
       { product: "vegetation", analysis: vegetationAnalysis },
       { product: "water", analysis: waterAnalysis },
     ] as const;
-    const requests = products.map(async ({ product, analysis }) => {
-      if (analysis?.status !== "completed") return { product, image: null, error: null };
+    const errors: string[] = [];
+    void Promise.all(products.map(async ({ product, analysis }) => {
+      let image: Awaited<ReturnType<typeof preview>> | null = null;
       try {
-        const image = await preview(analysis.id, mapLayer(product, kind, sel));
-        return { product, image, error: null };
+        if (analysis?.status === "completed") image = await preview(analysis.id, mapLayer(product, kind, sel));
       } catch (error) {
-        if (error instanceof ApiError && error.code === "layer_not_found") {
-          return { product, image: null, error: null };
+        if (!(error instanceof ApiError && error.code === "layer_not_found")) {
+          errors.push(`${product === "water" ? "Surface Water" : "Vegetation"}: ${error instanceof Error ? error.message : "Could not load the map layer."}`);
         }
-        return { product, image: null, error };
       }
-    });
-    void Promise.all(requests).then(results => {
       if (dead) {
-        results.forEach(result => { if (result.image) URL.revokeObjectURL(result.image.url); });
+        if (image) URL.revokeObjectURL(image.url);
         return;
       }
-      const vegetation = results.find(result => result.product === "vegetation");
-      const water = results.find(result => result.product === "water");
-      setVegetationOverlay(vegetation?.image ? { ...vegetation.image, opacity } : null);
-      setWaterOverlay(water?.image ? { ...water.image, opacity } : null);
-      setVegetationLegend(vegetation?.image?.legend ?? null);
-      setWaterLegend(water?.image?.legend ?? null);
-      const errors = results.filter(result => result.error).map(result =>
-        `${result.product === "water" ? "Surface Water" : "Vegetation"}: ${result.error instanceof Error ? result.error.message : "Could not load the map layer."}`,
-      );
       setOvErr(errors.join(" "));
-      setPreviewSettledKey(key);
-    });
+      if (product === "vegetation") {
+        setVegetationOverlay(image ? { ...image, opacity } : null);
+        setVegetationLegend(image?.legend ?? null);
+      } else {
+        setWaterOverlay(image ? { ...image, opacity } : null);
+        setWaterLegend(image?.legend ?? null);
+      }
+    }));
     return () => { dead = true; };
   }, [vegetationAnalysis?.id, vegetationAnalysis?.status, waterAnalysis?.id, waterAnalysis?.status,
-    a?.id, kind, sel, layers, mapDisplayMode, options]);
+    kind, sel, layers, mapDisplayMode, options]);
+  useEffect(() => {
+    if (terrainAnalysis?.status !== "completed" || !terrainAnalysis.result) {
+      setTerrainOverlays([]);
+      setTerrainOverlayAnalysisId(null);
+      return;
+    }
+    let dead = false;
+    const urls: string[] = [];
+    setTerrainOverlays([]);
+    setTerrainOverlayAnalysisId(null);
+    setTerrainError("");
+    const loadTerrainLayers = async () => {
+      try {
+        const catalog = await get<{ layers: Array<{ id: string; label: string }>; contours: boolean }>(
+          `/api/terrain/analyses/${terrainAnalysis.id}/layers`,
+        );
+        const previews = await Promise.allSettled(catalog.layers.filter(layer =>
+          layer.id !== "contributing_area_km2" && layer.id !== "twi").map(async layer => ({
+          layer,
+          image: await terrainPreview(terrainAnalysis.id, layer.id),
+        })));
+        const loaded = previews.flatMap(item => {
+          if (item.status === "rejected") return [];
+          urls.push(item.value.image.url);
+          return [{ ...item.value, visible: true }];
+        });
+        if (dead) {
+          urls.forEach(url => URL.revokeObjectURL(url));
+          return;
+        }
+        setTerrainOverlays(loaded.map(({ layer, image, visible }) => ({
+          id: layer.id, label: layer.label, overlay: { ...image, opacity }, legend: image.legend, visible,
+        })));
+        setTerrainOverlayAnalysisId(terrainAnalysis.id);
+        if (previews.some(item => item.status === "rejected")) setTerrainError("Some terrain map layers could not be loaded.");
+      } catch (error) {
+        if (!dead) setTerrainError(error instanceof Error ? error.message : "Could not load terrain map layers.");
+      }
+    };
+    void loadTerrainLayers();
+    return () => {
+      dead = true;
+      urls.forEach(url => URL.revokeObjectURL(url));
+    };
+  }, [terrainAnalysis?.id, terrainAnalysis?.status, terrainAnalysis?.result?.summary?.twi_thresholds?.multiplier, terrainRefresh]);
+  useEffect(() => {
+    setRunoff(null);
+    setSelectedRunoff(null);
+    setCatchmentRequest(null);
+    setCatchment(null);
+    setCatchmentError("");
+    setRunoffVisible(false);
+    setFlowSymbolsVisible(false);
+    setRunoffError("");
+    setRunoffStatus("idle");
+    setRunoffRequest(terrainAnalysis?.status === "completed" && terrainAnalysis.result && !analysisBatch
+      ? { analysisId: terrainAnalysis.id, revision: 0 } : null);
+  }, [terrainAnalysis?.id, terrainAnalysis?.status, analysisBatch?.id]);
+  useEffect(() => {
+    if (analysisBatch?.runoff_id && analysisBatch.terrain_id === terrainAnalysis?.id && terrainAnalysis?.status === "completed") {
+      setRunoffRequest({ analysisId: terrainAnalysis.id, revision: 0, jobId: analysisBatch.runoff_id });
+    }
+  }, [analysisBatch?.runoff_id, analysisBatch?.terrain_id, terrainAnalysis?.id, terrainAnalysis?.status]);
+  useEffect(() => {
+    if (!runoffRequest || runoffRequest.analysisId !== terrainAnalysis?.id || terrainAnalysis?.status !== "completed") return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    setRunoff(null);
+    setSelectedRunoff(null);
+    setCatchmentRequest(null);
+    setCatchment(null);
+    setCatchmentError("");
+    setRunoffError("");
+    setRunoffStatus("starting");
+    const run = async () => {
+      try {
+        let job_id = runoffRequest.jobId ?? (await post<{ job_id: string }>(
+          `/api/terrain/analyses/${runoffRequest.analysisId}/runoff`, {},
+        )).job_id;
+        const poll = async () => {
+          try {
+            const response = await get<{ status: string; error: string | null; result?: RunoffNetwork }>(
+              `/api/terrain/analyses/${runoffRequest.analysisId}/runoff/${job_id}`,
+            );
+            if (cancelled) return;
+            if (response.status === "completed" && response.result) {
+              if (!("longest_corridor" in response.result) || response.result.threshold_method !== "context_p90_v1" ||
+                  response.result.network_method !== "longest_branch_aoi_v1" ||
+                  !Array.isArray(response.result.confluences) ||
+                  response.result.contributing_area_distribution?.binning !== "log_v1" ||
+                  response.result.corridor_length_distribution?.binning !== "log_length_v1" ||
+                  response.result.corridor_length_distribution?.length_basis !== "aoi_length_km" ||
+                  response.result.corridor_length_distribution?.min_catchment_area_km2 === undefined ||
+                  response.result.corridor_length_distribution?.max_catchment_area_km2 === undefined ||
+                  "corridor_path_distribution" in response.result || "median_path_network" in response.result ||
+                  "p90_path_network" in response.result) {
+                const updated = await post<{ job_id: string }>(`/api/terrain/analyses/${runoffRequest.analysisId}/runoff`, {});
+                if (cancelled) return;
+                if (updated.job_id === job_id) throw new Error("The current runoff result is unavailable; restart the backend and worker, then retry.");
+                job_id = updated.job_id;
+                await poll();
+                return;
+              }
+              setRunoff(response.result);
+              setRunoffJob(job_id);
+              setRunoffStatus("ready");
+            } else if (response.status === "failed" || response.status === "cancelled") {
+              setRunoffError(response.error || "Runoff extraction failed.");
+              setRunoffStatus("error");
+            } else if (response.status === "queued" || response.status === "running") {
+              setRunoffStatus(response.status === "queued" ? "queued" : "loading");
+              timer = setTimeout(() => { void poll(); }, 1200);
+            } else {
+              throw new Error("Runoff extraction returned an invalid status.");
+            }
+          } catch (reason) {
+            if (!cancelled) {
+              setRunoffError(reason instanceof Error ? reason.message : "Could not load runoff corridors.");
+              setRunoffStatus("error");
+            }
+          }
+        };
+        if (!cancelled) await poll();
+      } catch (reason) {
+        if (!cancelled) {
+          setRunoffError(reason instanceof Error ? reason.message : "Could not start runoff extraction.");
+          setRunoffStatus("error");
+        }
+      }
+    };
+    void run();
+    return () => { cancelled = true; if (timer) clearTimeout(timer); };
+  }, [runoffRequest, terrainAnalysis?.id, terrainAnalysis?.status]);
+  useEffect(() => {
+    if (!catchmentRequest) {
+      setCatchmentLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setCatchment(null);
+    setCatchmentError("");
+    setCatchmentLoading(true);
+    const { analysisId, jobId, featureId } = catchmentRequest;
+    void post<CatchmentFeature>(`/api/terrain/analyses/${analysisId}/runoff/${jobId}/catchment`, { feature_id: featureId })
+      .then(result => {
+        if (!Number.isFinite(result.properties?.aoi_area_km2))
+          throw new Error("Catchment area within the AOI is unavailable. Restart the backend and retry.");
+        if (!Number.isFinite(result.properties?.area_km2) ||
+            !Number.isInteger(result.properties?.upstream_corridors) ||
+            typeof result.properties?.raster_edge_clipped !== "boolean" ||
+            result.properties?.full_corridor?.type !== "LineString")
+          throw new Error("Catchment details are unavailable. Restart the backend and retry.");
+        if (!cancelled) setCatchment(result);
+      })
+      .catch(reason => { if (!cancelled) setCatchmentError(reason instanceof Error ? reason.message : "Could not delineate catchment."); })
+      .finally(() => { if (!cancelled) setCatchmentLoading(false); });
+    return () => { cancelled = true; };
+  }, [catchmentRequest]);
   useEffect(() => {
     const completed = ([["vegetation", vegetationAnalysis], ["water", waterAnalysis]] as const)
       .filter(([, analysis]) => analysis?.status === "completed");
@@ -407,13 +831,23 @@ export default function App() {
     let cancelled = false;
     const urls: string[] = [];
     setCompareOverlays(null); setCompareLegends(null); setCompareError("");
-    Promise.all(completed.map(async ([product, analysis]) => {
+    const requests: Promise<{ product: string; left: PromiseSettledResult<Awaited<ReturnType<typeof preview>> | null>; right: PromiseSettledResult<Awaited<ReturnType<typeof preview>> | null> }>[] = completed.map(async ([product, analysis]) => {
       const [left, right] = await Promise.allSettled([
         preview(analysis!.id, mapLayer(product, kind, compareLeftPeriod)),
         preview(analysis!.id, mapLayer(product, kind, compareRightPeriod)),
       ]);
       return { product, left, right };
-    })).then(results => {
+    });
+    if (areaProfileVisible && areaProfileAnalysis?.status === "completed") {
+      const loadProfile = (period: string) => {
+        const year = Number(period.slice(0, 4));
+        if (!areaProfileAnalysis.result?.years.includes(year)) return Promise.resolve(null);
+        return areaProfilePreview(areaProfileAnalysis.id, year, areaProfileClass);
+      };
+      requests.push(Promise.allSettled([loadProfile(compareLeftPeriod), loadProfile(compareRightPeriod)])
+        .then(([left, right]) => ({ product: "area_profile", left, right })));
+    }
+    Promise.all(requests).then(results => {
       const value = (result: PromiseSettledResult<any>) => result.status === "fulfilled" ? result.value : null;
       const loaded = results.map(({ product, left, right }) => ({ product, left: value(left), right: value(right), failure: [left, right].find((r): r is PromiseRejectedResult => r.status === "rejected") }));
       if (cancelled) { loaded.forEach(item => { if (item.left) URL.revokeObjectURL(item.left.url); if (item.right) URL.revokeObjectURL(item.right.url); }); return; }
@@ -429,22 +863,11 @@ export default function App() {
         legends[item.product] = { left: item.left?.legend ?? null, right: item.right?.legend ?? null };
       });
       setCompareOverlays(overlays); setCompareLegends(legends);
-      const missing = loaded.filter(item => !item.left || !item.right).map(item => `${item.product === "water" ? "Surface Water" : "Vegetation"} (${item.left ? "right" : "left"} period)`);
+      const missing = loaded.filter(item => !item.left || !item.right).map(item => `${item.product === "water" ? "Surface Water" : item.product === "area_profile" ? "Land cover" : "Vegetation"} (${item.left ? "right" : "left"} period)`);
       if (missing.length) setCompareError(`No valid map for ${missing.join(", ")} in this AOI. Choose another period to compare.`);
     });
     return () => { cancelled = true; urls.forEach(url => URL.revokeObjectURL(url)); };
-  }, [mapDisplayMode, vegetationAnalysis?.id, vegetationAnalysis?.status, waterAnalysis?.id, waterAnalysis?.status, kind, compareLeftPeriod, compareRightPeriod, options]);
-  useEffect(() => {
-    if (!a || a.status !== "completed" || !a.result || !layers || !sel || !options.includes(sel) ||
-        previewSettledKey !== `${a.id}:${kind}:${sel}` || autoZoomedAnalysis.current === a.id) return;
-    const frame = window.requestAnimationFrame(() => {
-      if (!info || !map.current) return;
-      autoZoomedAnalysis.current = a.id;
-      map.current.invalidateSize({ pan: false });
-      map.current.fitBounds([[info.bbox[1], info.bbox[0]], [info.bbox[3], info.bbox[2]]], { padding: [40, 40] });
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [a?.id, a?.status, a?.result, layers, sel, options, previewSettledKey, kind, info]);
+  }, [mapDisplayMode, vegetationAnalysis?.id, vegetationAnalysis?.status, waterAnalysis?.id, waterAnalysis?.status, areaProfileAnalysis?.id, areaProfileAnalysis?.status, areaProfileVisible, areaProfileClass, kind, compareLeftPeriod, compareRightPeriod, options]);
   const step = (d: number) => { const i = options.indexOf(sel) + d; if (i >= 0 && i < options.length) setSel(options[i]); };
   const togglePlayback = () => {
     if (playing) { setPlaying(false); return; }
@@ -481,16 +904,6 @@ export default function App() {
     }
   };
 
-  const startExport = async () => {
-    if (!a) return; if (a.export?.status === "ready") { window.location.href = `/api/analyses/${a.id}/download/zip`; return; }
-    try {
-      await post(`/api/analyses/${a.id}/export`);
-      exportStarted.current = a.id;
-      const updated = await get(`/api/analyses/${a.id}`);
-      if (analysisProduct === "water") setWaterAnalysis(updated); else setVegetationAnalysis(updated);
-    } catch (e) { setRunErr((e as ApiError).message); }
-  };
-  useEffect(() => { if (a?.export?.status === "ready" && exportStarted.current === a.id) { exportStarted.current = null; window.location.href = `/api/analyses/${a.id}/download/zip`; } }, [a?.export?.status, a?.id]);
   const resizePanel = (clientX: number) => {
     const bounds = main.current?.getBoundingClientRect();
     if (bounds && bounds.width > 0) setPanelWidth(Math.max(22, Math.min(65, (bounds.right - clientX) / bounds.width * 100)));
@@ -498,31 +911,75 @@ export default function App() {
   const finishResize = () => { resizing.current = false; document.body.style.cursor = ""; document.body.style.userSelect = ""; };
 
   const basemap = useMemo(() => cfg?.basemaps.find((b: any) => b.id === basemapId) ?? cfg?.basemaps[0], [cfg, basemapId]);
+  const areaProfileBusy = !!(areaProfileAnalysis && ["queued", "running"].includes(areaProfileAnalysis.status));
+  const busy = submitting || areaProfileBusy || !!(analysisBatch && ["queued", "running"].includes(analysisBatch.status)) || [vegetationAnalysis, waterAnalysis, terrainAnalysis].some(analysis => analysis && !DONE.includes(analysis.status));
+  const canRun = !!geom && y0 !== "" && y1 !== "" && y0 <= y1 && !busy && store?.ready;
+  const showAnalysisPanel = [vegetationAnalysis, waterAnalysis, terrainAnalysis, areaProfileAnalysis].some(analysis => analysis?.status === "completed" && !!analysis.result);
+  useEffect(() => {
+    if (showAnalysisPanel) zoomAoi();
+  }, [showAnalysisPanel, zoomAoi]);
+  useEffect(() => {
+    const timing = runTiming.current;
+    if (!timing || timing.reported || timing.runId !== analysisBatch?.run_id ||
+        analysisBatch.status !== "completed" || !showAnalysisPanel) return;
+    let firstFrame = 0;
+    let secondFrame = 0;
+    const reportDisplayed = () => {
+      if (document.visibilityState !== "visible") return;
+      const results = document.querySelector(".results");
+      const bounds = results?.getBoundingClientRect();
+      if (!results || !bounds || bounds.width <= 0 || bounds.height <= 0) return;
+      const style = window.getComputedStyle(results);
+      if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return;
+      timing.reported = true;
+      const displayedAt = new Date().toISOString();
+      const displayedPerf = performance.now();
+      void post(`/api/run-logs/${encodeURIComponent(timing.runId)}/displayed`, {
+        displayed_at: displayedAt,
+        response_received_at: timing.responseReceivedAt,
+        click_to_display_seconds: Math.max(0, displayedPerf - timing.clickedPerf) / 1000,
+        frontend_render_seconds: Math.max(0, displayedPerf - timing.responsePerf) / 1000,
+      }).catch(error => {
+        setRunErr(`Could not record run display timing: ${error instanceof Error ? error.message : "request failed"}`);
+      });
+    };
+    const schedule = () => {
+      cancelAnimationFrame(firstFrame);
+      cancelAnimationFrame(secondFrame);
+      firstFrame = requestAnimationFrame(() => {
+        secondFrame = requestAnimationFrame(reportDisplayed);
+      });
+    };
+    document.addEventListener("visibilitychange", schedule);
+    schedule();
+    return () => {
+      document.removeEventListener("visibilitychange", schedule);
+      cancelAnimationFrame(firstFrame);
+      cancelAnimationFrame(secondFrame);
+    };
+  }, [analysisBatch?.id, analysisBatch?.run_id, analysisBatch?.status, showAnalysisPanel,
+    vegetationAnalysis?.result, waterAnalysis?.result, terrainAnalysis?.result]);
   if (fatal) return <div style={{ padding: 32 }}><h2>Backend not reachable</h2><p className="err">{fatal}</p><p>Start it with <code>scripts\start-backend.ps1</code>, then reload.</p></div>;
   if (!cfg || !basemap) return <div style={{ padding: 32 }} className="muted">Loading…</div>;
 
-  const busy = submitting || [vegetationAnalysis, waterAnalysis].some(analysis => analysis && !DONE.includes(analysis.status));
-  const canRun = !!geom && y0 !== "" && y1 !== "" && y0 <= y1 && !busy && store?.ready;
-  const showAnalysisPanel = [vegetationAnalysis, waterAnalysis].some(analysis => analysis?.status === "completed" && !!analysis.result);
-  const pendingAnalyses = [vegetationAnalysis, waterAnalysis].filter(analysis => analysis && !DONE.includes(analysis.status));
-  const runningAnalysis = pendingAnalyses.find(analysis => analysis.status !== "queued") ?? pendingAnalyses[0];
-  const waitingProducts = pendingAnalyses.filter(analysis => analysis !== runningAnalysis).map(analysis => analysis.product === "water" ? "Surface Water" : "Vegetation");
-  const statusAnalysis = runningAnalysis ?? a;
-  const completedProducts = [
-    vegetationAnalysis?.status === "completed" && vegetationAnalysis.result ? "Vegetation" : null,
-    waterAnalysis?.status === "completed" && waterAnalysis.result ? "Surface Water" : null,
-  ].filter(Boolean);
-  const pr = statusAnalysis?.progress; const pct = pr?.total ? Math.round(100 * pr.done / pr.total) : 0;
+  const productLabel = (product: string) => product === "water" ? "Surface Water" : product === "terrain" ? "Terrain" : "Vegetation";
+  const legacyBatch = analysisBatch?.sequence_version === 1;
+  const steps = legacyBatch ? ["Terrain", "Vegetation", "Surface Water", "Site Profile"] : ["Site Profile", "Terrain", "Vegetation", "Surface Water"];
+  const displayStep = analysisBatch ? legacyBatch ? Math.max(0, analysisBatch.step - 1)
+    : analysisBatch.step <= 1 ? analysisBatch.step : analysisBatch.step - 1 : 0;
+  const statusAnalysis = legacyBatch
+    ? analysisBatch?.step === 0 ? terrainAnalysis : analysisBatch?.step === 2 ? vegetationAnalysis : analysisBatch?.step === 3 ? waterAnalysis : analysisBatch?.step === 4 ? areaProfileAnalysis : null
+    : analysisBatch?.step === 0 ? areaProfileAnalysis : analysisBatch?.step === 1 ? terrainAnalysis : analysisBatch?.step === 3 ? vegetationAnalysis : analysisBatch?.step === 4 ? waterAnalysis : null;
+  const pr = statusAnalysis?.progress;
+  const pct = analysisBatch ? batchProgress(analysisBatch, statusAnalysis) : 0;
+  const batchErrors = analysisBatch?.errors ?? [];
   const downloadStatus = store ? storeChip(store) : null;
 
-  const renderLegendContent = (value: any) => value && <div className="layer-legend">
-    {value.type === "classes" ? value.items.map((item: any) => <div key={item.label}><span className={item.color ? "sw" : "sw no-data"} style={{ background: item.color ?? "repeating-linear-gradient(45deg,#d5dad7,#d5dad7 2px,#fff 2px,#fff 4px)" }} />{item.label}</div>)
-      : <><div className="grad" style={{ background: `linear-gradient(90deg, ${value.stops.map((stop: any) => stop[1]).join(",")})` }} /><div className="lbls"><span>{value.min}</span><span>{value.max}</span></div><div className="muted">{value.unit}</div></>}
-    {value.note && <div className="muted layer-legend-note">{value.note}</div>}
-  </div>;
   return (<div className="shell">
     <header className="top">
       <div className="brand">
+        <img className="sattva-logo" src="/Sattva_logo.webp" alt="Sattva logo" />
+        <span className="brand-separator" aria-hidden="true" />
         <Logo size={35} />
         <span className="brand-copy">
           <span className="brand-name"><span className="brand-terra">Terra</span><span className="brand-pulse">Pulse</span></span>
@@ -553,11 +1010,10 @@ export default function App() {
           <button className="help-toggle" type="button" aria-label="Help & Information" aria-expanded={helpOpen} title="Help & Information" onClick={() => setHelpOpen(value => !value)}>?</button>
           {helpOpen && <section className="help-popover" role="dialog" aria-label="Help & Information">
             <div className="help-popover-heading"><h2>Help & Information</h2><button className="help-close" type="button" aria-label="Close help" onClick={() => setHelpOpen(false)}>×</button></div>
-            <p>Select or upload an area, choose a time period, then run analysis. Use the map to adjust the view; charts and map layers update when analysis completes.</p>
-            
+            <p>Check for Data Coverage to ensure your area has sufficient data. Select or upload an area, choose a time period, then run analysis. Use the map to adjust the view; charts and map layers update when analysis completes.</p>
+            <a className="header-guide" href="https://docs.google.com/document/d/11uJXVzyp1X3YHjr-_PfxawMTfVlGvsKWOMcjBvXRuKQ/preview?tab=t.0" target="_blank" rel="noreferrer">Guide Book</a>
           </section>}
         </div>
-        <a className="header-guide" href="https://docs.google.com/document/d/11uJXVzyp1X3YHjr-_PfxawMTfVlGvsKWOMcjBvXRuKQ/preview?tab=t.0" target="_blank" rel="noreferrer">Guide Book</a>
       </div>
     </header>
     <aside className="controls-panel" aria-label="Controls">
@@ -572,7 +1028,7 @@ export default function App() {
               <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5 18 2-11 9-2 4 9-8 6-7-2Z" /></svg><span>Polygon</span>
             </button>
             <button aria-label="Use map view" title="Use the current map view as the area" onClick={useView}>
-              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3V6Z" /><path d="M9 3v15m6-12v15" /></svg><span>Map view</span>
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3V6Z" /><path d="M9 3v15m6-12v15" /></svg><span>Canvas Extent</span>
             </button>
             <button aria-label="Upload area" title="Upload GeoJSON, KML, or zipped shapefile" onClick={() => fileInput.current?.click()}>
               <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 16V4m-4 4 4-4 4 4M5 14v5h14v-5" /></svg><span>Upload</span>
@@ -609,23 +1065,21 @@ export default function App() {
         </section>
         <section className="step download-step"><h3><b>4</b> Download</h3>
           <div className="download-options">
-            {a?.status === "completed"
-              ? <a className="download-link" href={`/api/analyses/${a.id}/download/monthly.csv`}>Monthly CSV</a>
-              : <button className="download-link" disabled>Monthly CSV</button>}
-
-            <button className="download-link" onClick={startExport} disabled={a?.status !== "completed" || ["queued", "running"].includes(a?.export?.status)}
-              title={["queued", "running"].includes(a?.export?.status) ? "Preparing ZIP download" : "Download all results as a ZIP"}>
-              {["queued", "running"].includes(a?.export?.status) ? `ZIP ${a.export.progress?.total ? `${a.export.progress.done}/${a.export.progress.total}` : "…"}` : a?.export?.status === "ready" ? "All (ZIP) ↓" : "All (ZIP)"}
-            </button>
+            <button className="download-link" onClick={() => setDownloadOpen(true)}
+              disabled={![vegetationAnalysis, waterAnalysis, areaProfileAnalysis].some(item => item?.status === "completed") && !geom}
+              title="Choose datasets and formats to download as a ZIP">Download</button>
           </div>
         </section>
     </aside>
-    <div className={`controls-statusbar${busy ? " is-busy" : ""}`} role={runErr || vegetationAnalysis?.status === "failed" || waterAnalysis?.status === "failed" || aoiErr || draw.error ? "alert" : "status"} aria-live="polite">
+    <div className={`controls-statusbar${busy ? " is-busy" : ""}`} role={runErr || batchErrors.length || analysisBatch?.status === "failed" || vegetationAnalysis?.status === "failed" || waterAnalysis?.status === "failed" || terrainAnalysis?.status === "failed" || areaProfileAnalysis?.status === "failed" || areaProfileError || aoiErr || draw.error ? "alert" : "status"} aria-live="polite">
       {busy ? <>
-        <div className="controls-progress" role="progressbar" aria-label="Analysis progress" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}><i style={{ width: `${pct}%` }} /></div>
-        <span className="controls-status-message">{completedProducts.length ? `${completedProducts.join(" and ")} complete · ` : ""}{statusAnalysis?.status === "queued" ? "Starting analysis…" : pr?.label ? `${statusAnalysis.product === "water" ? "Surface Water" : "Vegetation"} · ${statusAnalysis.stage === "cache_check" ? "Checking cached data" : statusAnalysis.stage === "cache" ? "Preparing monthly products" : "Analyzing"} · ${pr.done}/${pr.total}` : "Starting analyses…"}{waitingProducts.length && statusAnalysis?.status !== "queued" ? ` · ${waitingProducts.join(" and ")} next` : ""}</span>
-      </> : runErr ? <span className="controls-status-message is-error">{runErr}</span>
-        : vegetationAnalysis?.status === "failed" || waterAnalysis?.status === "failed" || vegetationAnalysis?.status === "interrupted" || waterAnalysis?.status === "interrupted" ? <span className={`controls-status-message${vegetationAnalysis?.status === "failed" || waterAnalysis?.status === "failed" ? " is-error" : " is-warning"}`}>{vegetationAnalysis?.status === "failed" || vegetationAnalysis?.status === "interrupted" ? `Vegetation: ${vegetationAnalysis.error}` : `Surface Water: ${waterAnalysis?.error}`}</span>
+        <div className="controls-progress" role="progressbar" aria-label="Analysis progress (estimated by step)" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}><i style={{ width: `${pct}%` }} /></div>
+        <span className="controls-status-message">{batchErrors.length ? `${batchErrors.join(" · ")} · ` : ""}{runErr ? `${runErr} · ` : ""}{!analysisBatch ? "Starting analyses…" : analysisBatch.status === "queued" ? "Waiting for analysis worker…" : `${steps[displayStep] ?? "Finishing"} · ${Math.min(displayStep, steps.length)}/${steps.length} steps finished${pr?.total ? ` · ${statusAnalysis.stage === "cache_check" ? "Checking cached data" : statusAnalysis.stage === "cache" ? "Preparing monthly products" : "Analyzing"} ${pr.done}/${pr.total}` : ""}${displayStep < steps.length - 1 ? ` · Next: ${steps.slice(displayStep + 1).join(", ")}` : ""}`}</span>
+      </> : areaProfileError ? <span className="controls-status-message is-error">{areaProfileError}</span>
+        : areaProfileAnalysis?.status === "failed" ? <span className="controls-status-message is-error">{areaProfileAnalysis.error ?? "Site Profile processing failed."}</span>
+          : runErr ? <span className="controls-status-message is-error">{runErr}</span>
+        : analysisBatch?.status === "failed" || analysisBatch?.status === "cancelled" || batchErrors.length ? <span className="controls-status-message is-error">{[...batchErrors, analysisBatch?.last_error].filter(Boolean).join(" · ") || "Analysis was cancelled."}</span>
+        : vegetationAnalysis?.status === "failed" || waterAnalysis?.status === "failed" || terrainAnalysis?.status === "failed" || vegetationAnalysis?.status === "interrupted" || waterAnalysis?.status === "interrupted" || terrainAnalysis?.status === "interrupted" ? <span className={`controls-status-message${[vegetationAnalysis, waterAnalysis, terrainAnalysis].some(analysis => analysis?.status === "failed") ? " is-error" : " is-warning"}`}>{[vegetationAnalysis, waterAnalysis, terrainAnalysis].filter(analysis => analysis?.status === "failed" || analysis?.status === "interrupted").map(analysis => `${productLabel(analysis.product)}: ${analysis.error ?? analysis.status}`).join(" · ")}</span>
           : a?.export?.error ? <span className="controls-status-message is-error">{a.export.error}</span>
             : draw.error || aoiErr ? <span className="controls-status-message is-error">{draw.error || aoiErr}</span>
               : !store?.ready ? <span className="controls-status-message is-warning">{store?.problem ?? "Analysis storage is unavailable."}</span>
@@ -633,7 +1087,7 @@ export default function App() {
                   : draw.tool === "rectangle" ? <span className="controls-status-message">Press and drag on the map.</span>
                     : store?.failed_months?.length ? <span className="controls-status-message is-warning">{store.failed_months.length} cell-month product(s) failed; retry the analysis to try again.</span>
                         : <span className="controls-status-message is-empty">&nbsp;</span>}
-      {info?.area_km2 != null && <strong className="controls-status-area">AOI area: {Number(info.area_km2).toFixed(2)} km²</strong>}
+      {info?.area_km2 != null && <strong className="controls-status-area">AOI area: {formatMeasurement(Number(info.area_km2))} km²</strong>}
     </div>
     <div className="body">
       <main ref={main} className={`main${showAnalysisPanel ? " has-results" : ""}`} style={{ "--analysis-panel-width": `${panelWidth}%` } as CSSProperties}>
@@ -647,42 +1101,114 @@ export default function App() {
                 </select>
               </label>
             </section>}
-            {layers && <section className="layer-legend-panel vegetation-layer-legend" aria-label="Analysis layers">
-              <div className="vegetation-legend-heading">
-                <span className="layer-group-title muted layer-legend-title">Analysis layers</span>
-                <button ref={opacityToggle} className="opacity-icon-toggle" type="button" aria-label="Analysis layer opacity" aria-expanded={showOpacity} title={`Layer opacity: ${Math.round(opacity * 100)}%`} onClick={() => setShowOpacity(value => !value)}>
-                  <svg aria-hidden="true" viewBox="0 0 24 24"><defs><clipPath id="vegetation-opacity-icon-clip"><circle cx="12" cy="12" r="8.5" /></clipPath></defs><g clipPath="url(#vegetation-opacity-icon-clip)"><path d="M12 3.5v17m2.5-17v17m2.5-17v17m2.5-17v17m2.5-17v17" /></g><circle cx="12" cy="12" r="8.5" /></svg>
-                </button>
-                {showOpacity && <div ref={opacityPopover} className="opacity-popover" role="group" aria-label="Analysis layer opacity"><label htmlFor="layer-opacity-slider">Layer opacity <output>{Math.round(opacity * 100)}%</output></label><input id="layer-opacity-slider" type="range" min="0.2" max="1" step="0.05" value={opacity} onChange={event => setOpacity(Number(event.target.value))} /></div>}
+            <section className="layer-legend-panel" aria-label="Map layers and legend">
+              {layers && <>
+                <div className="vegetation-legend-heading">
+                  <span className="layer-group-title muted layer-legend-title">Analysis layers</span>
+                  <button ref={opacityToggle} className="opacity-icon-toggle" type="button" aria-label="Analysis layer opacity" aria-expanded={showOpacity} title={`Layer opacity: ${Math.round(opacity * 100)}%`} onClick={() => setShowOpacity(value => !value)}>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><defs><clipPath id="vegetation-opacity-icon-clip"><circle cx="12" cy="12" r="8.5" /></clipPath></defs><g clipPath="url(#vegetation-opacity-icon-clip)"><path d="M12 3.5v17m2.5-17v17m2.5-17v17m2.5-17v17m2.5-17v17" /></g><circle cx="12" cy="12" r="8.5" /></svg>
+                  </button>
+                  {showOpacity && <div ref={opacityPopover} className="opacity-popover" role="group" aria-label="Analysis layer opacity"><label htmlFor="layer-opacity-slider">Layer opacity <output>{Math.round(opacity * 100)}%</output></label><input id="layer-opacity-slider" type="range" min="0.2" max="1" step="0.05" value={opacity} onChange={event => setOpacity(Number(event.target.value))} /></div>}
+                </div>
+                {(mapDisplayMode === "timeline" ? vegetationOverlay : compareOverlays?.vegetation) && <div className="map-product-legend">
+                  <MapLayerLegend name="Vegetation" visible={vegetationVisible} onChange={() => setVegetationVisible(value => !value)}
+                    legend={mapDisplayMode === "timeline" ? vegetationLegend : compareLegends?.vegetation?.left ?? compareLegends?.vegetation?.right} />
+                </div>}
+                {(mapDisplayMode === "timeline" ? waterOverlay : compareOverlays?.water) && <div className="map-product-legend">
+                  <MapLayerLegend name="Surface Water" visible={waterVisible} onChange={() => setWaterVisible(value => !value)}
+                    legend={mapDisplayMode === "timeline" ? waterLegend : compareLegends?.water?.left ?? compareLegends?.water?.right} />
+                </div>}
+                {mapDisplayMode === "compare" && compareError && <span className="compare-error" role="alert">{compareError}</span>}
+                {mapDisplayMode === "compare" && !compareLegends && !compareError && <span className="muted" role="status">Loading comparison maps…</span>}
+                {ovErr && <span className="err" role="status">{ovErr}</span>}
+              </>}
+              {areaProfileAnalysis?.result && <div className="map-product-legend">
+                <MapLayerLegend name="Annual Land cover" legend={mapDisplayMode === "timeline" ? areaProfileLegend : compareLegends?.area_profile?.left ?? compareLegends?.area_profile?.right}
+                  visible={areaProfileVisible} onChange={() => {
+                    if (!areaProfileVisible) {
+                      setPlaying(false);
+                      setKind("annual");
+                      if (defaultProfileYear != null) {
+                        const year = String(defaultProfileYear);
+                        setSel(year);
+                        const years = [...new Set<number>([...(layers?.years ?? []), ...profileYears])].sort((a, b) => a - b).map(String);
+                        setCompareRightPeriod(year);
+                        setCompareLeftPeriod(comparisonLeftCandidates("annual", years, year)[0] ?? year);
+                      }
+                    }
+                    setAreaProfileVisible(!areaProfileVisible);
+                  }} />
+                {areaProfileVisible && mapDisplayMode === "timeline" && !areaProfileAnalysis.result.years.includes(areaProfileYear) && <span className="muted" role="status" style={{ fontSize: 11 }}> No land-cover map for this period.</span>}
+                {areaProfileVisible && (areaProfileOverlay || compareOverlays?.area_profile) && <span className="muted" role="status" style={{ fontSize: 11 }}>Click inside the map to identify a land-cover class.</span>}
+                {areaProfileError && <span className="err" role="alert">{areaProfileError}</span>}
+              </div>}
+              {terrainAnalysis?.status === "completed" && <>
+                {terrainOverlays.filter(layer => layer.id === "elevation_m" || layer.id === "slope_degrees").map(layer => <div className="map-product-legend" key={layer.id}>
+                  <MapLayerLegend name={layer.label} legend={layer.legend}
+                    visible={terrainVisibility[layer.id] ?? false}
+                    onChange={() => setTerrainVisibility(current => ({ ...current, [layer.id]: !(current[layer.id] ?? false) }))} />
+                </div>)}
+                {terrainOverlays.filter(layer => layer.id === "twi_class").map(layer => <div className="map-product-legend" key={layer.id}>
+                  <MapLayerLegend name="Potential Water Accumulation" legend={layer.legend}
+                    visible={!!terrainVisibility.twi_class}
+                    onChange={() => setTerrainVisibility(current => ({ ...current, twi_class: !current.twi_class }))} />
+                </div>)}
+                <RunoffControls key={terrainAnalysis.id} visible={runoffVisible}
+                  onVisibilityChange={() => setRunoffVisible(value => !value)}
+                  flowSymbolsVisible={flowSymbolsVisible}
+                  onFlowSymbolsVisibilityChange={() => setFlowSymbolsVisible(value => !value)}
+                  onRetry={() => setRunoffRequest(current => ({
+                    analysisId: terrainAnalysis.id, revision: (current?.revision ?? 0) + 1,
+                  }))}
+                  network={runoff} status={runoffStatus} error={runoffError}
+                  catchmentLoading={catchmentLoading} catchmentError={catchmentError}
+                  onRetryCatchment={() => setCatchmentRequest(current => current && { ...current, revision: current.revision + 1 })} />
+                {terrainAnalysis.result?.contours && <div className="map-product-legend">
+                  <ContourToggle interval={terrainAnalysis.result.summary?.contour_interval_m}
+                    visible={terrainContoursVisible} onChange={() => { setTerrainContoursVisible(value => !value); setContourLabelError(""); }} />
+                </div>}
+                {terrainError && <span className="err" role="status">{terrainError}</span>}
+                {terrainContoursVisible && contourLabelError && <span className="err" role="status">{contourLabelError}</span>}
+              </>}
+              {terrainAnalysis?.status === "completed" && terrainOverlays.some(layer => layer.id === "hillshade") &&
+                <div className="map-product-legend">
+                  <label className="map-layer-toggle">
+                    <input type="checkbox" checked={!!terrainVisibility.hillshade}
+                      onChange={() => setTerrainVisibility(current => ({ ...current, hillshade: !current.hillshade }))} /><span>Hillshade</span>
+                  </label>
+                </div>}
+              <div className="map-product-legend" role="region" aria-label="Administrative boundaries">
+                <label className="map-layer-toggle"><input type="checkbox" checked={boundariesVisible} onChange={event => setBoundariesVisible(event.target.checked)} /><span>Administrative Boundaries</span></label>
+                {boundariesVisible && <div className="boundary-levels layer-legend" aria-label="Administrative boundaries legend">{BOUNDARY_LEVELS.map(level => { const s = BOUNDARY_STYLES[level]; return <div key={level}><i className="boundary-line" style={{ borderTop: `${s.width}px ${CSS_LINE_TYPES[s.lineType]} ${s.color}`, opacity: s.opacity }} />{s.label}</div>; })}</div>}
+                {(boundaryBusy || boundaryMode === "loading") && <span className="muted" role="status">Loading administrative boundaries…</span>}{boundaryError && <span className="err" role="alert">{boundaryError}</span>}
               </div>
-              {(mapDisplayMode === "timeline" ? vegetationOverlay : compareOverlays?.vegetation) && <div className="map-product-legend">
-                <label><input type="checkbox" checked={vegetationVisible} onChange={event => setVegetationVisible(event.target.checked)} /><b>Vegetation</b></label>
-                {vegetationVisible && mapDisplayMode === "timeline" && renderLegendContent(vegetationLegend)}
-                {vegetationVisible && mapDisplayMode === "compare" && renderLegendContent(compareLegends?.vegetation?.left ?? compareLegends?.vegetation?.right)}
-              </div>}
-              {(mapDisplayMode === "timeline" ? waterOverlay : compareOverlays?.water) && <div className="map-product-legend water-map-legend">
-                <label><input type="checkbox" checked={waterVisible} onChange={event => setWaterVisible(event.target.checked)} /><b>Surface Water</b></label>
-                {waterVisible && mapDisplayMode === "timeline" && renderLegendContent(waterLegend)}
-                {waterVisible && mapDisplayMode === "compare" && renderLegendContent(compareLegends?.water?.left ?? compareLegends?.water?.right)}
-              </div>}
-              {mapDisplayMode === "compare" && compareError && <span className="compare-error" role="alert">{compareError}</span>}
-              {mapDisplayMode === "compare" && !compareLegends && !compareError && <span className="muted" role="status">Loading comparison maps…</span>}
-              {ovErr && <span className="err" role="status">{ovErr}</span>}
-            </section>}
-            {/* Keep administrative boundaries last; new map layers belong above this section. */}
-            <section className="layer-settings admin-boundary-settings" aria-label="Administrative boundaries">
-              <label className="layer-group-title muted layer-legend-title"><input type="checkbox" checked={boundariesVisible} onChange={event => setBoundariesVisible(event.target.checked)} />Administrative Boundaries</label>
-              {boundariesVisible && <div className="boundary-levels layer-legend" aria-label="Administrative boundaries legend">{BOUNDARY_LEVELS.map(level => { const s = BOUNDARY_STYLES[level]; return <div key={level}><i className="boundary-line" style={{ borderTop: `${s.width}px ${CSS_LINE_TYPES[s.lineType]} ${s.color}`, opacity: s.opacity }} />{s.label}</div>; })}</div>}
-              {(boundaryBusy || boundaryMode === "loading") && <span className="muted" role="status">Loading administrative boundaries…</span>}{boundaryError && <span className="err" role="alert">{boundaryError}</span>}
             </section>
           </aside>
           <div className="map-canvas">
             <MapView nav={cfg.nav_bounds as Box} region={cfg.region_bounds as Box} basemap={basemap} aoi={geom}
               vegetationOverlay={mapDisplayMode === "timeline" && vegetationVisible && vegetationOverlay ? { ...vegetationOverlay, opacity } : null}
               waterOverlay={mapDisplayMode === "timeline" && waterVisible && waterOverlay ? { ...waterOverlay, opacity } : null}
+              areaProfileOverlay={mapDisplayMode === "timeline" && areaProfileVisible && areaProfileOverlay ? { ...areaProfileOverlay, opacity } : null}
+              onAreaProfileClick={identifyAreaProfilePoint}
+              terrainOverlays={terrainOverlays.map(layer => ({
+                ...layer,
+                visible: terrainVisibility[layer.id] ?? false,
+                overlay: { ...layer.overlay, opacity: layer.id === "hillshade" ? 1 : opacity },
+              }))}
+              terrainContours={terrainAnalysis?.result?.contours ?? null} terrainContoursVisible={terrainContoursVisible}
+              onContourLabelError={setContourLabelError}
+              runoff={runoff} runoffVisible={runoffVisible} flowSymbolsVisible={flowSymbolsVisible} runoffKey={runoffJob}
+              catchment={catchment}
+              selectedRunoffId={selectedRunoff?.properties.id} onSelectRunoff={feature => {
+                setSelectedRunoff(feature); setCatchment(null); setCatchmentError("");
+                setCatchmentRequest(current => ({ analysisId: terrainAnalysis.id, jobId: runoffJob,
+                  featureId: feature.properties.id, revision: (current?.revision ?? 0) + 1 }));
+              }}
+              onClearRunoff={() => { setSelectedRunoff(null); setCatchmentRequest(null); setCatchment(null); setCatchmentError(""); }}
               comparison={mapDisplayMode === "compare" && compareOverlays ? { position: comparePosition, layers: [
                 ...(vegetationVisible && compareOverlays.vegetation ? [{ id: "vegetation", zIndex: 350, ...compareOverlays.vegetation }] : []),
                 ...(waterVisible && compareOverlays.water ? [{ id: "water", zIndex: 355, ...compareOverlays.water }] : []),
+                ...(areaProfileVisible && compareOverlays.area_profile ? [{ id: "area_profile", zIndex: 358, ...compareOverlays.area_profile }] : []),
               ].map(layer => ({ ...layer, left: layer.left && { ...layer.left, opacity }, right: layer.right && { ...layer.right, opacity } })) } : null}
               onComparisonPositionChange={setComparePosition} compareLeftPeriod={compareLeftPeriod} compareRightPeriod={compareRightPeriod}
               boundaryTiles={boundaryTileManifest} boundariesVisible={boundariesVisible} boundariesInteractive={draw.tool === "none"}
@@ -701,7 +1227,7 @@ export default function App() {
                 {cfg.basemaps.map((b: any) => <button key={b.id} type="button" className={b.id === basemapId ? "selected" : ""} aria-pressed={b.id === basemapId} onClick={() => { setBasemapId(b.id); setShowBasemaps(false); }}>{b.name}</button>)}
               </div>}
             </div>
-            {layers && <div className={`float timeline-controls${mapDisplayMode === "compare" ? " is-slider" : ""}`} aria-label="Map period controls">
+            {mapLayers && <div className={`float timeline-controls${mapDisplayMode === "compare" ? " is-slider" : ""}`} aria-label="Map period controls">
               <div className="map-mode-group"><span className="map-mode-name">{mapDisplayMode === "timeline" ? "Timelaps" : "Slider"}</span><button className={`map-mode-switch${mapDisplayMode === "compare" ? " is-slider" : ""}`} type="button" role="switch" aria-checked={mapDisplayMode === "compare"} aria-label="Switch between Timelaps and Slider" onClick={() => { setPlaying(false); setMapDisplayMode(value => value === "timeline" ? "compare" : "timeline"); }}><i aria-hidden="true" /></button></div>
               {mapDisplayMode === "compare" && <div className="comparison-period-selects">
                 <label><span>Left</span><select value={compareLeftPeriod} onChange={event => setCompareLeftPeriod(event.target.value)} aria-label="Left comparison period">{options.map(option => <option key={option} value={option}>{option}</option>)}</select></label>
@@ -720,11 +1246,28 @@ export default function App() {
             onPointerMove={e => { if (resizing.current) resizePanel(e.clientX); }}
             onPointerUp={finishResize} onPointerCancel={finishResize} onLostPointerCapture={finishResize}
             onKeyDown={e => { if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); setPanelWidth(w => Math.max(22, Math.min(65, w + (e.key === "ArrowLeft" ? -2 : 2)))); } }} />
-          <ResultsPanel a={vegetationAnalysis} waterAnalysis={waterAnalysis} activeProduct={analysisProduct} onProductChange={setAnalysisProduct}
-            geometry={climateSelection?.geometry ?? geom} startYear={climateSelection?.startYear ?? y0} endYear={climateSelection?.endYear ?? y1} />
+          <ResultsPanel a={vegetationAnalysis} waterAnalysis={waterAnalysis} terrainAnalysis={terrainAnalysis}
+            areaProfileAnalysis={areaProfileAnalysis} areaProfileYear={areaProfileYear ?? undefined}
+            selectedAreaProfileClass={areaProfileClass}
+            onAreaProfileClassChange={setAreaProfileClass}
+            runoff={runoffRequest?.analysisId === terrainAnalysis?.id ? runoff : null}
+            runoffStatus={runoffRequest?.analysisId === terrainAnalysis?.id ? runoffStatus : "idle"}
+            slopeLegend={terrainOverlayAnalysisId === terrainAnalysis?.id
+              ? terrainOverlays.find(layer => layer.id === "slope_degrees")?.legend : null}
+            elevationLegend={terrainOverlayAnalysisId === terrainAnalysis?.id
+              ? terrainOverlays.find(layer => layer.id === "elevation_m")?.legend : null}
+            wetnessLegend={terrainOverlayAnalysisId === terrainAnalysis?.id
+              ? terrainOverlays.find(layer => layer.id === "twi_class")?.legend : null}
+            onTerrainAnalysisChange={setTerrainAnalysis} onTerrainThresholdsChanged={() => setTerrainRefresh(value => value + 1)}
+            activeProduct={analysisProduct} onProductChange={setAnalysisProduct}
+            geometry={climateSelection?.geometry ?? geom} startYear={climateSelection?.startYear ?? y0} endYear={climateSelection?.endYear ?? y1}
+            runId={analysisBatch?.run_id ?? undefined} />
         </>}
       </main>
     </div>
+    {downloadOpen && <DownloadDialog onClose={() => setDownloadOpen(false)} vegetation={vegetationAnalysis} water={waterAnalysis} areaProfile={areaProfileAnalysis}
+      geometry={climateSelection?.geometry ?? geom} startYear={climateSelection?.startYear ?? y0} endYear={climateSelection?.endYear ?? y1}
+      onAnalysisUpdate={(product, updated) => product === "water" ? setWaterAnalysis(updated) : setVegetationAnalysis(updated)} />}
     <WorkspaceStatusBar lastUpdated={store?.last_processed_at} view={mapView} downloadSummary={downloadStatus ? `${downloadStatus.text}${downloadStatus.detail ? ` · ${downloadStatus.detail}` : ""}` : undefined} coverageVisible={coverageVisible} coverageAggregated={!!coverage?.aggregated} onCoverageVisibleChange={setCoverageVisible} coverageMessage={coverageMessage} />
   </div>);
 }

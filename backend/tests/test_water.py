@@ -1,6 +1,7 @@
 import datetime as dt
 import io
 import zipfile
+from types import SimpleNamespace
 import numpy as np
 import pytest
 import rasterio
@@ -144,6 +145,20 @@ def test_dynamic_world_geotiff_validation_preserves_nodata_and_dtypes(tmp_path):
         validate_dynamic_world_geotiff(path, grid, month_days=31)
 
 
+def test_water_month_progress_spans_all_requested_years(tmp_path, monkeypatch):
+    from terrapulse.water import compute_water
+    settings = make_settings(tmp_path)
+    context = SimpleNamespace(mask=np.ones((1, 1), dtype=bool), row_area=np.ones(1),
+                              area_km2=1.0, clipped=False)
+    monkeypatch.setattr("terrapulse.analysis.prepare", lambda *_args: context)
+    progress = []
+    compute_water(settings, None, None, None, 2020, 2021,
+                  lambda stage, done, total, label: progress.append((stage, done, total, label)),
+                  today=dt.date(2022, 1, 1), statuses={"2020-01": "no_imagery"})
+    assert [item[1] for item in progress] == list(range(1, 25))
+    assert {item[2] for item in progress} == {24}
+
+
 def test_classification_threshold_changes_do_not_invalidate_source_cache(tmp_path):
     S = make_settings(tmp_path)
     source_hash = S.water_store_hash
@@ -152,27 +167,29 @@ def test_classification_threshold_changes_do_not_invalidate_source_cache(tmp_pat
     assert S.water_store_hash == source_hash
 
 
-def test_water_analysis_retries_when_a_cell_month_has_no_imagery(tmp_path):
+@pytest.mark.parametrize("product", ["vegetation", "water"])
+def test_analysis_reuses_old_no_imagery_but_retries_recent_months(tmp_path, product):
     S = make_settings(tmp_path)
     app = create_app(S, today=dt.date(2021, 1, 15))
     service = app.state.svc
     lon, lat = S.region.center_lonlat
     geometry = mapping(box(lon - 0.00025, lat - 0.00025, lon + 0.00025, lat + 0.00025))
-    analysis_id, reused = service.submit(geometry, 2020, 2020, product="water")
+    store = service.water_store if product == "water" else service.store
+    analysis_id, reused = service.submit(geometry, 2020, 2020, product=product)
     assert not reused
 
-    cells = service.water_store.request_cells(geometry)
-    cell_id = service.grid.cell_id(cells[0][0], cells[0][1])
+    cells = store.request_cells(geometry)
     full_cell_pixels = int((S.grid.cell_size_m / S.grid.pixel_size) ** 2)
-    for month in range(1, 13):
-        unavailable = month == 1
-        service.db.put_cell_product(
-            S.grid.version, cell_id, f"2020-{month:02d}", service.water_store.product_hash,
-            "no_imagery" if unavailable else "valid", "unused",
-            0 if unavailable else full_cell_pixels, 0, [], [], 0, product="water",
-        )
+    for ix, iy, _, _ in cells:
+        cell_id = service.grid.cell_id(ix, iy)
+        for month in range(1, 13):
+            service.db.put_cell_product(
+                S.grid.version, cell_id, f"2020-{month:02d}", store.product_hash,
+                "no_imagery" if month == 9 else "valid", "unused",
+                full_cell_pixels, 0, [], [], 0, product=product,
+            )
 
-    signature = service.water_store.analysis_signature(geometry, [
+    signature = store.analysis_signature(geometry, [
         f"2020-{month:02d}" for month in range(1, 13)
     ])
     service.db.update_analysis(analysis_id, status="completed", signature=signature)
@@ -180,7 +197,31 @@ def test_water_analysis_retries_when_a_cell_month_has_no_imagery(tmp_path):
     result_path.parent.mkdir(parents=True, exist_ok=True)
     result_path.write_text("{}")
 
-    retried_id, reused = service.submit(geometry, 2020, 2020, product="water")
+    reused_id, reused = service.submit(geometry, 2020, 2020, product=product)
+    assert reused and reused_id == analysis_id
+
+    if product == "water":
+        availability = TestClient(app).post("/api/water/cache", json={
+            "geometry": geometry, "start_year": 2020, "end_year": 2020,
+        })
+        assert availability.status_code == 200
+        assert availability.json()["missing_cell_months"] == []
+
+    for ix, iy, _, _ in cells:
+        cell_id = service.grid.cell_id(ix, iy)
+        service.db.put_cell_product(
+            S.grid.version, cell_id, "2020-10", store.product_hash,
+            "no_imagery", "unused", full_cell_pixels, 0, [], [], 0, product=product,
+        )
+    signature = store.analysis_signature(geometry, [f"2020-{month:02d}" for month in range(1, 13)])
+    service.db.update_analysis(analysis_id, signature=signature)
+    if product == "water":
+        availability = TestClient(app).post("/api/water/cache", json={
+            "geometry": geometry, "start_year": 2020, "end_year": 2020,
+        })
+        assert {item["month"] for item in availability.json()["unavailable_cell_months"]} == {"2020-10"}
+
+    retried_id, reused = service.submit(geometry, 2020, 2020, product=product)
 
     assert not reused
     assert retried_id != analysis_id
@@ -258,12 +299,26 @@ def test_water_analysis_uses_shared_cell_cache_and_durable_analysis_job(tmp_path
     assert repeated.json() == {"id": analysis_id, "reused": True}
     assert len(discover_calls) == 12
 
+    old_archive = S.analyses_dir / analysis_id / f"terrapulse_water_{analysis_id}_2020-2020.zip"
+    with zipfile.ZipFile(old_archive, "w") as bundle:
+        bundle.writestr("rasters/water_probability_2020-01.tif", b"old")
+    service.db.update_analysis(analysis_id, export_status="ready")
+    assert client.get(f"/api/analyses/{analysis_id}").json()["export"]["status"] is None
+    assert client.get(f"/api/analyses/{analysis_id}/download/zip").status_code == 409
+
     exported = client.post(f"/api/analyses/{analysis_id}/export")
     assert exported.status_code == 202, exported.text
     service.wait(f"{analysis_id}-x")
+    assert client.get(f"/api/analyses/{analysis_id}").json()["export"]["status"] == "ready"
     archive = client.get(f"/api/analyses/{analysis_id}/download/zip")
     assert archive.status_code == 200
     with zipfile.ZipFile(io.BytesIO(archive.content)) as bundle:
-        names = bundle.namelist()
-        assert any(name.endswith("water_probability_2020-01.tif") for name in names)
-        assert any(name.endswith("annual_water_intensity_2020.tif") for name in names)
+        root = f"terrapulse_{analysis_id}/"
+        names = set(bundle.namelist())
+        expected = {root + filename for filename in (
+            "monthly.csv", "seasonal.csv", "annual.csv", "metadata.json", "aoi.geojson",
+            "rasters/annual_water_intensity_2020.tif",
+        )}
+        expected.update(root + f"rasters/water_class_2020-{month:02d}.tif" for month in range(1, 13))
+        expected.update(root + f"rasters/seasonal_water_class_2020_{season}.tif" for season in SEASON_MONTHS)
+        assert names == expected

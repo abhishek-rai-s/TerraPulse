@@ -5,10 +5,10 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, UploadFile, File, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 import numpy as np
 from shapely import transform as transform_geometry
-from shapely.geometry import mapping
+from shapely.geometry import mapping, shape
 from shapely.geometry import box as geometry_box
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -20,9 +20,11 @@ from .climatology import OpenMeteoClimateService, OpenMeteoService, SOIL_MOISTUR
 from .climate_config import OpenMeteoConfig
 from .analysis import AnalysisService, AnalysisError, HAVE, prepare, normalize_aoi, render_layer, layer_catalog, supported_aoi
 from .cli import setup_logging
-from .db import DB
+from .db import DB, hash_json
+from .public_access import PublicAccessMiddleware, public_mode_enabled
 from .dates import last_complete_label, months_between
 from .runtime import analysis_runtime
+from .run_logging import RunLogger, collect_timings, timed_operation
 from .settings import Settings, load
 
 log = logging.getLogger("terrapulse.api")
@@ -74,7 +76,36 @@ def geocode_places(query: str, bounds: tuple[float, float, float, float]) -> lis
 
 class GeomIn(BaseModel): geometry: dict
 class AnalysisIn(BaseModel): geometry: dict; start_year: int; end_year: int; product: str = "vegetation"
-class ClimateIn(BaseModel): geometry: dict; start_date: str; end_date: str; selected_month: str | None = None
+class AnalysisBatchIn(AnalysisIn):
+    client_started_at: dt.datetime | None = None
+    aoi_area_km2: float | None = Field(default=None, ge=0)
+class RunDisplayIn(BaseModel):
+    displayed_at: dt.datetime
+    response_received_at: dt.datetime
+    click_to_display_seconds: float = Field(ge=0)
+    frontend_render_seconds: float = Field(ge=0)
+class RunResponseIn(BaseModel):
+    received_at: dt.datetime
+class TerrainThresholdIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+class RunoffRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+class CatchmentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    feature_id: str = Field(min_length=1, max_length=128)
+class ClimateIn(BaseModel):
+    geometry: dict
+    start_date: str
+    end_date: str
+    selected_month: str | None = None
+    run_id: str | None = Field(default=None, pattern=r"^RUN_\d{8}_\d{3,}$")
+
+class DownloadIn(BaseModel):
+    items: dict[str, list[str]]
+    analyses: dict[str, str | None] = {}
+    geometry: dict | None = None
+    start_date: str | None = None
+    end_date: str | None = None
 
 def err(http_status, code, msg, **extra): raise HTTPException(http_status, {"code": code, "message": msg, **extra})
 
@@ -89,6 +120,7 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
     db = DB(S.db_path)
     grid, store, _ = analysis_runtime(S, db)
     svc = AnalysisService(S, db, grid, store, today)
+    run_logger = RunLogger(S.root)
     climatology = None
     climate_config = S.raw.get("climatology", {})
     try:
@@ -107,7 +139,11 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
         log.exception("Could not initialize Open-Meteo climatology module: %s", exc)
     app = FastAPI(title="TerraPulse", version=__version__, docs_url="/api/docs", openapi_url="/api/openapi.json")
     app.add_middleware(CORSMiddleware, allow_origins=list(S.server.origins), allow_methods=["GET", "POST"], allow_headers=["*"], expose_headers=["X-Bounds", "X-Legend"])
+    if public_mode_enabled():
+        app.add_middleware(PublicAccessMiddleware)
     app.state.S, app.state.db, app.state.svc, app.state.climatology = S, db, svc, climatology
+    app.state.run_logger = run_logger
+    latest_lulc_status = {"checked": None, "year": None, "error": None}
 
     def need_store():
         if not svc: err(503, "no_data", "The analysis store is unavailable")
@@ -129,8 +165,12 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
         for month in expected: by_year.setdefault(int(month[:4]), {"done": 0, "expected": 0})["expected"] += 1
         for month in available_months: by_year[int(month[:4])]["done"] += 1
         jobs = db.list_jobs()
-        active = next(({"kind": job["kind"], "done": 0, "total": 0}
-                       for job in reversed(jobs) if job["status"] == "running"), None)
+        active_job = next((job for job in reversed(jobs) if job["status"] == "running"), None)
+        active = {"kind": active_job["kind"], "done": 0, "total": 0} if active_job else None
+        if active_job and active_job["kind"] == "analysis":
+            analysis = db.get_analysis(active_job["id"])
+            if analysis:
+                active["product"] = analysis["product"]
         latest_job = jobs[-1] if jobs else None
         processed = max((product["processed_at"] for product in cell_products), default=None)
         failed_months = sorted(month for month, states in statuses.items() if "failed" in states)
@@ -171,7 +211,7 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
         east: float = Query(ge=-180, le=180),
         north: float = Query(ge=-90, le=90),
     ):
-        """Return cached 1 km cells for the visible map bounds, colored by available years."""
+        """Return cached 1 km cells, colored by the average of vegetation, water, and land-cover year counts."""
         if west >= east or south >= north:
             err(422, "invalid_bounds", "Map bounds must have west < east and south < north")
         from pyproj import Transformer
@@ -181,16 +221,24 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
         ox, oy = S.grid.origin_m; size = float(S.grid.cell_size_m)
         min_x = math.floor((bounds[0] - ox) / size); max_x = math.floor((bounds[2] - ox) / size)
         min_y = math.floor((bounds[1] - oy) / size); max_y = math.floor((bounds[3] - oy) / size)
-        # Vegetation coverage includes older vegetation source hashes, not water products.
-        cached = db.cell_coverage_years(S.grid.version, product="vegetation")
+        # Each cell's score is the mean of its vegetation and water year counts.
+        products = ("vegetation", "water", "area_profile")
+        per_product = {}
+        for product in products:
+            for row in db.cell_coverage_years(S.grid.version, product=product):
+                try:
+                    ix, iy = (int(v) for v in row["cell_id"].removeprefix(S.grid.version + "_").split("_", 1))
+                except (ValueError, AttributeError):
+                    continue
+                if min_x <= ix <= max_x and min_y <= iy <= max_y:
+                    per_product.setdefault((ix, iy), {}).setdefault(product, []).append((int(row["year"]), int(row["months"])))
         by_cell = {}
-        for row in cached:
-            try:
-                ix, iy = (int(v) for v in row["cell_id"].removeprefix(S.grid.version + "_").split("_", 1))
-            except (ValueError, AttributeError):
-                continue
-            if min_x <= ix <= max_x and min_y <= iy <= max_y:
-                by_cell.setdefault((ix, iy), []).append((int(row["year"]), int(row["months"])))
+        for key, found in per_product.items():
+            by_cell[key] = {
+                "entries": [e for product in products for e in found.get(product, [])],
+                "per_product": {product: sorted({int(year) for year, _ in found.get(product, [])}) for product in products},
+                "avg_years": sum(len(found.get(product, [])) for product in products) / len(products),
+            }
         inverse = Transformer.from_crs(S.grid.crs, 4326, always_xy=True)
         features = []
         view_span_m = max(bounds[2] - bounds[0], bounds[3] - bounds[1])
@@ -213,18 +261,23 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
         for (ix, iy), entries in bins.items():
             if aggregated:
                 cell_entries = entries
-                years = sorted({year for cell in cell_entries for year, _ in cell})
-                year_count = round(sum(len(cell) for cell in cell_entries) / len(cell_entries))
-                months = sum(count for cell in cell_entries for _, count in cell)
+                years = sorted({year for cell in cell_entries for year, _ in cell["entries"]})
+                year_count = round(sum(cell["avg_years"] for cell in cell_entries) / len(cell_entries))
+                per_product = {
+                    product: sorted({year for cell in cell_entries for year in cell["per_product"].get(product, [])})
+                    for product in products
+                }
+                months = sum(count for cell in cell_entries for _, count in cell["entries"])
                 covered_cells = len(cell_entries)
                 total_cells = factor * factor
                 x0, y0 = ox + ix * factor * size, oy + iy * factor * size
                 width = factor * size
                 cell_id = f"aggregate_{factor}km_{ix}_{iy}"
             else:
-                years = sorted(year for year, _ in entries)
-                year_count = len(years)
-                months = sum(count for _, count in entries)
+                years = sorted({year for year, _ in entries["entries"]})
+                year_count = round(entries["avg_years"], 1)
+                per_product = entries["per_product"]
+                months = sum(count for _, count in entries["entries"])
                 covered_cells = total_cells = 1
                 x0, y0 = ox + ix * size, oy + iy * size
                 width = size
@@ -233,18 +286,28 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
             polygon = transform_geometry(polygon, lambda coords: np.column_stack(inverse.transform(coords[:, 0], coords[:, 1])))
             features.append({"type": "Feature", "geometry": mapping(polygon), "properties": {
                 "cell_id": cell_id, "year_count": year_count, "years": years,
+                "vegetation_years": per_product["vegetation"],
+                "water_years": per_product["water"],
+                "lulc_years": per_product["area_profile"],
                 "months": months, "aggregated": aggregated,
                 "covered_cells": covered_cells, "total_cells": total_cells,
                 "coverage_pct": round(covered_cells / total_cells * 100, 2),
             }})
         years = sorted({year for feature in features for year in feature["properties"]["years"]})
         message = (f"Showing the share of cached cells at this zoom level." if aggregated else
-                   None if features else "No cached vegetation data in this map view yet.")
+                   None if features else "No cached vegetation or water data in this map view yet.")
         return {"type": "FeatureCollection", "features": features, "years": years, "message": message,
                 "aggregated": aggregated, "resolution_km": factor if aggregated else 1}
 
     @app.get("/api/datasets")
     def datasets():
+        from .terrain_source import (
+            GEM15_ATTRIBUTION,
+            GEM15_LICENSE,
+            GEM15_STAC_ROOT,
+            GEM15_VERTICAL_DATUM,
+        )
+
         collection = S.data_source.gee_collection
         display_name = ("Sentinel-2 L2A" if collection == "COPERNICUS/S2_SR_HARMONIZED"
                         else collection.replace("-", " ").replace("_", " ").title())
@@ -258,27 +321,106 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
             (row["month"] for row in water_products if row["status"] in HAVE and (row["valid_pixels"] or 0) > 0),
             default=None,
         )
+        from .area_profile import SOURCE_COLLECTION
+        from .lulc_source import LULCProvider, LULCSourceError
+        lulc_latest = db.q(
+            "SELECT MAX(month) AS month FROM cell_products "
+            "WHERE product='area_profile' AND COALESCE(valid_pixels,0)>0 "
+            "AND EXISTS (SELECT 1 FROM json_each(scene_ids) WHERE value LIKE ?)",
+            (SOURCE_COLLECTION + "/%",)
+        ) if svc else []
+        latest_lulc_year = lulc_latest[0]["month"][:4] if lulc_latest and lulc_latest[0]["month"] else None
+        checked = latest_lulc_status["checked"]
+        if checked is None or (dt.datetime.now(dt.timezone.utc) - checked).total_seconds() >= 3600:
+            try:
+                latest_lulc_status.update(year=LULCProvider(settings=S).latest_reference_year(), error=None)
+            except LULCSourceError as exc:
+                log.warning("Could not determine latest land-cover availability: %s", exc)
+                latest_lulc_status.update(year=None, error=str(exc))
+            latest_lulc_status["checked"] = dt.datetime.now(dt.timezone.utc)
+        available_lulc_year = latest_lulc_status["year"]
         climate_status = climatology.status() if climatology else {}
         return {"datasets": [{
+            "id": "google-gem-15-v1",
+            "name": "Google GEM-15 elevation model (15 m)",
+            "latest_data": None,
+            "latest_data_label": "Static model (v1)",
+            "category": "static",
+            "used_for": "Terrain: elevation, slope, aspect, contours and hillshade",
+            "url": "https://developers.google.com/earth-engine/datasets/catalog/projects_climate-and-sustainability_assets_gem-15_v1",
+            "source": {
+                "label": "GEM-15 STAC catalog",
+                "url": GEM15_STAC_ROOT,
+                "attribution": GEM15_ATTRIBUTION,
+                "license": GEM15_LICENSE,
+                "resolution_m": 15,
+                "vertical_datum": GEM15_VERTICAL_DATUM,
+            },
+        }, {
             "id": collection,
             "name": display_name,
             "latest_data": latest.date().isoformat() if latest else None,
+            "category": "near_realtime",
+            "used_for": "Vegetation: Monthly NDVI-based area under Vegetation",
+            "url": "https://developers.google.com/earth-engine/datasets/catalog/COPERNICUS_S2_SR_HARMONIZED",
         }, {
             "id": "GOOGLE/DYNAMICWORLD/V1",
-            "name": "Dynamic World V1 water metrics",
+            "name": "Dynamic World V1 Water Metrics",
             "latest_data": f"{latest_water_month}-01" if latest_water_month else None,
+            "category": "near_realtime",
+            "used_for": "Surface water: Monthly Surface Water extent",
+            "url": "https://developers.google.com/earth-engine/datasets/catalog/GOOGLE_DYNAMICWORLD_V1",
+        }, {
+            "id": SOURCE_COLLECTION,
+            "name": "Esri annual land cover (10 m)",
+            "latest_data": f"{available_lulc_year}-01-01" if available_lulc_year else None,
+            "latest_data_label": "Availability unknown" if latest_lulc_status["error"] else "Unknown",
+            "category": "static",
+            "used_for": "Site Profile: Annual Land Cover",
+            "source": {
+                "label": "Google Earth Engine Esri annual land-cover collection",
+                "url": "https://gee-community-catalog.org/projects/S2TSLULC/",
+                "resolution_m": 10,
+                "license": "See the Earth Engine collection for license and attribution.",
+                "version_note": f"Latest cached year: {latest_lulc_year or 'none'}.",
+            },
         }, {
             "id": "open-meteo-era5-precipitation",
             "name": "ERA5 precipitation (Open-Meteo)",
             "latest_data": climate_status.get("sources", {}).get("precipitation", {}).get("available_through"),
+            "category": "near_realtime",
+            "used_for": "Climatology: Rainfall",
+            "url": "https://open-meteo.com/en/docs/historical-weather-api",
         }, {
             "id": "open-meteo-era5-land-temperature",
             "name": "ERA5-Land temperature (Open-Meteo)",
             "latest_data": climate_status.get("sources", {}).get("temperature", {}).get("available_through"),
+            "category": "near_realtime",
+            "used_for": "Climatology: Temperature",
+            "url": "https://open-meteo.com/en/docs/historical-weather-api",
         }, {
             "id": "open-meteo-era5-land-soil-moisture",
             "name": "ERA5-Land soil moisture (Open-Meteo)",
             "latest_data": climate_status.get("sources", {}).get("soil_moisture", {}).get("available_through"),
+            "category": "near_realtime",
+            "used_for": "Climatology: Soil Moisture",
+            "url": "https://open-meteo.com/en/docs/historical-weather-api",
+        }, {
+            "id": "india-soil-texture",
+            "name": "India soil texture map",
+            "latest_data": None,
+            "latest_data_label": "Static dataset",
+            "category": "static",
+            "used_for": "Site Profile: Soil texture classes and Area share",
+            "url": "https://indiawris.gov.in/wris/#/",
+        }, {
+            "id": "india-aquifer",
+            "name": "India principal and major aquifers",
+            "latest_data": None,
+            "latest_data_label": "Static dataset",
+            "category": "static",
+            "used_for": "Site Profile: Aquifer types and Area share",
+            "url": "https://indiawris.gov.in/wris/#/",
         }]}
 
     @app.get("/api/climatology/status")
@@ -293,7 +435,13 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
     def climate_analysis(body: ClimateIn):
         if climatology is None:
             err(503, "climatology_unavailable", "Open-Meteo climatology could not be initialized")
+        if body.run_id and not run_logger.exists(body.run_id):
+            err(404, "run_not_found", "Run report not found")
+        timings = []
         try:
+            if body.run_id:
+                with collect_timings(timings.append), timed_operation("Climatology query", "Network / Local"):
+                    return climatology.query(body.geometry, body.start_date, body.end_date, body.selected_month)
             return climatology.query(body.geometry, body.start_date, body.end_date, body.selected_month)
         except ValueError as exc:
             err(422, "invalid_climate_request", str(exc))
@@ -303,6 +451,9 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
         except Exception as exc:
             log.exception("Open-Meteo AOI processing failed: %s", exc)
             err(503, "climate_processing_failed", "Could not retrieve or process Open-Meteo climate data. Check backend logs and API access.")
+        finally:
+            if body.run_id and timings:
+                run_logger.record_timed_stages(body.run_id, "climatology", "Open-Meteo", timings)
 
     @app.get("/api/geocode")
     def geocode(q: str = Query(min_length=2, max_length=120)):
@@ -367,9 +518,113 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
     def create_analysis(body: AnalysisIn):
         return submit_analysis(body, body.product)
 
+    @app.post("/api/analysis-batches", status_code=202)
+    def create_analysis_batch(body: AnalysisBatchIn):
+        need_store()
+        from .eecu import generate_workload_tag
+        from .lulc_source import GEE_COLLECTION
+        configuration = {
+            "Processing sequence": "Site profile → terrain → runoff → vegetation → surface water",
+            "Earth Engine collection": S.data_source.gee_collection,
+            "LULC Earth Engine collection": GEE_COLLECTION,
+            "Grid": f"{S.grid.crs}, {S.grid.pixel_size:g} m pixels, {S.grid.cell_size_m:g} m cells",
+            "Vegetation settings": json.dumps({
+                "max_cloud_percent": S.data_source.max_cloud_percent,
+                "valid_scl_classes": list(S.data_source.valid_scl_classes),
+                "thresholds": S.raw["classification"],
+            }, sort_keys=True),
+            "Surface-water settings": json.dumps(S.raw["water"], sort_keys=True),
+        }
+        run_id = run_logger.create(
+            body.geometry,
+            body.start_year,
+            body.end_year,
+            configuration,
+            client_started_at=body.client_started_at,
+            aoi_area_km2=body.aoi_area_km2,
+            workload_tag=generate_workload_tag(),
+            gee_project_id=S.data_source.gee_project_id or os.getenv("GEE_PROJECT_ID"),
+        )
+        validation_stage = run_logger.start_stage(run_id, "AOI validation", "Local")
+        try:
+            from .boundaries import intersecting_admin_names
+            normalized, _, _ = normalize_aoi(body.geometry)
+            geometry = shape(normalized)
+            point = geometry.centroid
+            names, warnings = intersecting_admin_names(S.data_dir, geometry)
+            run_logger.record_aoi_location(run_id, point.y, point.x, names)
+            for warning in warnings:
+                log.warning("Run %s: %s", run_id, warning)
+                run_logger.add_error(run_id, warning, category="Boundary lookup")
+            batch_id = svc.submit_batch(body.geometry, body.start_year, body.end_year, run_id)
+        except AnalysisError as exc:
+            run_logger.finish_stage(run_id, validation_stage, "Failed", str(exc))
+            run_logger.finish_run(run_id, "Failed", str(exc))
+            err(422, "invalid_request", str(exc))
+        except Exception as exc:
+            log.exception("Could not queue analysis batch %s", run_id)
+            run_logger.finish_stage(
+                run_id, validation_stage, "Failed", "Unexpected error while queueing the analysis."
+            )
+            run_logger.finish_run(run_id, "Failed", "Unexpected error while queueing the analysis.")
+            raise
+        try:
+            run_logger.finish_stage(run_id, validation_stage)
+        except OSError:
+            log.exception("Could not finish validation stage for queued batch %s (run %s)", batch_id, run_id)
+        return {"id": batch_id, "run_id": run_id}
+
+    @app.post("/api/run-logs/{run_id}/displayed")
+    def record_run_display(run_id: str, body: RunDisplayIn):
+        if not run_logger.exists(run_id):
+            err(404, "not_found", "No such run performance report")
+        run_logger.record_displayed(
+            run_id,
+            body.displayed_at,
+            body.click_to_display_seconds,
+            response_received_at=body.response_received_at,
+            frontend_render_seconds=body.frontend_render_seconds,
+        )
+        return {"run_id": run_id, "display_recorded": True}
+
+    @app.post("/api/run-logs/{run_id}/response-received")
+    def record_run_response(run_id: str, body: RunResponseIn):
+        if not run_logger.exists(run_id):
+            err(404, "not_found", "No such run performance report")
+        run_logger.record_response_received(run_id, body.received_at)
+        return {"run_id": run_id, "response_recorded": True}
+
+    @app.get("/api/analysis-batches/{batch_id}")
+    def analysis_batch(batch_id: str):
+        batch = db.analysis_batch(batch_id)
+        if not batch:
+            err(404, "not_found", "No such analysis batch")
+        return {key: batch[key] for key in ("id", "run_id", "status", "step", "sequence_version", "terrain_id", "runoff_id",
+                                            "vegetation_id", "water_id", "area_profile_id", "last_error")} | {
+            "errors": json.loads(batch["errors"])
+        }
+
     @app.post("/api/water/analyses", status_code=202)
     def create_water_analysis(body: AnalysisIn):
         return submit_analysis(body, "water")
+
+    @app.post("/api/area-profiles", status_code=202)
+    def create_area_profile(body: AnalysisIn):
+        need_store()
+        try:
+            aid, reused = svc.submit_area_profile(body.geometry, body.start_year, body.end_year)
+        except AnalysisError as exc:
+            err(422, "invalid_request", str(exc))
+        return {"id": aid, "reused": reused}
+
+    @app.post("/api/terrain/analyses", status_code=202)
+    def create_terrain_analysis(body: GeomIn):
+        need_store()
+        try:
+            aid, reused = svc.submit_terrain(body.geometry)
+        except AnalysisError as exc:
+            err(422, "invalid_request", str(exc))
+        return {"id": aid, "reused": reused}
 
     @app.post("/api/water/cache")
     def water_cache_availability(body: AnalysisIn):
@@ -384,6 +639,7 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
             prepare(S, grid, geometry)
             geometry = mapping(supported_aoi(S, grid, geometry))
             from .spatial_cache import labels_for_years
+            from .dates import retry_no_imagery
             labels = labels_for_years(body.start_year, body.end_year, today)
             cells = svc.water_store.request_cells(geometry)
             cell_ids = sorted({grid.cell_id(ix, iy) for ix, iy, _, _ in cells})
@@ -402,7 +658,10 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
                 complete = bool(
                     item
                     and int(item["covered_pixels"] or 0) >= int((S.grid.cell_size_m / S.grid.pixel_size) ** 2)
-                    and item["status"] in ("valid", "partial", "all_invalid")
+                    and (
+                        item["status"] in ("valid", "partial", "all_invalid")
+                        or (item["status"] == "no_imagery" and not retry_no_imagery(month, today))
+                    )
                 )
                 if not complete:
                     missing.append({"cell_id": cell_id, "month": month})
@@ -423,12 +682,27 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
     @app.post("/api/jobs/cancel-all")
     def cancel_all_jobs():
         """Cancel queued work and request cancellation for running jobs."""
-        return db.cancel_all_jobs()
+        counts = db.cancel_all_jobs()
+        cancelled_batches = db.q(
+            "SELECT b.run_id FROM analysis_batches b "
+            "JOIN processing_jobs j ON j.id=b.id "
+            "WHERE j.status='cancelled' AND b.run_id IS NOT NULL"
+        )
+        for batch in cancelled_batches:
+            run_logger.finish_run(batch["run_id"], "Cancelled", "Cancelled by the user.")
+        return counts
 
     def public(r):
-        out = {k: r[k] for k in ("id", "status", "stage", "error", "start_year", "end_year", "created", "finished", "product")}
+        fields = ["id", "status", "stage", "error", "created", "finished", "product"]
+        if r.get("product") != "terrain":
+            fields.extend(("start_year", "end_year"))
+        out = {k: r[k] for k in fields}
         out["progress"] = json.loads(r["progress"]) if r["progress"] else None
         out["export"] = {"status": r["export_status"], "progress": json.loads(r["export_progress"]) if r["export_progress"] else None, "error": r["export_error"]}
+        if r.get("product") == "water" and r["export_status"] == "ready":
+            from .water import water_export_path
+            if not water_export_path(S, r).is_file():
+                out["export"] = {"status": None, "progress": None, "error": None}
         out["aoi"] = json.loads(r["geometry"]); out["bbox"] = json.loads(r["bbox"]); return out
 
     @app.get("/api/analyses")
@@ -441,11 +715,233 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
         if r["status"] == "completed" and f.exists(): out["result"] = json.loads(f.read_text())
         return out
 
+    @app.get("/api/area-profiles/{aid}")
+    def area_profile_analysis(aid: str):
+        row = analysis_or_404(aid)
+        if row.get("product") != "area_profile":
+            err(404, "not_found", "No such site profile")
+        out = public(row)
+        result_path = S.analyses_dir / aid / "result.json"
+        if row["status"] == "completed" and result_path.exists():
+            out["result"] = json.loads(result_path.read_text())
+        return out
+
+    @app.get("/api/area-profiles/{aid}/vector-profile/{dataset}")
+    def area_profile_vector_profile(aid: str, dataset: str, view: str = "principal"):
+        row = analysis_or_404(aid)
+        if row.get("product") != "area_profile":
+            err(404, "not_found", "No such site profile")
+        if row["status"] != "completed":
+            err(409, "not_ready", "The site profile results are not ready")
+        if dataset not in ("soil", "aquifer"):
+            err(422, "invalid_dataset", "The vector profile dataset must be soil or aquifer.")
+        if dataset == "aquifer" and view not in ("principal", "major"):
+            err(422, "invalid_view", "The aquifer view must be principal or major.")
+        try:
+            from shapely.geometry import shape
+            from .soil_aquifer import vector_profile
+            return vector_profile(shape(json.loads(row["geometry"])), dataset, view)
+        except (AnalysisError, OSError, ValueError) as exc:
+            err(500, "vector_profile_failed", str(exc))
+
+    @app.get("/api/area-profiles/{aid}/preview")
+    def area_profile_preview(
+        aid: str, year: int = Query(ge=2017, le=2100),
+        class_code: int | None = Query(default=None, ge=1, le=255),
+    ):
+        row = analysis_or_404(aid)
+        if row.get("product") != "area_profile":
+            err(404, "not_found", "No such site profile")
+        result_path = S.analyses_dir / aid / "result.json"
+        if row["status"] != "completed" or not result_path.exists():
+            err(409, "not_ready", "The site profile results are not ready")
+        result = json.loads(result_path.read_text())
+        if class_code is not None and class_code not in (*range(1, 10), 255):
+            err(422, "invalid_class", "The land-cover class code is invalid.")
+        from .area_profile import SOURCE_COLLECTION
+        if result.get("source", {}).get("collection") != SOURCE_COLLECTION:
+            err(409, "source_changed", "This Site Profile uses an older land-cover source. Run the analysis again.")
+        if year not in result.get("years", []):
+            err(404, "year_not_found", f"No LULC data is available for {year} in this site profile.")
+        try:
+            from .area_profile import AreaProfileError, render_area_profile
+            from .lulc_source import LULCProvider, LULCSourceError
+            png, bounds, legend = render_area_profile(
+                S, grid, db, svc.water_store, LULCProvider(settings=S), row, year, class_code,
+                result.get("cache_keys", {}).get(str(year))
+            )
+        except (AreaProfileError, LULCSourceError, AnalysisError, OSError, ValueError) as exc:
+            log.exception("Could not render area profile %s for %s", aid, year)
+            err(500, "preview_failed", str(exc))
+        return Response(png, media_type="image/png", headers={
+            "X-Bounds": json.dumps(bounds),
+            "X-Legend": json.dumps(legend),
+            "Cache-Control": "private, max-age=120",
+        })
+
+    @app.get("/api/area-profiles/{aid}/class-at-point")
+    def area_profile_class_at_point(
+        aid: str, year: int = Query(ge=2017, le=2100),
+        lon: float = Query(ge=-180, le=180), lat: float = Query(ge=-90, le=90),
+    ):
+        row = analysis_or_404(aid)
+        if row.get("product") != "area_profile":
+            err(404, "not_found", "No such site profile")
+        result_path = S.analyses_dir / aid / "result.json"
+        if row["status"] != "completed" or not result_path.exists():
+            err(409, "not_ready", "The site profile results are not ready")
+        result = json.loads(result_path.read_text())
+        from .area_profile import SOURCE_COLLECTION
+        if result.get("source", {}).get("collection") != SOURCE_COLLECTION:
+            err(409, "source_changed", "This Site Profile uses an older land-cover source. Run the analysis again.")
+        if year not in result.get("years", []):
+            err(404, "year_not_found", f"No LULC data is available for {year} in this site profile.")
+        try:
+            from .area_profile import AreaProfileError, OutsideAreaError, class_at_point
+            cache_key = result.get("cache_keys", {}).get(str(year))
+            if not cache_key:
+                err(409, "missing_cache_key", "The saved Site Profile cache metadata is incomplete.")
+            response = class_at_point(S, grid, db, row, year, lon, lat, cache_key)
+        except OutsideAreaError as exc:
+            err(422, "outside_aoi", str(exc))
+        except AreaProfileError as exc:
+            err(422, "invalid_point", str(exc))
+        return response
+
+    @app.get("/api/terrain/analyses/{aid}")
+    def terrain_analysis(aid: str):
+        row = analysis_or_404(aid)
+        if row.get("product") != "terrain":
+            err(404, "not_found", "No such terrain analysis")
+        out = public(row)
+        result_path = S.analyses_dir / aid / "result.json"
+        if row["status"] == "completed" and result_path.exists():
+            out["result"] = json.loads(result_path.read_text())
+        return out
+
+    @app.get("/api/terrain/analyses/{aid}/layers")
+    def terrain_layers(aid: str):
+        row = analysis_or_404(aid)
+        if row.get("product") != "terrain":
+            err(404, "not_found", "No such terrain analysis")
+        result_path = S.analyses_dir / aid / "result.json"
+        if row["status"] != "completed" or not result_path.exists():
+            err(409, "not_ready", "The terrain results are not ready")
+        from .render import terrain_layer_catalog
+        return terrain_layer_catalog()
+
+    @app.get("/api/terrain/analyses/{aid}/preview")
+    def terrain_preview(aid: str, layer: str):
+        row = analysis_or_404(aid)
+        if row.get("product") != "terrain":
+            err(404, "not_found", "No such terrain analysis")
+        result_path = S.analyses_dir / aid / "result.json"
+        if row["status"] != "completed" or not result_path.exists():
+            err(409, "not_ready", "The terrain results are not ready")
+        result = json.loads(result_path.read_text())
+        relative_path = result.get("rasters", {}).get("elevation_m" if layer == "hillshade" else layer)
+        if not relative_path:
+            err(404, "layer_not_found", f"Unknown terrain layer '{layer}'")
+        try:
+            from .render import terrain_layer_preview
+            png, bounds, legend = terrain_layer_preview(
+                S.analyses_dir / aid / relative_path,
+                layer,
+                json.loads(row["geometry"]),
+            )
+            if layer == "elevation_m":
+                from .render import elevation_histogram_colors
+                legend["histogram_colors"] = elevation_histogram_colors(
+                    (result.get("summary") or {}).get("elevation_histogram"), legend
+                )
+        except (OSError, ValueError) as exc:
+            err(404, "layer_not_found", str(exc))
+        return Response(
+            png, media_type="image/png",
+            headers={
+                "X-Bounds": json.dumps(bounds),
+                "X-Legend": json.dumps(legend),
+                "Cache-Control": "private, max-age=120",
+            },
+        )
+
+    @app.post("/api/terrain/analyses/{aid}/thresholds")
+    def terrain_thresholds(aid: str, body: TerrainThresholdIn):
+        row = analysis_or_404(aid)
+        if row.get("product") != "terrain":
+            err(404, "not_found", "No such terrain analysis")
+        if row["status"] != "completed":
+            err(409, "not_ready", "The terrain results are not ready")
+        result_path = S.analyses_dir / aid / "result.json"
+        if not result_path.exists():
+            err(409, "not_ready", "The terrain results are not ready")
+        try:
+            from .terrain import update_terrain_thresholds
+            from .terrain_processing import TerrainProcessingError
+            summary = update_terrain_thresholds(
+                S.analyses_dir / aid,
+                shape(json.loads(row["geometry"])),
+            )
+        except (OSError, ValueError, KeyError, TerrainProcessingError) as exc:
+            err(422, "invalid_threshold", str(exc))
+        return {"summary": summary}
+
+    @app.post("/api/terrain/analyses/{aid}/runoff", status_code=202)
+    def start_runoff(aid: str, body: RunoffRequest):
+        row = analysis_or_404(aid)
+        if row.get("product") != "terrain":
+            err(404, "not_found", "No such terrain analysis")
+        output = S.analyses_dir / aid
+        result_path = output / "result.json"
+        if row["status"] != "completed" or not result_path.is_file():
+            err(409, "not_ready", "The terrain results are not ready")
+        try:
+            job_id = svc.enqueue_terrain_runoff(aid)
+        except (KeyError, OSError) as exc:
+            raise HTTPException(409, {"code": "missing_flow_grid",
+                                      "message": "Saved D8 grids are unavailable; rerun the terrain analysis"}) from exc
+        return {"job_id": job_id}
+
+    @app.get("/api/terrain/analyses/{aid}/runoff/{job_id}")
+    def runoff_status(aid: str, job_id: str):
+        row = analysis_or_404(aid)
+        job = db.runoff_job(job_id)
+        if row.get("product") != "terrain" or not job or job["analysis_id"] != aid:
+            err(404, "not_found", "No such runoff job")
+        response = {"status": job["status"], "error": job["last_error"]}
+        if job["status"] == "completed":
+            result_path = S.analyses_dir / aid / "runoff" / f"{job_id}.geojson"
+            if not result_path.is_file():
+                err(409, "missing_result", "Runoff result is missing; retry extraction")
+            response["result"] = json.loads(result_path.read_text(encoding="utf-8"))
+        return response
+
+    @app.post("/api/terrain/analyses/{aid}/runoff/{job_id}/catchment")
+    def runoff_catchment(aid: str, job_id: str, body: CatchmentRequest):
+        row = analysis_or_404(aid)
+        job = db.runoff_job(job_id)
+        if row is None or row.get("product") != "terrain" or not job or job["analysis_id"] != aid:
+            raise HTTPException(404, {"code": "not_found", "message": "No such runoff job"})
+        if job["status"] != "completed":
+            err(409, "not_ready", "The runoff result is not ready")
+        output = S.analyses_dir / aid
+        path = output / "runoff" / f"{job_id}.geojson"
+        if not path.is_file():
+            err(409, "missing_result", "Runoff result is missing; retry extraction")
+        try:
+            from .catchment import cached_catchment
+            return cached_catchment(output, path, body.feature_id, row["geometry"])
+        except (OSError, ValueError, KeyError) as exc:
+            log.warning("Catchment delineation failed for analysis %s corridor %s: %s", aid, body.feature_id, exc)
+            err(422, "catchment_error", str(exc))
+
     def ctx_of(r): return prepare(S, grid, json.loads(r["geometry"]))
 
     @app.get("/api/analyses/{aid}/layers")
     def layers(aid: str):
         need_store(); r = analysis_or_404(aid)
+        if r.get("product") == "terrain":
+            err(501, "not_implemented", "Terrain map previews are not available yet")
         result_path = S.analyses_dir / aid / "result.json"
         if not result_path.exists(): err(409, "not_ready", "The analysis results are not ready")
         result = json.loads(result_path.read_text())
@@ -457,6 +953,8 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
     @app.get("/api/analyses/{aid}/preview")
     def preview(aid: str, layer: str):
         need_store(); r = analysis_or_404(aid)
+        if r.get("product") == "terrain":
+            err(501, "not_implemented", "Terrain map previews are not available yet")
         result_path = S.analyses_dir / aid / "result.json"
         if not result_path.exists(): err(409, "not_ready", "The analysis results are not ready")
         statuses = {month["month"]: month["status"] for month in json.loads(result_path.read_text())["monthly"]}
@@ -476,14 +974,51 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
         except AnalysisError as e: err(409, "not_ready", str(e))
         return {"started": True}
 
+    @app.post("/api/downloads")
+    def download_bundle(body: DownloadIn):
+        from starlette.background import BackgroundTask
+        from .downloads import DATASETS, DownloadNotReady, build_bundle
+        selections = {}
+        for dataset, formats in body.items.items():
+            if dataset not in DATASETS:
+                err(422, "invalid_dataset", f"Unknown dataset '{dataset}'")
+            chosen = [item for item in dict.fromkeys(formats) if item in DATASETS[dataset]]
+            if chosen:
+                selections[dataset] = chosen
+        if not selections:
+            err(422, "nothing_selected", "Choose at least one dataset and format to download.")
+        if "climatology" in selections and not (body.geometry and body.start_date and body.end_date):
+            err(422, "invalid_request", "Climatology downloads need an area and date range.")
+        from .lulc_source import LULCProvider
+        try:
+            path = build_bundle(
+                S, grid, db, svc, climatology, lambda: LULCProvider(settings=S), selections, body.analyses,
+                {"geometry": body.geometry, "start_date": body.start_date, "end_date": body.end_date})
+        except DownloadNotReady as exc:
+            err(409, "not_ready", str(exc), dataset=exc.dataset)
+        except (AnalysisError, ValueError) as exc:
+            err(422, "download_failed", str(exc))
+        except (OSError, sqlite3.Error) as exc:
+            log.exception("Download bundle failed: %s", exc)
+            err(500, "download_failed", "Could not build the download bundle.")
+        return FileResponse(path, filename="terrapulse_download.zip", media_type="application/zip",
+                            background=BackgroundTask(lambda: path.unlink(missing_ok=True)))
+
     @app.get("/api/analyses/{aid}/download/{what}")
     def download(aid: str, what: str):
         r = analysis_or_404(aid); d = S.analyses_dir / aid
         if what == "zip":
-            zs = sorted(d.glob("terrapulse_*.zip"))
+            if r.get("product") == "water":
+                from .water import water_export_path
+                path = water_export_path(S, r)
+                zs = [path] if path.is_file() else []
+            else:
+                zs = sorted(d.glob("terrapulse_*.zip"))
             if r["export_status"] != "ready" or not zs: err(409, "not_ready", "The ZIP has not been prepared yet")
             return FileResponse(zs[-1], filename=zs[-1].name, media_type="application/zip")
         if what == "monthly.csv":
+            if r.get("product") == "terrain":
+                err(404, "unknown_download", what)
             f = d / "result.json"
             if not f.exists(): err(409, "not_ready", "No results yet")
             from .analysis import csv_text

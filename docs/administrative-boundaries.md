@@ -16,6 +16,8 @@ Name the layers to update (`country`, `states`, `districts`, `subdistricts`, `vi
 
 After changing a source file, run it again for that layer. Each layer is cached in `data/boundaries/cache` by its source hash, so an unchanged named layer is reused and the run finishes in seconds. Add `-Force` to rebuild the named layers anyway. The village layer is large, so its first build takes hours. The two newest archives are kept for rollback. Hard-refresh the browser afterwards.
 
+The village source layer expects `id` (unique and non-null), `village`, `vlcode`, `sdcode`, `dtcode`, and `stcode`. The generated tiles expose `village` as `town_village_name` for map popups.
+
 Layers and zoom ranges: `country` 0–9, `states` 0–9, `districts` 6–11, `subdistricts` 8–13, `villages` 10–15. The country outline is drawn as a single red line (about 2.5 px).
 
 Symbology (colour, width in px, opacity, solid/dot/dash line type) is defined once in `frontend/src/boundaryStyles.ts`; the map layers and the legend both read it, and changing it needs no tile rebuild.

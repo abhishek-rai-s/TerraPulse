@@ -13,6 +13,7 @@ India-wide vegetation monitoring from Sentinel-2 imagery. AOIs are processed on 
 ```
 
 * **Incremental spatial cache.** Analysis requests inspect coverage per 1 km cell and completed month. The worker fetches only missing pixel coverage, then retains compatible cell-month Zarr products for later AOIs. The app never bootstraps the India raster as one dataset.
+  For both vegetation and water, cached `no_imagery` months are rechecked only if they fall within the three most recent completed calendar months; older `no_imagery` results remain cached.
 * **Classification is applied at query time**, from stored per-month max/min NDVI and observation counts. Changing a threshold in `config\settings.toml` takes effect immediately, with no re-download.
 
 ## Quick start (Windows PowerShell, from this folder)
@@ -56,6 +57,8 @@ Every fixed variable lives there, with comments: CRS (`EPSG:7755`), 10 m pixel s
 
 The Analysis results panel includes **Vegetation**, a **Summary report (WIP)**, and **Climatology**. Climatology inherits the same AOI and global year range, with Rainfall, Temperature and Soil Moisture views. Values are weather-model/reanalysis estimates, not physical rain-gauge measurements.
 
+The Site Profile integrates local WRIS-derived soil texture and aquifer GeoPackages. Soil Texture and Aquifer Profile sub-panels report AOI percentages, expand source descriptions and interpretations, and expose principal/major aquifer map views. See [Soil texture and aquifer classification](docs/soil_aquifer_classification.md) for source fields, CRS, hierarchy and limitations.
+
 ### Open-Meteo historical climate data
 
 TerraPulse retrieves daily values through the Open-Meteo Historical Weather API from FastAPI. Rainfall uses ERA5 at 0.25� (~25 km); mean, maximum and minimum 2 m temperature and soil moisture use ERA5-Land at 0.1� (~11 km). Rainfall remains on ERA5 because the selected ERA5-Land product does not provide the required precipitation variable. Soil moisture uses the daily means for 0�7, 7�28, 28�100 and 0�100 cm; the first three non-overlapping layers form the depth profile, while the provider's 0�100 cm mean is reported separately. The backend uses `Asia/Kolkata`, batches up to 20 coordinates per request, caches daily values and monthly aggregates in SQLite, and fetches only missing dates. It preserves previously cached climate values when soil fields are added and computes partial boundary months from their exact daily observations. Each product uses its own sampling grid; AOI cell values are weighted by exact overlap area in an equal-area projection. Climate map overlays are currently hidden. Rainfall sums daily totals into mm/month; temperatures and volumetric soil moisture are averaged over valid daily observations. Climate annual totals require complete years, and monthly distributions use complete months. An AOI smaller than a grid cell uses its intersecting representative grid cell.
@@ -74,6 +77,112 @@ Dates beyond the archive publication window are labelled unavailable and remain 
 
 Set `data_source.gee_project_id` in `config/settings.toml` to your registered Cloud project ID. Authenticate the API and worker with ADC or a protected service-account credential. GEE generates monthly pixel-level metrics for missing grid windows; TerraPulse validates the GeoTIFF and caches the results in Zarr. See docs/india-grid-queue.md for processing and cache details.
 
+## Sharing TerraPulse through a Public Link
+
+This gives other people an HTTPS link to your locally running TerraPulse using a [Cloudflare quick tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/). All processing, the SQLite database, caches and downloads stay on your computer; Cloudflare only relays traffic. Viewers install nothing.
+
+**How it is wired:** the tunnel forwards to one local port (`8787`, loopback only). FastAPI serves the built UI at `/` and the API at `/api/*`, so no extra reverse proxy is needed and the Vite dev server is never exposed. Your normal local setup (`start-frontend.ps1` / `start-backend.ps1` on ports 5173/8000) is unchanged and can run at the same time.
+
+### One-time setup
+
+1. Install Cloudflare's client: `winget install --id Cloudflare.cloudflared`, then close and reopen your terminal. No Cloudflare account or login is needed for quick tunnels.
+2. Make sure `.\scripts\setup.ps1` has been run (the `.venv` exists) and Earth Engine credentials work as they do locally.
+
+### Start sharing
+
+Double-click `start_terrapulse_share.bat` (or run it from a terminal). It checks `cloudflared`, rebuilds the frontend if its sources changed, starts the worker (only if one is not already running), starts the API in public mode, opens the tunnel, and prints:
+
+```
+Public URL  : https://<random-words>.trycloudflare.com
+Access code : <generated code>
+```
+
+Send people the URL **and** the access code. The browser asks for a login: any username, the access code as the password. The code is generated once and kept in `.share\access-code.txt` (git-ignored); set `TERRAPULSE_ACCESS_CODE` (8+ characters) to choose your own. The URL changes every time you start the tunnel.
+
+### Stop sharing
+
+Press **Enter** in the script window, or run `stop_terrapulse_share.bat` (also works if the window was closed). It stops only what the share script started (tunnel, public API and, if it started it, the worker); your regular local TerraPulse and any worker you started yourself keep running. Stopping the worker interrupts a running job; it is recovered the next time a worker starts.
+
+### What public mode protects
+
+Public mode is on only for the API process started by the share script (`TERRAPULSE_PUBLIC_MODE=1`, see `backend\terrapulse\public_access.py`):
+
+- Every request needs the access code; repeated wrong codes from one address are temporarily blocked. An unlisted URL is not treated as security.
+- `/api/docs`, `/api/redoc`, `/api/openapi.json` and `/api/health/gee` return 404.
+- `GET /api/analyses` (lists everyone's AOIs) and `POST /api/water/cache` are admin-only. `POST /api/jobs/cancel-all` (the UI's "clear" button) is a no-op for viewers so they cannot cancel each other's jobs. Admin access needs the `X-TerraPulse-Admin` header with the code in `.share\admin-code.txt`.
+- Request bodies over 6 MB are rejected before parsing (the AOI upload limit stays 5 MB with its file-type checks).
+- The server listens on `127.0.0.1` only. `data\`, the SQLite files, Zarr stores and `.env` are never served; downloads only expose fixed per-analysis files; path traversal returns the app shell, not files.
+- CORS is unchanged (strict list); the public site is same-origin, so none is needed.
+
+Anyone with the code can run analyses, which use your Earth Engine/Open-Meteo quota and your CPU. Share the code only with people you trust, and stop the tunnel when you are done.
+
+### Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| "cloudflared is not installed" | Run the `winget` command above and reopen the terminal. |
+| "No public URL was issued" / tunnel exits | Check your internet connection and `.share\logs\tunnel.err.log`. If `%USERPROFILE%\.cloudflared\config.yml` exists, rename it (it disables quick tunnels). If UDP/QUIC is blocked, add `--protocol http2` to the `cloudflared` arguments in `scripts\share.ps1`. |
+| "Port 8787 is already in use" | Stop the other program or set `TERRAPULSE_SHARE_PORT` to another port. |
+| The API does not become healthy | Read `.share\logs\api.err.log` (the script prints its last lines). |
+| Browser shows the login again / 401 | Wrong code. Check `.share\access-code.txt`. After 10 wrong attempts a client is blocked for a minute (429). |
+| 429 Too Many Requests | Wait one minute. |
+| Link not reachable right after start | New `trycloudflare.com` names can take up to a minute to propagate. |
+| Cloudflare error 524 / timeout | Cloudflare closes any single request that takes about 100 seconds. Analyses and exports run in the worker and are polled, so this normally only affects a very slow single request such as the first Open-Meteo fetch. Retry once it is cached. |
+| Analyses stay queued | The worker is not running. Check `.share\logs\worker.err.log` and that Earth Engine credentials are valid. |
+| Edited the UI but see old UI | Run `scripts\share.ps1 start -Rebuild` (it also rebuilds automatically when sources are newer than `frontend\dist`). |
+
+### Limitations
+
+- The link works **only while your computer is on, awake and online, and the services and tunnel keep running**. Sleep, shutdown, Wi-Fi changes or closing the tunnel take it offline.
+- Quick tunnels are for demos: random URL on every start, no uptime guarantee, no Cloudflare Access login. For a stable URL, use a named tunnel with your own domain and Cloudflare Access (requires a Cloudflare account; not set up here).
+- Speed depends on your home upload bandwidth, and analyses use your machine's CPU alongside whatever else you run. There is a single worker, so users' jobs queue behind each other.
+- Basic-auth credentials travel over HTTPS (Cloudflare terminates TLS) but are one shared code, not per-user accounts.
+
 ## Validation
 
 Run `.\scripts\run-tests.ps1` for the backend and frontend test suites. Provider behavior is covered with mocked Earth Engine responses; live imagery processing still requires a configured Earth Engine project and credentials. Use `docs\manual-test-checklist.md` for browser checks.
+
+## Automatic run performance reports
+
+Each Run Analysis submission creates one Markdown report under
+`run_logs\<year>\<month>\RUN_<YYYYMMDD>_<sequence>.md`. The ID is unique under a
+cross-process file lock, and report replacements are atomic. Reports are updated
+as the durable worker processes the batch and are retained for queued
+cancellations, processing failures, and completed runs.
+The run overview shows the centroid of the requested AOI as latitude/longitude
+and all intersecting village, sub-district, district, state and country names
+from the local administrative GeoPackages. The centroid can lie outside an
+irregular or multipart AOI. Missing or unmatched levels are shown as unavailable.
+
+The browser starts a monotonic timer on the Run Analysis click. It records
+response receipt separately and posts the final click-to-display duration only
+after the results panel is visible across two animation frames. If the browser
+cannot confirm that render, the report leaves the display timestamp and duration
+unavailable. Backend timing uses `time.perf_counter()`; report timestamps are
+stored in UTC and displayed in Asia/Kolkata.
+
+The worker records the actual terrain, runoff, cache-check, monthly Earth
+Engine retrieval, and local analysis stages that execute. Cache coverage is
+measured in requested cell-month pixels from the sparse-cache index. The
+reported Earth Engine count is the number of monthly retrieval operations, not
+the number of internal Earth Engine API calls.
+The timing appendix uses hierarchical numbering for raster-download and cache-write timings
+under their inclusive parent stages; parent and child durations must not be
+added together. Climatology queries are recorded separately when the panel
+loads and may overlap the batch; they are not included in backend batch time.
+
+Earth Engine scene-discovery calls and raster URL creation are profiled with
+`ee.profilePrinting()` during a logged batch. Reports include per-module
+summaries and the raw profiles in Appendix B. The sum of displayed numeric rows
+is a rounded partial estimate, not a verified or billable total: the separate
+raster download is not captured, `-` rows are excluded, and failed requests
+may lack metrics. The full EECU total remains unavailable whenever Earth Engine
+work ran; wall-clock time is never substituted. The profiler adds extra API
+requests and processing time. A run with no recorded Earth Engine work reports
+zero. Profiles are attached only when the analysis executes in the batch
+worker's process; a job claimed by another worker is not attributed to the
+batch report. Cloud Monitoring and run-specific workload tags are not configured.
+
+`backend\tests\test_run_logging.py` verifies unique concurrent report creation,
+render timing persistence, cache classification, and that missing EECU data is
+not represented as zero. See [the synthetic sample report](docs/run-performance-sample.md).

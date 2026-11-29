@@ -1,4 +1,4 @@
-import datetime as dt, math, numpy as np, pytest, rasterio
+import datetime as dt, math, sqlite3, numpy as np, pytest, rasterio
 from pyproj import Proj
 from shapely.geometry import box
 from terrapulse.settings import load, SettingsError
@@ -6,7 +6,7 @@ from terrapulse.grid import build_grid, GridError
 from terrapulse.core import *
 from terrapulse.analysis import add_season_month, annual_category_map, new_season_acc, season_class
 from terrapulse.dates import months_between
-from terrapulse.db import DB
+from terrapulse.db import DB, MIGRATIONS
 from helpers import *
 
 # ---------------- settings
@@ -136,6 +136,20 @@ def test_database_job_queue_is_durable_deduplicated_and_recovers(tmp_path):
     assert db.claim_job("worker-2")["id"] == "job-a"
     db.finish_job("job-a", True)
     assert db.job("job-a")["status"] == "completed" and db.get_analysis("job-a")["status"] == "completed"
+
+def test_runoff_migration_preserves_existing_jobs_and_accepts_automatic_threshold(tmp_path):
+    path = tmp_path / "old-runoff.sqlite"
+    with sqlite3.connect(path) as connection:
+        for migration in MIGRATIONS[:-1]:
+            connection.executescript(migration)
+        connection.execute(f"PRAGMA user_version={len(MIGRATIONS) - 1}")
+        connection.execute("INSERT INTO analyses(id,hash,geometry,bbox,start_year,end_year,status,created) VALUES('a','h','{}','[]',0,0,'completed','now')")
+        connection.execute("INSERT INTO processing_jobs(id,kind,status,available_at,created,updated) VALUES('old','runoff','queued','now','now','now')")
+        connection.execute("INSERT INTO runoff_jobs VALUES('old','a',0.25)")
+    db = DB(path)
+    assert db.runoff_job("old")["threshold_km2"] == 0.25
+    db.enqueue_runoff("new", "a", None, False)
+    assert db.runoff_job("new")["threshold_km2"] is None
 
 def test_queued_jobs_can_be_cancelled_and_stay_cancelled_after_recovery(tmp_path):
     db = DB(tmp_path / "cancel.sqlite")

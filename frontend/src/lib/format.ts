@@ -1,11 +1,60 @@
-export const fmtKm2 = (v: number | null | undefined) => v == null ? "–" : v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2);
+function significantDecimalPlaces(value: number) {
+  const exponent = Number(Number(value.toPrecision(1)).toExponential().split("e")[1]);
+  return Math.max(0, -exponent);
+}
+
+export function formatMeasurement(value: number, digits = 2) {
+  if (!Number.isFinite(value)) return "—";
+  if (value !== 0 && Math.abs(value) < 0.01) {
+    const [mantissa, exponent] = Math.abs(value).toExponential().split("e");
+    const rounded = Math.sign(value) * Number(`${Math.round(Number(mantissa))}e${exponent}`);
+    const places = significantDecimalPlaces(rounded);
+    return places > 100 ? rounded.toExponential(0) : rounded.toFixed(places);
+  }
+  return value.toFixed(digits);
+}
+
+export const fmtKm2 = (v: number | null | undefined) => v == null ? "–" : formatMeasurement(v, v >= 100 ? 0 : v >= 10 ? 1 : 2);
+
+export function chartDecimalPlaces(values: number[]) {
+  const finite = [...new Set(values.filter(Number.isFinite))];
+  const minimum = Math.min(100, Math.max(2, ...finite.filter(value => value !== 0 && Math.abs(value) < 0.01)
+    .map(value => significantDecimalPlaces(value) + 1)));
+  for (let digits = minimum; digits <= 100; digits++) {
+    const labels = finite.map(value => value.toFixed(digits));
+    if (new Set(labels).size === finite.length &&
+        finite.every((value, index) => value === 0 || Number(labels[index]) !== 0)) return digits;
+  }
+  return 100;
+}
+
+export function chartNumber(value: number, digits?: number) {
+  if (digits === undefined) return formatMeasurement(value);
+  if (!Number.isFinite(value)) return "—";
+  const formatted = value.toFixed(digits);
+  return value !== 0 && digits === 100 && Math.abs(value) < 1e-99 ? String(value) : formatted;
+}
+
+export function chartTickNumber(value: number, digits?: number) {
+  return Number.isFinite(value) && value !== 0 && Math.abs(value) < 0.01 ? String(value) : chartNumber(value, digits);
+}
+
+const axisLabelStyle = { fontSize: 11, fill: "#506057" };
+export const chartXAxisLabel = (value: string) => ({ value, position: "insideBottom" as const, style: axisLabelStyle });
+export const chartYAxisLabel = (value: string) => ({ value, angle: -90, position: "insideLeft" as const,
+  offset: 12, textAnchor: "middle" as const, style: axisLabelStyle });
 
 export interface Chip { tone: "ok" | "warn" | "err" | "busy"; text: string; detail?: string }
 /** One honest status line for the header, derived only from the backend's store status. */
 export function storeChip(s: any): Chip {
   if (!s) return { tone: "warn", text: "Connecting…" };
   if (s.active_run) {
-    const what = s.active_run.kind === "export" ? "Preparing export" : "Processing vegetation data";
+    const what = s.active_run.kind === "export" ? "Preparing export"
+      : s.active_run.kind === "runoff" ? "Processing terrain data"
+        : s.active_run.kind === "batch" ? "Processing analysis"
+          : s.active_run.product === "terrain" ? "Processing terrain data"
+          : s.active_run.product === "water" ? "Processing surface water data"
+            : s.active_run.product === "area_profile" ? "Processing Site Profile" : "Processing vegetation data";
     return { tone: "busy", text: what };
   }
   if (!s.ready) return { tone: "err", text: "Vegetation store unavailable", detail: s.problem };

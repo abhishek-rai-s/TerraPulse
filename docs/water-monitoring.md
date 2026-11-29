@@ -24,6 +24,8 @@ No observations remain NoData. In particular, a valid month with zero water labe
 
 The worker processes missing cell-months serially through the existing durable SQLite job queue. To backfill history, choose a range beginning in 2017; already complete cell-months and overlapping grid cells are reused. The API can preflight an AOI/year range with `POST /api/water/cache` and submit work with `POST /api/water/analyses`. Job status and results use `GET /api/analyses/{id}`; maps, CSV, and ZIP export use the shared analysis endpoints.
 
+The surface-water ZIP includes monthly, seasonal, and annual CSVs, the AOI, metadata when available, and only monthly water-class, seasonal water-class, and annual water-intensity GeoTIFFs. Older water ZIPs are rebuilt on the next download.
+
 Year ranges are processed as whole calendar months, and the in-progress month is excluded using the existing analysis cutoff.
 
 To update after new Dynamic World data becomes available, rerun the water analysis for the affected period. Missing and previously unavailable cell-months are checked again; complete cached months are reused. No separate seasonal or annual update is needed.

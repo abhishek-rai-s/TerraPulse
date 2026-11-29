@@ -1,6 +1,6 @@
 """AOI parsing/validation. All inputs end as WGS84 Polygon/MultiPolygon GeoJSON geometry."""
 from __future__ import annotations
-import io, json, zipfile, xml.etree.ElementTree as ET
+import io, json, math, zipfile, xml.etree.ElementTree as ET
 from shapely.geometry import shape, mapping, Polygon
 from shapely.ops import unary_union
 from pyproj import CRS, Transformer
@@ -8,6 +8,45 @@ import shapely
 
 class AOIError(ValueError): pass
 ALLOWED_ZIP = {".shp", ".shx", ".dbf", ".prj", ".cpg"}
+
+def manual_benchmark_aoi(center_lat, center_lon, area_km2, crs="AUTO_UTM"):
+    """Construct the explicitly configured square in its local UTM CRS."""
+    values = (center_lat, center_lon, area_km2)
+    if not all(isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+               for value in values):
+        raise AOIError("Benchmark coordinates and area must be finite numbers")
+    if not -80 <= center_lat <= 84:
+        raise AOIError("AUTO_UTM supports latitudes between -80 and 84 degrees")
+    if not -180 <= center_lon <= 180:
+        raise AOIError("Benchmark longitude must be between -180 and 180 degrees")
+    if area_km2 <= 0:
+        raise AOIError("Benchmark area must be greater than zero")
+    if crs != "AUTO_UTM":
+        raise AOIError("Benchmark CRS must be AUTO_UTM")
+    zone = min(60, int((center_lon + 180) / 6) + 1)
+    projected_crs = CRS.from_epsg((32600 if center_lat >= 0 else 32700) + zone)
+    forward = Transformer.from_crs(4326, projected_crs, always_xy=True)
+    inverse = Transformer.from_crs(projected_crs, 4326, always_xy=True)
+    x, y = forward.transform(center_lon, center_lat)
+    half_side = math.sqrt(area_km2 * 1_000_000) / 2
+    projected_corners = [(x + dx, y + dy) for dx, dy in (
+        (-half_side, -half_side), (half_side, -half_side),
+        (half_side, half_side), (-half_side, half_side),
+    )]
+    projected_polygon = Polygon(projected_corners)
+    corners = [inverse.transform(*point) for point in projected_corners]
+    if any(abs(corners[index][0] - corners[(index + 1) % len(corners)][0]) > 180
+           for index in range(len(corners))):
+        raise AOIError("Benchmark AOI crosses the antimeridian")
+    polygon = _validate(Polygon(corners))
+    return {
+        "geometry": mapping(polygon),
+        "center_lat": center_lat,
+        "center_lon": center_lon,
+        "configured_area_km2": area_km2,
+        "projected_area_km2": projected_polygon.area / 1_000_000,
+        "projected_crs": projected_crs.to_string(),
+    }
 
 def from_geojson_bytes(b: bytes):
     try: o = json.loads(b)

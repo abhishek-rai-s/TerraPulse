@@ -49,6 +49,37 @@ ALTER TABLE analyses ADD COLUMN product TEXT NOT NULL DEFAULT 'vegetation';
 """
 ALTER TABLE cell_products ADD COLUMN product TEXT NOT NULL DEFAULT 'vegetation';
 """,
+"""
+CREATE TABLE runoff_jobs(
+  job_id TEXT PRIMARY KEY, analysis_id TEXT NOT NULL, threshold_km2 REAL NOT NULL,
+  FOREIGN KEY(job_id) REFERENCES processing_jobs(id),
+  FOREIGN KEY(analysis_id) REFERENCES analyses(id));
+""",
+"""
+ALTER TABLE runoff_jobs RENAME TO runoff_jobs_old;
+CREATE TABLE runoff_jobs(
+  job_id TEXT PRIMARY KEY, analysis_id TEXT NOT NULL, threshold_km2 REAL,
+  FOREIGN KEY(job_id) REFERENCES processing_jobs(id),
+  FOREIGN KEY(analysis_id) REFERENCES analyses(id));
+INSERT INTO runoff_jobs SELECT job_id,analysis_id,threshold_km2 FROM runoff_jobs_old;
+DROP TABLE runoff_jobs_old;
+""",
+"""
+CREATE TABLE analysis_batches(
+  id TEXT PRIMARY KEY, geometry TEXT NOT NULL, start_year INTEGER NOT NULL, end_year INTEGER NOT NULL,
+  step INTEGER NOT NULL DEFAULT 0, terrain_id TEXT, runoff_id TEXT, vegetation_id TEXT, water_id TEXT,
+  errors TEXT NOT NULL DEFAULT '[]',
+  FOREIGN KEY(id) REFERENCES processing_jobs(id));
+""",
+"""
+ALTER TABLE analysis_batches ADD COLUMN run_id TEXT;
+""",
+"""
+ALTER TABLE analysis_batches ADD COLUMN area_profile_id TEXT;
+""",
+"""
+ALTER TABLE analysis_batches ADD COLUMN sequence_version INTEGER NOT NULL DEFAULT 1;
+""",
 ]
 
 def now() -> str: return dt.datetime.now(dt.timezone.utc).isoformat(timespec="microseconds")
@@ -123,6 +154,55 @@ class DB:
             c.execute("INSERT INTO processing_jobs(id,kind,status,max_attempts,available_at,created,updated) VALUES(?,?,'queued',?,?,?,?) "
                       "ON CONFLICT(id) DO UPDATE SET status='queued',attempts=0,max_attempts=excluded.max_attempts,available_at=excluded.available_at,locked_at=NULL,worker_id=NULL,last_error=NULL,updated=excluded.updated "
                       "WHERE processing_jobs.status!='running'", (job_id, kind, max_attempts, stamp, stamp, stamp))
+
+    def enqueue_runoff(self, job_id, analysis_id, threshold_km2, result_exists):
+        stamp = now()
+        with self.tx() as c:
+            row = c.execute("SELECT status FROM processing_jobs WHERE id=?", (job_id,)).fetchone()
+            if row and (row["status"] in ("queued", "running") or
+                        (row["status"] == "completed" and result_exists)):
+                return
+            c.execute(
+                "INSERT INTO processing_jobs(id,kind,status,available_at,created,updated) "
+                "VALUES(?,'runoff','queued',?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                "status='queued',attempts=0,available_at=excluded.available_at,locked_at=NULL,"
+                "worker_id=NULL,last_error=NULL,cancel_requested=0,updated=excluded.updated",
+                (job_id, stamp, stamp, stamp),
+            )
+            c.execute(
+                "INSERT INTO runoff_jobs(job_id,analysis_id,threshold_km2) VALUES(?,?,?) "
+                "ON CONFLICT(job_id) DO UPDATE SET analysis_id=excluded.analysis_id,threshold_km2=excluded.threshold_km2",
+                (job_id, analysis_id, threshold_km2),
+            )
+
+    def create_analysis_batch(self, batch_id, geometry, y0, y1, run_id=None):
+        stamp = now()
+        with self.tx() as c:
+            c.execute("INSERT INTO processing_jobs(id,kind,status,available_at,created,updated) VALUES(?,'batch','queued',?,?,?)",
+                      (batch_id, stamp, stamp, stamp))
+            c.execute("INSERT INTO analysis_batches(id,geometry,start_year,end_year,run_id,sequence_version) VALUES(?,?,?,?,?,2)",
+                      (batch_id, json.dumps(geometry), y0, y1, run_id))
+
+    def analysis_batch(self, batch_id):
+        rows = self.q(
+            "SELECT b.*,j.status,j.last_error FROM analysis_batches b "
+            "JOIN processing_jobs j ON j.id=b.id WHERE b.id=?", (batch_id,)
+        )
+        return rows[0] if rows else None
+
+    def update_analysis_batch(self, batch_id, **values):
+        if "errors" in values:
+            values["errors"] = json.dumps(values["errors"])
+        with self.tx() as c:
+            c.execute(f"UPDATE analysis_batches SET {','.join(k+'=?' for k in values)} WHERE id=?",
+                      (*values.values(), batch_id))
+
+    def runoff_job(self, job_id):
+        rows = self.q(
+            "SELECT r.analysis_id,r.threshold_km2,j.status,j.last_error "
+            "FROM runoff_jobs r JOIN processing_jobs j ON j.id=r.job_id WHERE r.job_id=?", (job_id,)
+        )
+        return rows[0] if rows else None
 
     def claim_job(self, worker_id, job_id=None):
         stamp = now()

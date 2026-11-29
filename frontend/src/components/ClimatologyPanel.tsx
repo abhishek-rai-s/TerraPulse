@@ -2,6 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Bar, BarChart, CartesianGrid, ComposedChart, Line, ResponsiveContainer, Scatter, Tooltip, XAxis, YAxis } from "recharts";
 import { analyzeClimate } from "../api";
 import { CLIMATE_PARAMETERS } from "../climatology/parameters";
+import { chartDecimalPlaces, chartNumber, chartTickNumber, chartXAxisLabel, chartYAxisLabel, formatMeasurement } from "../lib/format";
+import ExpandableChart, { useExpandedChart } from "./ExpandableChart";
+
+const rawMeasurement = (value: number) => value !== 0 && Math.abs(value) < 0.01 ? formatMeasurement(value) : value;
 
 type Monthly = { month: string; precipitation_mm: number | null; temperature_c: number | null; temperature_max_c: number | null; temperature_min_c: number | null; valid_cells: number; valid_temperature_cells: number; valid_precipitation_cells: number; temperature_intersecting_cells: number; intersecting_cells: number; precipitation_coverage_pct: number; temperature_coverage_pct: number; is_partial: boolean };
 type ClimateSource = { name: string; dataset: string; resource: string; attribution: string; attribution_url: string; resolution_km: number; methodology: string };
@@ -97,7 +101,7 @@ export function ClimateChartTooltip({ active, label, payload = [], parameter }: 
   const unit = parameter === "precipitation" ? " mm" : " °C";
   return <div className="missing-data-tooltip">
     <b>{title}</b>
-    <div>{value == null ? climateMissingReason(parameter) : `${value}${unit}`}</div>
+    <div>{value == null ? climateMissingReason(parameter) : `${chartNumber(value)}${unit}`}</div>
   </div>;
 }
 
@@ -138,11 +142,11 @@ export function formatBoxPlotTooltip(row: BoxPlotDatum, unit: string) {
   const { low, high, outliers } = calculateTukeyWhiskers(row.observations ?? [], row.q1, row.q3, row.min, row.max);
   return [
     row.month,
-    `Mean: ${row.mean} ${unit}`,
-    `Median: ${row.median} ${unit}`,
-    `Q1–Q3: ${row.q1}–${row.q3} ${unit}`,
-    `Range: ${row.min}–${row.max} ${unit}`,
-    `Tukey whiskers: ${low}–${high} ${unit}`,
+    `Mean: ${chartNumber(row.mean)} ${unit}`,
+    `Median: ${chartNumber(row.median)} ${unit}`,
+    `Q1–Q3: ${chartNumber(row.q1, chartDecimalPlaces([row.q1, row.q3]))}–${chartNumber(row.q3, chartDecimalPlaces([row.q1, row.q3]))} ${unit}`,
+    `Range: ${chartNumber(row.min, chartDecimalPlaces([row.min, row.max]))}–${chartNumber(row.max, chartDecimalPlaces([row.min, row.max]))} ${unit}`,
+    `Tukey whiskers: ${chartNumber(low, chartDecimalPlaces([low, high]))}–${chartNumber(high, chartDecimalPlaces([low, high]))} ${unit}`,
     `Outliers: ${outliers.length}`,
     `Samples: ${row.samples}`,
   ].join("\n");
@@ -151,7 +155,8 @@ export function formatBoxPlotTooltip(row: BoxPlotDatum, unit: string) {
 function MonthlyBoxPlot({ data, color, unit }: { data: BoxPlotDatum[]; color: string; unit: string }) {
   const ref = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
-  const height = 260, margin = { top: 10, right: 12, bottom: 30, left: 42 }, plotHeight = height - margin.top - margin.bottom;
+  const expanded = useExpandedChart();
+  const height = expanded ? 440 : 280, margin = { top: 10, right: 12, bottom: 48, left: 80 }, plotHeight = height - margin.top - margin.bottom;
   useEffect(() => {
     const node = ref.current; if (!node) return;
     const observer = new ResizeObserver(entries => setWidth(entries[0]?.contentRect.width ?? 0)); observer.observe(node);
@@ -160,11 +165,14 @@ function MonthlyBoxPlot({ data, color, unit }: { data: BoxPlotDatum[]; color: st
   const boxes = data.map(row => ({ row, ...calculateTukeyWhiskers(row.observations ?? [], row.q1, row.q3, row.min, row.max) }));
   const values = boxes.filter(box => !box.row.status_reason).flatMap(box => [box.low, box.high, ...box.outliers]).filter(Number.isFinite);
   const [min, max] = calculatePaddedDomain(values, unit === "mm/month" ? .2 : .02);
+  const tickDigits = chartDecimalPlaces([0, .25, .5, .75, 1].map(fraction => min + (max - min) * fraction));
   const y = (value: number) => margin.top + plotHeight * (1 - (value - min) / (max - min));
   const plotWidth = Math.max(0, width - margin.left - margin.right), slot = data.length ? plotWidth / data.length : plotWidth, box = Math.min(24, slot * .58);
   return <div ref={ref} style={{ height }}>
     {width > 0 && <svg width={width} height={height} data-y-min={min} data-y-max={max} role="img" aria-label={`Monthly ${unit} distribution; red dot marks the mean`}>
-      {[0, .25, .5, .75, 1].map((fraction, index) => { const tick = min + (max - min) * fraction; return <g key={index}><line x1={margin.left} x2={width - margin.right} y1={y(tick)} y2={y(tick)} stroke="#dfe6e0" strokeDasharray="3 3" /><text x={margin.left - 6} y={y(tick) + 4} textAnchor="end" fontSize="10" fill="#69756f">{tick.toFixed(0)}</text></g>; })}
+      <text x="14" y={margin.top + plotHeight / 2} textAnchor="middle" transform={`rotate(-90 14 ${margin.top + plotHeight / 2})`} fontSize="11" fill="#506057">Value ({unit})</text>
+      <text x={margin.left + plotWidth / 2} y={height - 4} textAnchor="middle" fontSize="11" fill="#506057">Month</text>
+      {[0, .25, .5, .75, 1].map((fraction, index) => { const tick = min + (max - min) * fraction; return <g key={index}><line x1={margin.left} x2={width - margin.right} y1={y(tick)} y2={y(tick)} stroke="#dfe6e0" strokeDasharray="3 3" /><text x={margin.left - 6} y={y(tick) + 4} textAnchor="end" fontSize="10" fill="#69756f">{chartNumber(tick, tickDigits)}</text></g>; })}
       {boxes.map(({ row, low, high, outliers }, index) => {
         const center = margin.left + slot * (index + .5), left = center - box / 2;
         if (row.status_reason) return <MissingDataMarker key={row.month} x={center} y={y(min)} label={row.month} reason={row.status_reason} />;
@@ -175,8 +183,8 @@ function MonthlyBoxPlot({ data, color, unit }: { data: BoxPlotDatum[]; color: st
           <rect x={left} y={y(row.q3)} width={box} height={Math.max(1, y(row.q1) - y(row.q3))} fill="#d9eaf0" stroke={color} />
           <line x1={left} x2={left + box} y1={y(row.median)} y2={y(row.median)} stroke={color} strokeWidth="2" />
           <circle cx={center} cy={y(row.mean)} r="3.5" fill="#d05a32" />
-          {outliers.map((value, outlierIndex) => <circle key={outlierIndex} cx={center} cy={y(value)} r="2.5" fill="#fff" stroke={color}><title>{`${row.month} outlier ${outlierIndex + 1}: ${value} ${unit}`}</title></circle>)}
-          <text x={center} y={height - 8} textAnchor="middle" fontSize="10" fill="#69756f">{row.month}</text>
+          {outliers.map((value, outlierIndex) => <circle key={outlierIndex} cx={center} cy={y(value)} r="2.5" fill="#fff" stroke={color}><title>{`${row.month} outlier ${outlierIndex + 1}: ${chartNumber(value)} ${unit}`}</title></circle>)}
+          <text x={center} y={height - 24} textAnchor="middle" fontSize="10" fill="#69756f">{row.month}</text>
         </g>;
       })}
     </svg>}
@@ -186,7 +194,8 @@ function MonthlyBoxPlot({ data, color, unit }: { data: BoxPlotDatum[]; color: st
 function SoilMoistureBoxPlot({ data, color, layerLabel }: { data: SoilDistributionDatum[]; color: string; layerLabel: string }) {
   const ref = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
-  const height = 270, margin = { top: 12, right: 12, bottom: 30, left: 48 }, plotHeight = height - margin.top - margin.bottom;
+  const expanded = useExpandedChart();
+  const height = expanded ? 440 : 290, margin = { top: 12, right: 12, bottom: 48, left: 80 }, plotHeight = height - margin.top - margin.bottom;
   useEffect(() => {
     const node = ref.current; if (!node) return;
     const observer = new ResizeObserver(entries => setWidth(entries[0]?.contentRect.width ?? 0)); observer.observe(node);
@@ -195,15 +204,20 @@ function SoilMoistureBoxPlot({ data, color, layerLabel }: { data: SoilDistributi
   const boxes = data.map(row => ({ row, ...calculateTukeyWhiskers(row.observations.map(item => item.value), row.q1, row.q3, row.min, row.max) }));
   const allValues = boxes.filter(box => !box.row.status_reason).flatMap(box => [box.low, box.high, ...box.outliers]);
   const [min, max] = calculatePaddedDomain(allValues, .002);
+  const tickDigits = chartDecimalPlaces([0, .25, .5, .75, 1].map(fraction => min + (max - min) * fraction));
   const y = (value: number) => margin.top + plotHeight * (1 - (value - min) / (max - min));
   const plotWidth = Math.max(0, width - margin.left - margin.right), slot = data.length ? plotWidth / data.length : plotWidth, boxWidth = Math.min(24, slot * .58);
-  const tooltip = (row: SoilDistributionDatum, low: number, high: number, outliers: number[]) =>
-    [`${row.month} · ${layerLabel}`, `Mean: ${row.mean.toFixed(3)} m³/m³`, `Median: ${row.median.toFixed(3)} m³/m³`,
-      `Q1–Q3: ${row.q1.toFixed(3)}–${row.q3.toFixed(3)} m³/m³`, `Tukey whiskers: ${low.toFixed(3)}–${high.toFixed(3)} m³/m³`,
+  const tooltip = (row: SoilDistributionDatum, low: number, high: number, outliers: number[]) => {
+    const digits = Math.max(3, chartDecimalPlaces([row.mean, row.median, row.q1, row.q3, low, high]));
+    return [`${row.month} · ${layerLabel}`, `Mean: ${formatMeasurement(row.mean, digits)} m³/m³`, `Median: ${formatMeasurement(row.median, digits)} m³/m³`,
+      `Q1–Q3: ${chartNumber(row.q1, digits)}–${chartNumber(row.q3, digits)} m³/m³`, `Tukey whiskers: ${chartNumber(low, digits)}–${chartNumber(high, digits)} m³/m³`,
       `Outliers: ${outliers.length}`, `Complete-year samples: ${row.samples}`].join("\n");
+  };
   return <div ref={ref} data-depth-layer={layerLabel} style={{ height }}>
     {width > 0 && <svg width={width} height={height} data-y-min={min} data-y-max={max} role="img" aria-label={`Monthly soil-moisture distribution for ${layerLabel}; Tukey whiskers and outliers`}>
-      {[0, .25, .5, .75, 1].map((fraction, index) => { const tick = min + (max - min) * fraction; return <g key={index}><line x1={margin.left} x2={width - margin.right} y1={y(tick)} y2={y(tick)} stroke="#dfe6e0" strokeDasharray="3 3" /><text x={margin.left - 6} y={y(tick) + 4} textAnchor="end" fontSize="10" fill="#69756f">{tick.toFixed(2)}</text></g>; })}
+      <text x="14" y={margin.top + plotHeight / 2} textAnchor="middle" transform={`rotate(-90 14 ${margin.top + plotHeight / 2})`} fontSize="11" fill="#506057">Soil moisture (m³/m³)</text>
+      <text x={margin.left + plotWidth / 2} y={height - 4} textAnchor="middle" fontSize="11" fill="#506057">Month</text>
+      {[0, .25, .5, .75, 1].map((fraction, index) => { const tick = min + (max - min) * fraction; return <g key={index}><line x1={margin.left} x2={width - margin.right} y1={y(tick)} y2={y(tick)} stroke="#dfe6e0" strokeDasharray="3 3" /><text x={margin.left - 6} y={y(tick) + 4} textAnchor="end" fontSize="10" fill="#69756f">{chartNumber(tick, tickDigits)}</text></g>; })}
       {boxes.map(({ row, low, high, outliers }, index) => {
         const center = margin.left + slot * (index + .5), left = center - boxWidth / 2;
         if (row.status_reason) return <MissingDataMarker key={row.month} x={center} y={y(min)} label={row.month} reason={row.status_reason} />;
@@ -214,8 +228,8 @@ function SoilMoistureBoxPlot({ data, color, layerLabel }: { data: SoilDistributi
           <rect x={left} y={y(row.q3)} width={boxWidth} height={Math.max(1, y(row.q1) - y(row.q3))} fill="#d6efed" stroke={color} />
           <line x1={left} x2={left + boxWidth} y1={y(row.median)} y2={y(row.median)} stroke={color} strokeWidth="2" />
           <circle cx={center} cy={y(row.mean)} r="3" fill="#d05a32" />
-          {outliers.map((value, outlierIndex) => <circle key={outlierIndex} cx={center} cy={y(value)} r="2.5" fill="#fff" stroke={color}><title>{`${row.month} ${outlierIndex + 1}: ${value.toFixed(3)} m³/m³`}</title></circle>)}
-          <text x={center} y={height - 8} textAnchor="middle" fontSize="10" fill="#69756f">{row.month}</text>
+          {outliers.map((value, outlierIndex) => <circle key={outlierIndex} cx={center} cy={y(value)} r="2.5" fill="#fff" stroke={color}><title>{`${row.month} ${outlierIndex + 1}: ${formatMeasurement(value, 3)} m³/m³`}</title></circle>)}
+          <text x={center} y={height - 24} textAnchor="middle" fontSize="10" fill="#69756f">{row.month}</text>
         </g>;
       })}
     </svg>}
@@ -230,7 +244,7 @@ function SoilProfileChart({ data, seasons, layers }: {
   const seasonOrder = new Map(seasons.map((season, index) => [season.id, index]));
   const rows = [...data].sort((a, b) => a.year - b.year
     || (seasonOrder.get(a.season) ?? Number.MAX_SAFE_INTEGER) - (seasonOrder.get(b.season) ?? Number.MAX_SAFE_INTEGER));
-  const left = 76, right = 12, top = 38, plotHeight = 210, bottom = 38, width = 1000;
+  const left = 100, right = 12, top = 38, plotHeight = 210, bottom = 54, width = 1000;
   const height = top + plotHeight + bottom;
   const columnWidth = rows.length ? (width - left - right) / rows.length : width - left - right;
   const values = rows.flatMap(row => layers.flatMap(layer => {
@@ -257,6 +271,8 @@ function SoilProfileChart({ data, seasons, layers }: {
   const years = [...new Set(rows.map(row => row.year))];
   return <div className="soil-heatmap-scroll">
     <svg viewBox={`0 0 ${width} ${height}`} data-scale-max={maximum} role="img" aria-label="Soil-moisture heatmap across all years and seasons">
+      <text x="15" y={top + plotHeight / 2} textAnchor="middle" transform={`rotate(-90 15 ${top + plotHeight / 2})`} fontSize="11" fill="#506057">Depth (cm)</text>
+      <text x={left + (width - left - right) / 2} y={height - 4} textAnchor="middle" fontSize="11" fill="#506057">Year-Season</text>
       {years.map(year => {
         const indexes = rows.flatMap((row, index) => row.year === year ? [index] : []);
         const center = left + (indexes[0] + indexes[indexes.length - 1] + 1) * columnWidth / 2;
@@ -280,7 +296,7 @@ function SoilProfileChart({ data, seasons, layers }: {
                 ? <foreignObject className="missing-data-marker-popup" x={x - 85} y={Math.max(0, layer.y - 44)} width="170" height="42">
                   <div className="missing-data-tooltip"><b>{row.year} {row.season} · {layer.label}</b><div>No data.</div></div>
                 </foreignObject>
-                : <title>{`${row.year} ${row.season} · ${layer.label}: ${validValue.toFixed(3)} m³/m³`}</title>}
+                : <title>{`${row.year} ${row.season} · ${layer.label}: ${formatMeasurement(validValue, 3)} m³/m³`}</title>}
               <rect className="soil-heatmap-cell" data-year={row.year} data-season={row.season} data-layer={layer.key}
                 data-value={validValue ?? ""} x={x} y={layer.y} width={cellWidth} height={layer.height}
                 fill={validValue == null ? "#e4e9e6" : colorForValue(validValue)} stroke="#fff" strokeWidth="1" />
@@ -294,13 +310,13 @@ function SoilProfileChart({ data, seasons, layers }: {
         y={top + plotHeight + 18} textAnchor="middle" fontSize="11" fill="#506057">{row.season}</text> : null)}
     </svg>
     <div className="soil-heatmap-legend" aria-label="Soil moisture color scale">
-      <span>0.00</span><i style={{ background: legendGradient }} /><span>{maximum.toFixed(3)} m³/m³</span>
+      <span>0.00</span><i style={{ background: legendGradient }} /><span>{formatMeasurement(maximum, 3)} m³/m³</span>
     </div>
     <div className="muted" style={{ fontSize: 10, textAlign: "center" }}>Crossed cells = no data; hover for reason.</div>
   </div>;
 }
 
-export default function ClimatologyPanel({ geometry, startYear, endYear }: { geometry: any; startYear: number | ""; endYear: number | "" }) {
+export default function ClimatologyPanel({ geometry, startYear, endYear, runId }: { geometry: any; startYear: number | ""; endYear: number | ""; runId?: string }) {
   const [parameter, setParameter] = useState("precipitation");
   const [soilLayer, setSoilLayer] = useState<SoilLayerKey>("soil_moisture_0_7cm");
   const [result, setResult] = useState<ClimateResult | null>(null);
@@ -313,14 +329,16 @@ export default function ClimatologyPanel({ geometry, startYear, endYear }: { geo
     if (!geometry || !startDate || !endDate) { setResult(null); setBusy(false); setError(""); return; }
     setBusy(true); setError("");
     try {
-      const data = await analyzeClimate<ClimateResult>({ geometry, start_date: startDate, end_date: endDate });
+      const data = await analyzeClimate<ClimateResult>({
+        geometry, start_date: startDate, end_date: endDate, ...(runId ? { run_id: runId } : {}),
+      });
       if (id === requestId.current) {
         setResult(data);
       }
     } catch (reason) {
       if (id === requestId.current) { setError(reason instanceof Error ? reason.message : "Could not load Open-Meteo climate data."); setResult(null); }
     } finally { if (id === requestId.current) setBusy(false); }
-  }, [geometry, startDate, endDate]);
+  }, [geometry, startDate, endDate, runId]);
   useEffect(() => { void load(); return () => { requestId.current += 1; }; }, [load]);
 
   const rainfall = parameter === "precipitation";
@@ -435,46 +453,46 @@ export default function ClimatologyPanel({ geometry, startYear, endYear }: { geo
     {(parameter === "precipitation" || parameter === "temperature") && result && selected && <>
       <div className="kpis climate-kpis">
         {rainfall ? <>
-          <div className="kpi"><b>{rainfallAverage == null ? "—" : `${rainfallAverage.toFixed(2)} mm/year`}</b><span>Average annual rainfall ({period(annualRainfall.map(row => row.year))})</span></div>
-          <div className="kpi"><b>{rainfallAnomaly == null ? "—" : `${rainfallAnomaly > 0 ? "+" : ""}${rainfallAnomaly.toFixed(2)} mm${rainfallAnomalyPct == null ? "" : ` · ${rainfallAnomalyPct > 0 ? "+" : ""}${rainfallAnomalyPct.toFixed(1)}%`}`}</b><span>{currentRainfall && baselineRainfall ? `${currentRainfall.year} vs base year ${baselineRainfall.year} (${baselineRainfall.precipitation_total_mm!.toFixed(2)} mm)` : "Annual rainfall anomaly; requires two complete years"}</span></div>
-          <div className="kpi"><b>{wettestMonth == null ? "—" : `${wettestMonth.rainfall_mm} mm · ${wettestMonth.month}`}</b><span>Wettest calendar month average</span></div>
-          <div className="kpi"><b>{driestMonth == null ? "—" : `${driestMonth.rainfall_mm} mm · ${driestMonth.month}`}</b><span>Driest calendar month average</span></div>
+          <div className="kpi"><b>{rainfallAverage == null ? "—" : `${formatMeasurement(rainfallAverage)} mm/year`}</b><span>Average annual rainfall ({period(annualRainfall.map(row => row.year))})</span></div>
+          <div className="kpi"><b>{rainfallAnomaly == null ? "—" : `${rainfallAnomaly > 0 ? "+" : ""}${formatMeasurement(rainfallAnomaly)} mm${rainfallAnomalyPct == null ? "" : ` · ${rainfallAnomalyPct > 0 ? "+" : ""}${formatMeasurement(rainfallAnomalyPct, 1)}%`}`}</b><span>{currentRainfall && baselineRainfall ? `${currentRainfall.year} vs base year ${baselineRainfall.year} (${formatMeasurement(baselineRainfall.precipitation_total_mm!)} mm)` : "Annual rainfall anomaly; requires two complete years"}</span></div>
+          <div className="kpi"><b>{wettestMonth == null ? "—" : `${rawMeasurement(wettestMonth.rainfall_mm)} mm · ${wettestMonth.month}`}</b><span>Wettest calendar month average</span></div>
+          <div className="kpi"><b>{driestMonth == null ? "—" : `${rawMeasurement(driestMonth.rainfall_mm)} mm · ${driestMonth.month}`}</b><span>Driest calendar month average</span></div>
           
         </> : <>
-          <div className="kpi"><b>{temperatureAverage == null ? "—" : `${temperatureAverage.toFixed(2)} °C`}</b><span>Annual mean temperature ({period(annualTemperature.map(row => row.year))})</span></div>
-          <div className="kpi"><b>{temperatureAnomaly == null ? "—" : `${temperatureAnomaly > 0 ? "+" : ""}${temperatureAnomaly.toFixed(2)} °C`}</b><span>{currentTemperature && baselineTemperature ? `${currentTemperature.year} vs base year ${baselineTemperature.year} (annual mean ${baselineTemperature.mean_2m_temperature_c!.toFixed(2)} °C)` : "Annual temperature anomaly; requires two complete years"}</span></div>
-          <div className="kpi"><b>{hottestMonth == null ? "—" : `${hottestMonth.temperature_c} °C · ${hottestMonth.month}`}</b><span>Hottest month (average monthly temperature)</span></div>
-          <div className="kpi"><b>{coldestMonth == null ? "—" : `${coldestMonth.temperature_c} °C · ${coldestMonth.month}`}</b><span>Coldest month (average monthly temperature)</span></div>
+          <div className="kpi"><b>{temperatureAverage == null ? "—" : `${formatMeasurement(temperatureAverage)} °C`}</b><span>Annual mean temperature ({period(annualTemperature.map(row => row.year))})</span></div>
+          <div className="kpi"><b>{temperatureAnomaly == null ? "—" : `${temperatureAnomaly > 0 ? "+" : ""}${formatMeasurement(temperatureAnomaly)} °C`}</b><span>{currentTemperature && baselineTemperature ? `${currentTemperature.year} vs base year ${baselineTemperature.year} (annual mean ${formatMeasurement(baselineTemperature.mean_2m_temperature_c!)} °C)` : "Annual temperature anomaly; requires two complete years"}</span></div>
+          <div className="kpi"><b>{hottestMonth == null ? "—" : `${rawMeasurement(hottestMonth.temperature_c)} °C · ${hottestMonth.month}`}</b><span>Hottest month (average monthly temperature)</span></div>
+          <div className="kpi"><b>{coldestMonth == null ? "—" : `${rawMeasurement(coldestMonth.temperature_c)} °C · ${coldestMonth.month}`}</b><span>Coldest month (average monthly temperature)</span></div>
           
         </>}
       </div>
       {rainfall ? <>
-        <div className="chartbox climate-chart"><h4>Monthly | Precipitation Trend (mm/month)</h4>
-          <div style={{ height: 280 }}><ResponsiveContainer><ComposedChart data={rainfallMonthly}><CartesianGrid stroke="#dfe6e0" strokeDasharray="3 3" vertical={false} /><XAxis dataKey="month" tick={{ fontSize: 10, fill: "#69756f" }} minTickGap={18} /><YAxis unit=" mm" tick={{ fontSize: 11, fill: "#69756f" }} /><Tooltip shared={false} content={<ClimateChartTooltip parameter="precipitation" />} />
+        <ExpandableChart className="chartbox climate-chart" title="Monthly | Precipitation Trend (mm/month)"><h4>Monthly | Precipitation Trend (mm/month)</h4>
+          <div className="chart-expandable-plot" style={{ height: 280 }}><ResponsiveContainer><ComposedChart data={rainfallMonthly}><CartesianGrid stroke="#dfe6e0" strokeDasharray="3 3" vertical={false} /><XAxis dataKey="month" tick={{ fontSize: 10, fill: "#69756f" }} minTickGap={18} height={45} label={chartXAxisLabel("Year-Month")} /><YAxis width={85} label={chartYAxisLabel("Precipitation (mm/month)")} tickFormatter={value => chartTickNumber(Number(value))} tick={{ fontSize: 11, fill: "#69756f" }} /><Tooltip shared={false} content={<ClimateChartTooltip parameter="precipitation" />} />
             <YAxis yAxisId="missing" hide domain={[0, 1]} />
             <Bar dataKey="precipitation_mm" name="Rainfall" fill={selected.chart.color} isAnimationActive={false} />
             <Scatter yAxisId="missing" dataKey="chart_missing_precipitation" name="No data" shape={<MissingClimatePoint parameter="precipitation" />} fill="#7b8780" />
           </ComposedChart></ResponsiveContainer></div>
           
           <small className="muted">Partial months are shown only for their available days.</small>
-        </div>
-        <div className="chartbox climate-chart"><h4>Monthly | Precipitation Distribution (mm/month)</h4>
+        </ExpandableChart>
+        <ExpandableChart className="chartbox climate-chart" title="Monthly | Precipitation Distribution (mm/month)"><h4>Monthly | Precipitation Distribution (mm/month)</h4>
           <MonthlyBoxPlot data={rainfallClimatology.map(row => ({ month: row.month, mean: row.rainfall_mm, min: row.min_mm, q1: row.q1_mm, median: row.median_mm, q3: row.q3_mm, max: row.max_mm, samples: row.samples, observations: row.observations, status_reason: row.status_reason }))} color={selected.chart.color} unit="mm/month" />
           <div className="boxplot-legend"><span>Whiskers: Tukey 1.5×IQR · box: Q1–Q3 · line: median · red dot: mean · circle: outliers</span></div>
-        </div>
-      </> : <><div className="chartbox climate-chart"><h4>Monthly | Temperature Trend (°C)</h4>
-          <div style={{ height: 280 }}><ResponsiveContainer><ComposedChart data={temperatureMonthly}><CartesianGrid stroke="#dfe6e0" strokeDasharray="3 3" vertical={false} /><XAxis dataKey="month" tick={{ fontSize: 10, fill: "#69756f" }} minTickGap={18} /><YAxis unit=" °C" tick={{ fontSize: 11, fill: "#69756f" }} /><Tooltip shared={false} content={<ClimateChartTooltip parameter="temperature" />} />
+        </ExpandableChart>
+      </> : <><ExpandableChart className="chartbox climate-chart" title="Monthly | Temperature Trend (°C)"><h4>Monthly | Temperature Trend (°C)</h4>
+          <div className="chart-expandable-plot" style={{ height: 280 }}><ResponsiveContainer><ComposedChart data={temperatureMonthly}><CartesianGrid stroke="#dfe6e0" strokeDasharray="3 3" vertical={false} /><XAxis dataKey="month" tick={{ fontSize: 10, fill: "#69756f" }} minTickGap={18} height={45} label={chartXAxisLabel("Year-Month")} /><YAxis width={85} label={chartYAxisLabel("Temperature (°C)")} tickFormatter={value => chartTickNumber(Number(value))} tick={{ fontSize: 11, fill: "#69756f" }} /><Tooltip shared={false} content={<ClimateChartTooltip parameter="temperature" />} />
             <Line dataKey="temperature_c" name="Daily mean average" stroke={selected.chart.color} strokeWidth={2} dot={{ r: 3 }} connectNulls={false} /><Line dataKey="temperature_max_c" name="Daily maximum average" stroke="#c75447" strokeWidth={1.5} dot={false} connectNulls={false} /><Line dataKey="temperature_min_c" name="Daily minimum average" stroke="#5486b3" strokeWidth={1.5} dot={false} connectNulls={false} />
             <YAxis yAxisId="missing" hide domain={[0, 1]} />
             <Scatter yAxisId="missing" dataKey="chart_missing_temperature" name="No data" shape={<MissingClimatePoint parameter="temperature" />} fill="#7b8780" />
           </ComposedChart></ResponsiveContainer></div>
         
         <small className="muted">Partial months are shown only for their available days.</small>
-      </div><div className="chartbox climate-chart"><h4>Monthly | Temperature Distribution (°C)</h4>
+      </ExpandableChart><ExpandableChart className="chartbox climate-chart" title="Monthly | Temperature Distribution (°C)"><h4>Monthly | Temperature Distribution (°C)</h4>
         <MonthlyBoxPlot data={temperatureClimatology.map(row => ({ month: row.month, mean: row.temperature_c, min: row.min_c, q1: row.q1_c, median: row.median_c, q3: row.q3_c, max: row.max_c, samples: row.years, observations: row.observations, status_reason: row.status_reason }))} color={selected.chart.color} unit="°C" />
         <div className="boxplot-legend"><span>Whiskers: Tukey 1.5×IQR · box: Q1–Q3 · line: median · red dot: mean · circle: outliers</span></div>
-      </div></>}
-      {climateSource && <div className="climate-method"><b>Source</b><p><a href={climateSource.resource} target="_blank" rel="noreferrer">{climateSource.name}</a> · {climateSource.dataset} · {climateSource.resolution_km} km · {climateSource.methodology} · <a href={climateSource.attribution_url} target="_blank" rel="noreferrer">Open-Meteo, CC BY 4.0</a></p></div>}
+      </ExpandableChart></>}
+      {climateSource && <div className="climate-method"><b>Source</b><p><a href={climateSource.resource} target="_blank" rel="noreferrer">{climateSource.name}</a> · {climateSource.dataset} · {rawMeasurement(climateSource.resolution_km)} km · {climateSource.methodology} · <a href={climateSource.attribution_url} target="_blank" rel="noreferrer">Open-Meteo, CC BY 4.0</a></p></div>}
     </>}
     {parameter === "soil_moisture" && result && soil && <>
       <div className="soil-layer-tabs" role="tablist" aria-label="Soil distribution depth layer">
@@ -482,25 +500,25 @@ export default function ClimatologyPanel({ geometry, startYear, endYear }: { geo
           className={soilLayer === layer.key ? "selected" : ""} onClick={() => setSoilLayer(layer.key)}>{layer.label}</button>)}
       </div>
       <div className="kpis climate-kpis soil-kpis">
-        <div className="kpi"><b>{averageSelectedMoisture == null ? "—" : `${averageSelectedMoisture.toFixed(3)} m³/m³`}</b><span>Average soil moisture · {selectedSoilLayer.label} ({startYear}–{endYear})</span></div>
-        <div className="kpi"><b>{selectedMoistureAnomaly == null ? "—" : `${selectedMoistureAnomaly > 0 ? "+" : ""}${selectedMoistureAnomaly.toFixed(3)} m³/m³`}</b><span>{currentSelectedMoisture && baselineSelectedMoisture ? `${currentSelectedMoisture.year} vs base year ${baselineSelectedMoisture.year} (annual mean ${Number(baselineSelectedMoisture[soilLayer]).toFixed(3)} m³/m³ · ${selectedSoilLayer.label})` : `Annual soil-moisture change · ${selectedSoilLayer.label}; requires two years with data`}</span></div>
-        <div className="kpi"><b>{wettestSoilMonth == null ? "—" : `${wettestSoilMonth.mean.toFixed(3)} m³/m³ · ${monthNames[wettestSoilMonth.month_number - 1]}`}</b><span>Wettest soil-moisture month · {selectedSoilLayer.label}</span></div>
-        <div className="kpi"><b>{driestSoilMonth == null ? "—" : `${driestSoilMonth.mean.toFixed(3)} m³/m³ · ${monthNames[driestSoilMonth.month_number - 1]}`}</b><span>Driest soil-moisture month · {selectedSoilLayer.label}</span></div>
+        <div className="kpi"><b>{averageSelectedMoisture == null ? "—" : `${formatMeasurement(averageSelectedMoisture, 3)} m³/m³`}</b><span>Average soil moisture · {selectedSoilLayer.label} ({startYear}–{endYear})</span></div>
+        <div className="kpi"><b>{selectedMoistureAnomaly == null ? "—" : `${selectedMoistureAnomaly > 0 ? "+" : ""}${formatMeasurement(selectedMoistureAnomaly, 3)} m³/m³`}</b><span>{currentSelectedMoisture && baselineSelectedMoisture ? `${currentSelectedMoisture.year} vs base year ${baselineSelectedMoisture.year} (annual mean ${formatMeasurement(Number(baselineSelectedMoisture[soilLayer]), 3)} m³/m³ · ${selectedSoilLayer.label})` : `Annual soil-moisture change · ${selectedSoilLayer.label}; requires two years with data`}</span></div>
+        <div className="kpi"><b>{wettestSoilMonth == null ? "—" : `${formatMeasurement(wettestSoilMonth.mean, 3)} m³/m³ · ${monthNames[wettestSoilMonth.month_number - 1]}`}</b><span>Wettest soil-moisture month · {selectedSoilLayer.label}</span></div>
+        <div className="kpi"><b>{driestSoilMonth == null ? "—" : `${formatMeasurement(driestSoilMonth.mean, 3)} m³/m³ · ${monthNames[driestSoilMonth.month_number - 1]}`}</b><span>Driest soil-moisture month · {selectedSoilLayer.label}</span></div>
       </div>
-      <div className="chartbox climate-chart soil-chart">
+      <ExpandableChart className="chartbox climate-chart soil-chart" title="Monthly | Soil-Moisture Distribution (m³/m³)">
         <div className="climate-module-head"><div><h4>Monthly | Soil-Moisture Distribution (m³/m³)</h4><p>Each month’s distribution uses complete-year AOI monthly means across the selected period.</p></div></div>
         <SoilMoistureBoxPlot data={soilDistribution} color={soilLayers.find(layer => layer.key === soilLayer)?.color ?? "#378a58"} layerLabel={soilLayers.find(layer => layer.key === soilLayer)?.label ?? "soil"} />
         <div className="boxplot-legend"><span>Whiskers: Tukey 1.5×IQR · box: Q1–Q3 · line: median · red dot: mean · circle: outliers</span></div>
-      </div>
-      <div className="chartbox climate-chart soil-chart">
+      </ExpandableChart>
+      <ExpandableChart className="chartbox climate-chart soil-chart" title="Seasonal | Soil-moisture by Depth (m³/m³)">
         <div className="climate-module-head"><div><h4>Seasonal | Soil-moisture by Depth (m³/m³)</h4><p>All selected years and seasons. Vertical band height represents layer depth; color represents average moisture.</p></div></div>
         {soil.seasonal.length ? <SoilProfileChart data={soil.seasonal} seasons={soil.seasons} layers={[
           { key: "soil_moisture_0_7cm", label: "0–7 cm", depthCm: 7 },
           { key: "soil_moisture_7_28cm", label: "7–28 cm", depthCm: 21 },
           { key: "soil_moisture_28_100cm", label: "28–100 cm", depthCm: 72 },
         ]} /> : <p className="muted climate-note">No seasonal rows are available for this period.</p>}
-      </div>
-      <div className="climate-method"><b>Source and method</b><p><a href={soil.source.resource} target="_blank" rel="noreferrer">{soil.source.name}</a> · {soil.source.dataset} · {soil.source.resolution_km} km · <a href={soil.source.attribution_url} target="_blank" rel="noreferrer">Open-Meteo, CC BY 4.0</a></p><p>{soil.methodology}</p></div>
+      </ExpandableChart>
+      <div className="climate-method"><b>Source</b><p><a href={soil.source.resource} target="_blank" rel="noreferrer">{soil.source.name}</a> · {soil.source.dataset} · {rawMeasurement(soil.source.resolution_km)} km · <a href={soil.source.attribution_url} target="_blank" rel="noreferrer">Open-Meteo, CC BY 4.0</a></p><p>{soil.methodology}</p></div>
       {soil.summary.profile_average == null && <p className="muted climate-note">No valid soil-moisture observations are available for this AOI and selected period.</p>}
     </>}
     {!busy && !error && geometry && result && parameter !== "soil_moisture" && !result.monthly.length && <p className="muted climate-note">No climate observations are available for this AOI and global year range.</p>}

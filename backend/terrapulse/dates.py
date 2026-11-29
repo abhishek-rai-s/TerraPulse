@@ -21,6 +21,14 @@ def last_complete_label(today: dt.date | None = None) -> str:
     return f"{previous.year:04d}-{previous.month:02d}"
 
 
+def retry_no_imagery(label: str, today: dt.date | None = None) -> bool:
+    last = last_complete_label(today)
+    last_start, _ = month_bounds(last)
+    previous_start, _ = month_bounds(last_complete_label(last_start))
+    first = last_complete_label(previous_start)
+    return first <= label <= last
+
+
 def months_between(start: str, end: str) -> list[str]:
     year, month = int(start[:4]), int(start[5:])
     end_year, end_month = int(end[:4]), int(end[5:])

@@ -16,7 +16,9 @@ data/climate/
 .env
 .env.*
 !.env.example
+.share/
 .cdsapirc
 *.sqlite*
 *.zarr/
 *.partial
+/run_logs/

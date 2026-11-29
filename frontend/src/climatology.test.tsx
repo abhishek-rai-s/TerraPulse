@@ -1,10 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cloneElement, type ReactElement } from "react";
 
 vi.mock("./api", () => ({ analyzeClimate: vi.fn() }));
+vi.mock("recharts", async importOriginal => {
+  const recharts = await importOriginal<typeof import("recharts")>();
+  return { ...recharts, ResponsiveContainer: ({ children }: { children: ReactElement<{ width: number; height: number }> }) =>
+    cloneElement(children, { width: 600, height: 280 }) };
+});
 
 import { analyzeClimate } from "./api";
 import ClimatologyPanel, { calculatePaddedDomain, calculateTukeyWhiskers, ClimateChartTooltip, formatBoxPlotTooltip, MissingClimatePoint } from "./components/ClimatologyPanel";
+import ResultsPanel from "./components/ResultsPanel";
 
 const emptyResult = {
   start_date: "2023-01-01", end_date: "2023-12-31", monthly: [], annual: [], monthly_climatology: [], temperature_climatology: [],
@@ -36,6 +43,53 @@ const emptyResult = {
 };
 
 describe("climatology global AOI and time selection", () => {
+  it("associates the climate request with the current run when provided", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const analyze = vi.mocked(analyzeClimate);
+    analyze.mockResolvedValue(emptyResult as any);
+    const geometry = { type: "Polygon", coordinates: [] };
+    const view = render(<ResultsPanel a={null} geometry={geometry} startYear={2023} endYear={2023} runId="RUN_20261124_001" />);
+    await waitFor(() => expect(analyze).toHaveBeenCalledWith({
+      geometry, start_date: "2023-01-01", end_date: "2023-12-31", run_id: "RUN_20261124_001",
+    }));
+    expect(screen.getByRole("tab", { name: "Summary" }).getAttribute("aria-selected")).toBe("true");
+    fireEvent.click(screen.getByRole("tab", { name: "Climatology" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Summary" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Climatology" }));
+    expect(analyze).toHaveBeenCalledTimes(1);
+    view.unmount();
+    vi.unstubAllGlobals();
+  });
+
+  it("labels climate trend and distribution axes with their units", async () => {
+    vi.stubGlobal("ResizeObserver", class {
+      callback: ResizeObserverCallback;
+      constructor(callback: ResizeObserverCallback) { this.callback = callback; }
+      observe(target: Element) {
+        this.callback([{ target, contentRect: new DOMRect(0, 0, 600, 280), borderBoxSize: [],
+          contentBoxSize: [], devicePixelContentBoxSize: [] }], this);
+      }
+      disconnect() {}
+      unobserve() {}
+    });
+    vi.mocked(analyzeClimate).mockResolvedValue(emptyResult as any);
+    const view = render(<ClimatologyPanel geometry={{ type: "Polygon", coordinates: [] }} startYear={2023} endYear={2023} />);
+    await waitFor(() => expect(within(view.container).getByText("Open-Meteo, CC BY 4.0")).toBeTruthy());
+    const rainfall = view.container.querySelector(".climate-chart")!;
+    expect(rainfall.textContent).toContain("Year-Month");
+    expect(rainfall.textContent).toContain("Precipitation (mm/month)");
+    expect(view.container.querySelector('[aria-label="Monthly mm/month distribution; red dot marks the mean"]')?.textContent)
+      .toContain("Value (mm/month)");
+    fireEvent.click(within(view.container).getByRole("tab", { name: "Temperature" }));
+    expect(view.container.querySelector(".climate-chart")?.textContent).toContain("Temperature (°C)");
+    expect(view.container.querySelector('[aria-label="Monthly °C distribution; red dot marks the mean"]')?.textContent).toContain("Month");
+    fireEvent.click(within(view.container).getByRole("tab", { name: "Soil Moisture" }));
+    expect(view.container.querySelector('[aria-label^="Monthly soil-moisture distribution"]')?.textContent)
+      .toContain("Soil moisture (m³/m³)");
+    view.unmount();
+    vi.unstubAllGlobals();
+  });
+
   it("uses the supplied global AOI and years without adding local date selectors", async () => {
     vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
     const analyze = vi.mocked(analyzeClimate);
@@ -71,13 +125,38 @@ describe("climatology global AOI and time selection", () => {
     rainfallTooltip.unmount();
     const zeroRainfallTooltip = render(<ClimateChartTooltip active label="2023-03" parameter="precipitation"
       payload={[{ value: 0, payload: { month: "2023-03", precipitation_mm: 0, precipitation_coverage_pct: 100 } }]} />);
-    expect(zeroRainfallTooltip.container.textContent).toContain("0 mm");
+    expect(zeroRainfallTooltip.container.textContent).toContain("0.00 mm");
     expect(zeroRainfallTooltip.container.textContent).not.toContain("No rainfall data");
     zeroRainfallTooltip.unmount();
     const tooltip = render(<ClimateChartTooltip active label="2023-01" parameter="temperature"
       payload={[{ value: 0, payload: { month: "2023-01", temperature_c: null, temperature_max_c: null, temperature_min_c: null, temperature_status_reason: "No temperature observations in this month.", temperature_coverage_pct: 0 } }]} />);
     expect(tooltip.container.textContent).toContain("No temperature data.");
     expect(tooltip.container.querySelector(".missing-data-tooltip")).toBeTruthy();
+  });
+
+  it("rounds small climate tooltip measurements without changing ordinary precision", () => {
+    const view = render(<ClimateChartTooltip active label="2023-01" parameter="precipitation"
+      payload={[{ payload: { month: "2023-01", precipitation_mm: 0.0000466 } }]} />);
+    expect(view.container.textContent).toContain("0.00005 mm");
+    view.rerender(<ClimateChartTooltip active label="2023-01" parameter="precipitation"
+      payload={[{ payload: { month: "2023-01", precipitation_mm: 1.234 } }]} />);
+    expect(view.container.textContent).toContain("1.23 mm");
+  });
+
+  it("rounds small soil-moisture measurements in summary cards", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    vi.mocked(analyzeClimate).mockResolvedValue({
+      ...emptyResult,
+      soil_moisture: {
+        ...emptyResult.soil_moisture,
+        summary: { ...emptyResult.soil_moisture.summary, surface_average: 0.0000466 },
+      },
+    } as any);
+    const view = render(<ClimatologyPanel geometry={{ type: "Polygon", coordinates: [] }} startYear={2023} endYear={2023} />);
+    fireEvent.click(within(view.container).getByRole("tab", { name: "Soil Moisture" }));
+    expect(await within(view.container).findByText("0.00005 m³/m³")).toBeTruthy();
+    view.unmount();
+    vi.unstubAllGlobals();
   });
 
   it("shows four annual and monthly summary cards for rainfall and temperature", async () => {
@@ -116,17 +195,21 @@ describe("climatology global AOI and time selection", () => {
     expect(panel.queryByRole("tab", { name: "Summary" })).toBeNull();
     expect(view.container.querySelectorAll(".climate-kpis .kpi")).toHaveLength(4);
     const boxPlotTooltip = formatBoxPlotTooltip({ month: "Feb", mean: 20, min: 10, q1: 15, median: 20, q3: 25, max: 30, samples: 2, observations: [10, 30] }, "mm/month");
-    expect(boxPlotTooltip).toContain("\nMean: 20 mm/month\n");
+    expect(boxPlotTooltip).toContain("\nMean: 20.00 mm/month\n");
     expect(boxPlotTooltip).not.toContain(", ");
-    expect(boxPlotTooltip).toContain("Tukey whiskers: 10–30 mm/month");
+    expect(boxPlotTooltip).toContain("Tukey whiskers: 10.00–30.00 mm/month");
     expect(calculateTukeyWhiskers([1, 2, 2, 3, 10], 2, 3, 1, 10)).toEqual({ low: 1, high: 3, outliers: [10] });
     expect(calculatePaddedDomain([10, 30], .2)).toEqual([8.4, 31.6]);
     expect(calculatePaddedDomain([-5, 15], .02)).toEqual([0, 16.6]);
     expect(calculatePaddedDomain([-5, -1], .02)).toEqual([0, .04]);
     expect(panel.getByText("+500.00 mm · +50.0%")).toBeTruthy();
     expect(panel.getByText(/base year 2020 \(1000\.00 mm\)/)).toBeTruthy();
+    expect(panel.getByRole("button", { name: /Maximize Monthly \| Precipitation Trend/ })).toBeTruthy();
+    expect(panel.getByRole("button", { name: /Maximize Monthly \| Precipitation Distribution/ })).toBeTruthy();
 
     fireEvent.click(panel.getByRole("tab", { name: "Temperature" }));
+    expect(panel.getByRole("button", { name: /Maximize Monthly \| Temperature Trend/ })).toBeTruthy();
+    expect(panel.getByRole("button", { name: /Maximize Monthly \| Temperature Distribution/ })).toBeTruthy();
     expect(climateSource()).toContain("era5_land · 11 km");
     expect(climateSource()).not.toContain("era5 · 25 km");
     expect(panel.getByText("10.50 °C")).toBeTruthy();
@@ -217,6 +300,12 @@ describe("climatology global AOI and time selection", () => {
     expect(soilCharts[0].querySelector("h4")?.textContent).toContain("Monthly | Soil-Moisture Distribution");
     expect(soilCharts[1].querySelector("h4")?.textContent).toContain("Seasonal | Soil-moisture by Depth");
     expect(soilCharts[0].compareDocumentPosition(soilCharts[1]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    fireEvent.click(panel.getByRole("button", { name: /Maximize Monthly \| Soil-Moisture Distribution/ }));
+    const expandedSoil = panel.getByRole("dialog", { name: /Monthly \| Soil-Moisture Distribution/ });
+    expect((expandedSoil.querySelector("[data-depth-layer]") as HTMLElement).style.height).toBe("440px");
+    fireEvent.click(within(expandedSoil).getByRole("button", { name: /Close Monthly \| Soil-Moisture Distribution/ }));
+    expect((soilCharts[0].querySelector("[data-depth-layer]") as HTMLElement).style.height).toBe("290px");
+    expect(panel.getByRole("button", { name: /Maximize Seasonal \| Soil-moisture by Depth/ })).toBeTruthy();
     expect(within(soilDepthTabs).getByRole("tab", { name: "0–100 cm" })).toBeTruthy();
     expect(within(soilDepthTabs).getByRole("tab", { name: "0–7 cm" }).getAttribute("aria-selected")).toBe("true");
     expect(soilCharts[0].querySelector("[data-depth-layer]")?.getAttribute("data-depth-layer")).toBe("0–7 cm");
@@ -248,7 +337,8 @@ describe("climatology global AOI and time selection", () => {
     expect(heatmap.querySelector("g > title")?.textContent).toContain("0.210 m³/m³");
     expect(panel.getByText("0.300 m³/m³")).toBeTruthy();
     expect(panel.getByLabelText("Soil moisture color scale").querySelector("i")?.getAttribute("style")).toContain("rgb(140, 81, 10)");
-    expect(heatmap.querySelector("text")?.getAttribute("font-size")).toBe("12");
+    expect(heatmap.textContent).toContain("Depth (cm)");
+    expect(heatmap.textContent).toContain("Year-Season");
     expect(heatmap.getAttribute("width")).toBeNull();
     const surfaceHeight = Number(heatmap.querySelector('[data-year="2022"][data-season="WN"][data-layer="soil_moisture_0_7cm"]')?.getAttribute("height"));
     const middleHeight = Number(heatmap.querySelector('[data-year="2022"][data-season="WN"][data-layer="soil_moisture_7_28cm"]')?.getAttribute("height"));

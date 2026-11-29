@@ -20,9 +20,10 @@ from shapely.geometry import box, mapping, shape
 from shapely.ops import unary_union
 
 from .core import NODATA_I16
-from .dates import month_bounds
+from .dates import month_bounds, retry_no_imagery
 from .grid import RegionGrid, build_cell_grid
 from .products import VARS as VEGETATION_VARS
+from .run_logging import timed_operation
 from .water import COUNT_NODATA, SOURCE_PROCESSING_VERSION, WATER_COLLECTION, WATER_VARS
 
 
@@ -279,7 +280,7 @@ class CellRasterStore:
                 if mask.any(): cells.append((ix, iy, cellgrid, mask))
         return cells
 
-    def ensure_request(self, geometry, labels, progress=lambda *args: None):
+    def ensure_request(self, geometry, labels, progress=lambda *args: None, today=None):
         cells = self.request_cells(geometry)
         if not cells: raise SpatialCacheError("The AOI does not overlap the India grid")
         # A cell is the cache unit: populate every 10 m pixel in each cell the
@@ -314,23 +315,26 @@ class CellRasterStore:
                 # Zarr arrays just to discover that a repeat request is a hit.
                 row = products.get((cid, label))
                 group = self._open_group(cid, label, row["storage_path"] if row else None) if row else None
-                retry_unavailable = self.product == "water" and row and row["status"] == "no_imagery"
+                retry_unavailable = row and row["status"] == "no_imagery" and retry_no_imagery(label, today)
                 if row and not retry_unavailable and int(row["covered_pixels"] or 0) >= full_cell.size and group is not None:
                     month_states.append(row["status"])
                     continue
                 arrays, coverage = self.read_cell(cid, label)
+                if row is None and np.all(coverage):
+                    group = self._open_group(cid, label)
+                    if group is not None:
+                        row = self._index_compatible_group(cid, label, group)
+                        retry_unavailable = row["status"] == "no_imagery" and retry_no_imagery(label, today)
                 if retry_unavailable:
                     coverage[:] = False
                 missing = requested & ~coverage
                 if not missing.any():
-                    group = self._open_group(cid, label)
-                    if row is None and group is not None:
-                        row = self._index_compatible_group(cid, label, group)
                     month_states.append(row["status"] if row else (group.attrs.get("status", "valid") if group is not None else "valid"))
                     continue
                 tasks.append((cid, cellgrid, arrays, coverage, missing))
             if tasks:
                 first, last = month_bounds(label)
+                progress("gee_discovery", done, total, f"{label} Earth Engine scene discovery")
                 scenes, skipped = discover(bbox, first, last)
                 if scenes and self.product == "vegetation":
                     self.db.log_scenes(scenes)
@@ -392,13 +396,14 @@ class CellRasterStore:
                 "source_date_end": max(dates) if dates else None,
                 "source_image_count": len(scenes),
             })
-        self.write_cell(cell_id, label, arrays, coverage, meta)
-        if prior:
-            used = sorted(set(json.loads(prior["scene_ids"])) | set(used))
-            warnings = json.loads(prior["warnings"]) + warnings
-        self.db.put_cell_product(self.S.grid.version, cell_id, label, self.product_hash, status,
-            self.cell_path(cell_id, label), int(coverage.sum()), int(np.count_nonzero(valid_mask)), used,
-            warnings, time.time()-t0, product=self.product)
+        with timed_operation("Cache write", "Cache"):
+            self.write_cell(cell_id, label, arrays, coverage, meta)
+            if prior:
+                used = sorted(set(json.loads(prior["scene_ids"])) | set(used))
+                warnings = json.loads(prior["warnings"]) + warnings
+            self.db.put_cell_product(self.S.grid.version, cell_id, label, self.product_hash, status,
+                self.cell_path(cell_id, label), int(coverage.sum()), int(np.count_nonzero(valid_mask)), used,
+                warnings, time.time()-t0, product=self.product)
         return status
 
     def coverage_signature(self, geometry, labels):

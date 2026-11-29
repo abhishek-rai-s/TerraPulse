@@ -1,0 +1,155 @@
+{
+  "source": {
+    "soil": {
+      "path": "data/Shapefiles/INDIA_SOIL_TEXTURE.gpkg",
+      "layer": "INDIA_SOIL_TEXTURE",
+      "crs": "EPSG:32643",
+      "category_field": "DN",
+      "detail_field": "Description",
+      "label_field": "Soil_Texture"
+    },
+    "aquifer": {
+      "path": "data/Shapefiles/INDIA_AQUIFER.gpkg",
+      "layer": "INDIA_AQUIFER",
+      "crs": "EPSG:4326",
+      "principal_field": "Aquifer",
+      "major_field": "Sub_Aquifer"
+    },
+    "analysis_crs": "EPSG:7755"
+  },
+  "soil": {
+    "categories": {
+      "0": {
+        "name": "Data Not Available",
+        "color": "#9ca3af",
+        "interpretation": "Soil texture information is unavailable. Soil properties cannot be interpreted for this area."
+      },
+      "1": {
+        "name": "Fine Texture",
+        "color": "#8c4a32",
+        "detailed_types": ["Loamy clay", "Clay", "Sandy clay", "Silty clay"],
+        "interpretation": "Clay-rich soil with high water retention and slow water infiltration. Water drains slowly, increasing the risk of waterlogging in poorly drained areas."
+      },
+      "2": {
+        "name": "Medium Texture",
+        "color": "#c69c4a",
+        "detailed_types": ["Loam", "Silt loam", "Silt", "Sandy loam"],
+        "interpretation": "Soil with a mixture of sand, silt and clay. It retains moisture while allowing water to drain, providing a balance between drainage and water storage."
+      },
+      "3": {
+        "name": "Coarse Texture",
+        "color": "#e5c66f",
+        "detailed_types": ["Loamy sand", "Sand"],
+        "interpretation": "Sand-dominated soil with rapid water infiltration and drainage. It retains less moisture, increasing the frequency of irrigation required to maintain soil moisture."
+      },
+      "4": {
+        "name": "Rocky and Non-Soil",
+        "color": "#6b7280",
+        "detailed_types": ["Rocky", "Built-up", "Waterbody", "Other non-soil categories"],
+        "interpretation": "Includes exposed rock, built-up surfaces and water bodies rather than a single soil type. Soil-based water-retention and infiltration characteristics are not applicable to this combined class."
+      }
+    },
+    "null": {"name": "Null/Missing", "color": "#d1d5db"},
+    "unmapped": {"name": "Unmapped Area", "color": "#f3f4f6"}
+  },
+  "aquifer": {
+    "principals": {
+      "Alluvium": {
+        "color": "#2563eb",
+        "interpretation": "Unconsolidated deposits of sand, silt, clay and gravel. Groundwater is stored in the pore spaces between sediment particles. Coarse sand and gravel layers transmit water more readily than clay layers."
+      },
+      "Laterite": {
+        "color": "#c2410c",
+        "interpretation": "Iron- and aluminium-rich weathered rock. Groundwater storage is associated with saturated weathered zones, particularly in valleys and low-lying areas."
+      },
+      "Basalt": {
+        "color": "#7c3aed",
+        "interpretation": "Volcanic rock in which groundwater occurs mainly in weathered, vesicular and fractured zones. Massive, unfractured basalt has limited groundwater storage."
+      },
+      "Sandstone": {
+        "color": "#b45309",
+        "interpretation": "Sedimentary rock in which groundwater is stored in connected pore spaces and fractures. Cementation, grain size and shale interbeds influence groundwater movement."
+      },
+      "Shale": {
+        "color": "#4b5563",
+        "interpretation": "Fine-grained sedimentary rock with low permeability. Groundwater movement is concentrated in fractures and associated permeable sandstone or limestone layers."
+      },
+      "Limestone": {
+        "color": "#0891b2",
+        "interpretation": "Carbonate rock in which groundwater moves through fractures, joints and solution cavities. Connected openings form the principal groundwater pathways."
+      },
+      "Granite": {
+        "color": "#ea580c",
+        "interpretation": "Crystalline hard rock with limited primary porosity. Groundwater is stored mainly in the weathered rock layer and connected fractures."
+      },
+      "Schist": {
+        "color": "#0f766e",
+        "interpretation": "Metamorphic hard rock. Groundwater occurs mainly in weathered zones, joints and fractures."
+      },
+      "Quartzite": {
+        "color": "#64748b",
+        "interpretation": "Hard, compact metamorphic rock with limited primary porosity. Groundwater occurrence is concentrated in weathered and fractured zones."
+      },
+      "Charnockite": {
+        "color": "#a855f7",
+        "interpretation": "Crystalline hard rock in which groundwater storage depends on the thickness of the weathered layer and the connectivity of fractures."
+      },
+      "Khondalites": {
+        "color": "#be185d",
+        "interpretation": "Metamorphic crystalline rock. Groundwater occurs mainly in weathered and fractured portions of the formation."
+      },
+      "Gneiss": {
+        "color": "#16a34a",
+        "interpretation": "Crystalline hard rock with limited primary porosity. Groundwater is stored in the weathered mantle and connected joints and fractures."
+      },
+      "Intrusive": {
+        "color": "#9333ea",
+        "interpretation": "Igneous rock formed below the Earth's surface. Groundwater occurrence is controlled by weathering, joints and fractures rather than the intact rock matrix."
+      },
+      "Basement Gneissic Complex": {
+        "color": "#65a30d",
+        "interpretation": "General description of crystalline basement rock supported only as a general classification interpretation."
+      },
+      "Unclassified": {
+        "color": "#9ca3af",
+        "interpretation": "The aquifer formation is not classified in the source dataset. No hydrogeological interpretation is assigned."
+      }
+    },
+    "major_interpretations": {
+      "Younger Alluvium": "Recent unconsolidated deposits of clay, silt, sand and calcareous concretions. Groundwater conditions depend on the thickness and arrangement of these sediment layers.",
+      "Older Alluvium": "Older sediment deposits containing silt, sand, gravel and lithomargic clay. Sand and gravel layers provide pathways for groundwater movement, while clay layers restrict flow.",
+      "Pebble / Gravel/ Bazada/ Kandi": "Coarse sedimentary deposits containing pebbles and gravel. Their groundwater characteristics depend on sediment sorting, clay content and saturation.",
+      "Coastal Alluvium": "Coastal deposits of sand, silt and clay. Groundwater conditions vary with sediment layering and proximity to the coast.",
+      "Valley Fills": "Sediments accumulated in valley depressions. Groundwater storage depends on deposit thickness, sediment composition and saturation.",
+      "Glacial Deposits": "Sediments deposited by glacial processes. Their groundwater characteristics depend on the proportions and arrangement of coarse and fine material.",
+      "Basic Rocks (Basalt)": "Basaltic volcanic rock. Groundwater occurrence is associated with weathered, vesicular and fractured portions.",
+      "Sandstone with Clay": "Sandstone interbedded with clay. Sandstone layers transmit water while clay layers restrict vertical movement.",
+      "Sandstone with Shale": "Alternating sandstone and shale formations. Groundwater movement depends on sandstone permeability and the arrangement of shale layers.",
+      "Limestone with Shale": "Interbedded limestone and shale. Groundwater pathways are influenced by fractures and solution openings in limestone and the presence of less permeable shale.",
+      "Marble": "Metamorphosed carbonate rock. Groundwater movement is associated with fractures and secondary openings.",
+      "Phyllite": "Metamorphic rock in which groundwater occurrence depends on weathering, joints and fractures.",
+      "Schist": "Metamorphic rock in which groundwater occurrence depends on weathering, joints and fractures.",
+      "Slate": "Metamorphic rock in which groundwater occurrence depends on weathering, joints and fractures."
+    },
+    "shade_palette": ["#bfdbfe", "#93c5fd", "#60a5fa", "#3b82f6", "#2563eb", "#1d4ed8"],
+    "null": {"name": "Null/Missing", "color": "#d1d5db"},
+    "unclassified": {"name": "Unclassified", "color": "#9ca3af"},
+    "unmapped": {"name": "Unmapped Area", "color": "#f3f4f6"}
+  },
+  "references": {
+    "soil": [
+      {"name": "India-WRIS", "url": "https://indiawris.gov.in/wris/#/"},
+      {"name": "USDA NRCS Soil Survey Manual - Chapter 3", "url": "https://www.nrcs.usda.gov/sites/default/files/2022-09/SSM-ch3.pdf"},
+      {"name": "USDA NRCS National Agronomy Manual", "url": "https://www.nrcs.usda.gov/sites/default/files/2022-10/National-Agronomy-Manual.pdf"},
+      
+      {"name": "FAO Soil and Water", "url": "https://www.fao.org/4/R4082E/r4082e03.htm"},
+      {"name": "ICAR-NBSS&LUP Training Manual", "url": "https://icar-nbsslup.org.in/wp-content/uploads/2021/Training_manuals/NBSS%26LUP_TrainingManual.pdf"},
+      {"name": "ICAR-NBSS&LUP Publications 2023", "url": "https://icar-nbsslup.org.in/wp-content/uploads/2024/Publication/NBSS%26LUP_2023.pdf"}
+    ],
+    "aquifer": [
+      {"name": "India-WRIS", "url": "https://indiawris.gov.in/wris/#/"},
+      {"name": "CGWB - Ground Water Resource Estimation Committee (GEC-2015)", "url": "https://cgwb.gov.in/cgwbpnm/public/uploads/documents/168621514943769050file.pdf"},
+      {"name": "CGWB - Dynamic Ground Water Resources of India, 2023", "url": "https://cgwb.gov.in/cgwbpnm/public/uploads/documents/17014272111704550895file.pdf"}
+    ]
+  }
+}

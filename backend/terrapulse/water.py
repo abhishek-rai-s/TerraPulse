@@ -328,11 +328,13 @@ def compute_water(settings, grid, store, geometry, y0, y1, progress=lambda *args
         raise AnalysisError("No processed Dynamic World data is available for these years.")
 
     monthly_rows, seasonal_rows, annual_rows = [], [], []
+    month_index = 0
     for year in range(y0, y1 + 1):
         metrics_by_month = {}
         year_labels = [label for label in all_months if label.startswith(f"{year}-")]
-        for index, label in enumerate(year_labels, 1):
-            progress("months", index, len(year_labels), label)
+        for label in year_labels:
+            month_index += 1
+            progress("months", month_index, len(all_months), label)
             status = statuses.get(label, "not_downloaded")
             metrics = None
             if status in ("valid", "partial", "all_invalid"):
@@ -432,6 +434,13 @@ def compute_water(settings, grid, store, geometry, y0, y1, progress=lambda *args
     }, ctx
 
 
+def water_export_path(settings, row):
+    analysis_id = row["id"]
+    return settings.analyses_dir / analysis_id / (
+        f"terrapulse_water_{analysis_id}_{row['start_year']}-{row['end_year']}_classes.zip"
+    )
+
+
 def build_water_export(settings, db, store, grid, analysis_id, progress=lambda *args: None, today=None):
     """Write requested derived water rasters to the normal downloadable bundle."""
     import json
@@ -446,7 +455,6 @@ def build_water_export(settings, db, store, grid, analysis_id, progress=lambda *
     output = settings.analyses_dir / analysis_id
     result = json.loads((output / "result.json").read_text())
     context = prepare(settings, grid, json.loads(row["geometry"]))
-    threshold_config = water_thresholds(settings)
     status_by_month = {item["month"]: item["status"] for item in result["monthly"]}
     work = output / "bundle"
     if work.exists():
@@ -487,11 +495,6 @@ def build_water_export(settings, db, store, grid, analysis_id, progress=lambda *
             write_tif(raster_dir / f"water_class_{period}.tif",
                       np.where(context.mask, classes, CLASS_NODATA).astype(np.uint8),
                       context, CLASS_NODATA, f"0 non-water, 1 water, 255 no data ({period})")
-            for name in WATER_VARS:
-                values = np.asarray(metrics[name]).copy()
-                values[~context.mask] = WATER_VARS[name][1]
-                write_tif(raster_dir / f"{name}_{period}.tif", values, context,
-                          WATER_VARS[name][1], name)
             continue
         year, season = period.split("-", 1) if kind == "season" else (period, None)
         if kind == "season":
@@ -505,18 +508,6 @@ def build_water_export(settings, db, store, grid, analysis_id, progress=lambda *
             write_tif(raster_dir / f"seasonal_water_class_{stem}.tif",
                       np.where(context.mask, classes, CLASS_NODATA).astype(np.uint8),
                       context, CLASS_NODATA, f"seasonal water classification ({period})")
-            for name in ("water_probability", "water_frequency", "valid_count", "valid_month_count"):
-                values = metrics[name].copy()
-                if name in ("water_frequency", "valid_count"):
-                    values = values.astype(np.float32)
-                    values[(~context.mask) | (metrics["valid_month_count"] == 0)] = np.nan
-                    write_tif(raster_dir / f"seasonal_{name}_{stem}.tif", values, context, float("nan"), name)
-                elif name == "valid_month_count":
-                    values[(~context.mask) | (values == 0)] = 255
-                    write_tif(raster_dir / f"seasonal_{name}_{stem}.tif", values, context, 255, name)
-                else:
-                    values[(~context.mask) | (values == PROBABILITY_NODATA)] = np.nan
-                    write_tif(raster_dir / f"seasonal_{name}_{stem}.tif", values, context, float("nan"), name)
             continue
 
         seasonal_classes = []
@@ -532,7 +523,7 @@ def build_water_export(settings, db, store, grid, analysis_id, progress=lambda *
                   np.where(context.mask, intensity, CLASS_NODATA).astype(np.uint8),
                   context, CLASS_NODATA, f"0-4 valid seasonal water detections, 255 no data ({year})")
 
-    zip_path = output / f"terrapulse_water_{analysis_id}_{row['start_year']}-{row['end_year']}.zip"
+    zip_path = water_export_path(settings, row)
     temporary = zip_path.with_suffix(".partial")
     with zipfile.ZipFile(temporary, "w") as archive:
         for path in sorted(work.rglob("*")):

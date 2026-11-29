@@ -236,3 +236,23 @@ def test_api_maps_provider_failures_to_service_unavailable(tmp_path, monkeypatch
     })
     assert response.status_code == 503
     assert response.json()["detail"]["code"] == "climate_processing_failed"
+
+
+def test_api_records_climatology_timing_for_the_associated_run(tmp_path, monkeypatch):
+    settings = make_settings(tmp_path)
+    app = create_app(settings)
+    app.state.run_logger.root = tmp_path / "run_logs"
+    run_id = app.state.run_logger.create({"type": "Polygon"}, 2020, 2020, {})
+    client = TestClient(app)
+    request = {
+        "geometry": mapping(box(77, 28, 77.1, 28.1)),
+        "start_date": "2020-01-01", "end_date": "2020-12-31", "run_id": run_id,
+    }
+    monkeypatch.setattr(app.state.climatology, "query", lambda *_args: {"result": "ok"})
+    assert client.post("/api/climatology/open-meteo", json=request).json() == {"result": "ok"}
+    monkeypatch.setattr(app.state.climatology, "query", lambda *_args: (_ for _ in ()).throw(ValueError("invalid")))
+    assert client.post("/api/climatology/open-meteo", json=request).status_code == 422
+    report = app.state.run_logger._path(run_id).read_text(encoding="utf-8")
+    assert "| climatology | Climatology query | 2 |" in report
+    assert "| Climatology query | Independent | Network / Local | climatology / Open-Meteo |" in report
+    assert "| Failed |" in report

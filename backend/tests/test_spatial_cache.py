@@ -135,6 +135,54 @@ def test_on_demand_cell_month_cache_fills_touched_cells_for_later_aoi_reuse(tmp_
     assert coverage.all()
 
 
+@pytest.mark.parametrize("product", ["vegetation", "water"])
+def test_no_imagery_retries_only_recent_completed_months(tmp_path, product):
+    from terrapulse.run_logging import collect_timings
+    S = make_settings(tmp_path)
+    grid = build_grid(S)
+    db = DB(S.db_path)
+    calls = []
+
+    def discover(_bbox, start, _end):
+        calls.append(start.strftime("%Y-%m"))
+        return [], []
+
+    cache = CellRasterStore(S, db, grid, discover_fn=discover, product=product)
+    lon, lat = S.region.center_lonlat
+    geometry = mapping(box(lon - .0003, lat - .0003, lon + .0003, lat + .0003))
+    labels = ["2020-09", "2020-10", "2020-11", "2020-12"]
+    today = dt.date(2021, 1, 15)
+    timings = []
+    with collect_timings(timings.append):
+        assert set(cache.ensure_request(geometry, labels, today=today).values()) == {"no_imagery"}
+    assert len(timings) == len(cache.request_cells(geometry)) * len(labels)
+    assert all(item["process"] == "Cache write" and item["status"] == "Completed" for item in timings)
+    calls.clear()
+    with db.tx() as connection:
+        connection.execute("DELETE FROM cell_products WHERE month = ?", ("2020-12",))
+
+    assert set(cache.ensure_request(geometry, labels, today=today).values()) == {"no_imagery"}
+    assert calls == ["2020-10", "2020-11", "2020-12"]
+
+    calls.clear()
+    cache.ensure_request(geometry, ["2020-08"], today=today)
+    assert calls == ["2020-08"]
+
+    scene = SimpleNamespace(
+        id="new-scene", datetime=dt.datetime(2020, 10, 10),
+        red="B4", nir="B8", scl="SCL", baseline="test",
+    )
+    cache.discover = lambda *_args: ([scene], [])
+    cache.read_month = lambda _scenes, subgrid, *_args: (
+        {name: np.ones((subgrid.height, subgrid.width), dtype=dtype)
+         for name, (dtype, _fill) in cache.vars.items()},
+        [{"id": scene.id, "status": "ok"}],
+    )
+    assert cache.ensure_request(geometry, ["2020-10"], today=today) == {"2020-10": "valid"}
+    cache.discover = lambda *_args: pytest.fail("valid cached imagery must not be rechecked")
+    assert cache.ensure_request(geometry, ["2020-10"], today=today) == {"2020-10": "valid"}
+
+
 def test_sparse_api_accepts_a_request_outside_the_legacy_region_without_prefetch(tmp_path):
     S = make_settings(tmp_path)
     app = create_app(S)
@@ -165,13 +213,20 @@ def test_coverage_api_reports_distinct_available_years_per_cell(tmp_path):
                                  ("2021-06", "partial", 100), ("2022-01", "no_imagery", 0)):
         db.put_cell_product(S.grid.version, cell_id, month, S.store_hash, status,
                             "unused.zarr", 1000, valid, [], [], 0.1)
+    db.put_cell_product(S.grid.version, cell_id, "2020-03", "water-hash", "valid",
+                        "unused.zarr", 1000, 500, [], [], 0.1, product="water")
     response = TestClient(app).get("/api/coverage", params={"west": 79.99, "south": 19.99,
                                "east": 80.01, "north": 20.01})
     assert response.status_code == 200, response.text
     feature = next(item for item in response.json()["features"] if item["properties"]["cell_id"] == cell_id)
-    assert feature["properties"]["year_count"] == 2
+    # Vegetation has 2 years, water has 1, and land cover has none:
+    # the average across all three cached data types is 1.0.
+    assert feature["properties"]["year_count"] == 1.0
+    assert feature["properties"]["vegetation_years"] == [2020, 2021]
+    assert feature["properties"]["water_years"] == [2020]
+    assert feature["properties"]["lulc_years"] == []
     assert feature["properties"]["years"] == [2020, 2021]
-    assert feature["properties"]["months"] == 3
+    assert feature["properties"]["months"] == 4
 
 
 def test_coverage_api_aggregates_at_wide_zoom_instead_of_hiding_data(tmp_path):

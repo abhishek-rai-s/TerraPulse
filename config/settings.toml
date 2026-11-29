@@ -10,6 +10,17 @@ data_dir = "data"                 # relative to the project folder, or an absolu
 [cache]
 mode = "sparse"                   # cache only requested 1 km cells and months; never bootstrap all India
 
+[benchmark]
+# Manual benchmark AOI: never select an alternative location automatically.
+center_lat = 26.4931
+center_lon = 75.5736
+area_km2 = 10.0
+crs = "AUTO_UTM"
+start_year = 2017
+end_year = 2026
+new_dates_start_year = 2020
+new_dates_end_year = 2026
+
 [region]                          # Analysis and map extent
 boundary_file = "data/Shapefiles/INDIA_STATES.gpkg" # supported-area outline (bundled source; GeoPackage is EPSG:4326)
 center_lonlat = [75.30661345379696, 27.156714671842376]     # lon, lat

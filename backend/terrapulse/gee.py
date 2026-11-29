@@ -2,18 +2,23 @@
 from __future__ import annotations
 
 import datetime as dt
+import io
 import json
 import os
+import sys
 import tempfile
 import threading
 import urllib.request
 import zipfile
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import numpy as np
 import rasterio
 from pyproj import CRS
 
 from .core import NODATA_I16
+from .run_logging import timed_operation
 from .water import (
     COUNT_NODATA,
     PROBABILITY_NODATA,
@@ -28,6 +33,46 @@ class GEEError(RuntimeError):
 
 _lock = threading.Lock()
 _initialized_project = None
+_profile_sink = ContextVar("gee_profile_sink", default=None)
+
+
+@contextmanager
+def collect_profiles(sink):
+    token = _profile_sink.set(sink)
+    try:
+        yield
+    finally:
+        _profile_sink.reset(token)
+
+
+def _profile_call(ee, operation, call):
+    sink = _profile_sink.get()
+    if sink is None:
+        return call()
+    output = io.StringIO()
+    try:
+        profiler = ee.profilePrinting(destination=output)
+        profiler.__enter__()
+    except (AttributeError, ee.EEException, OSError) as exc:
+        sink({"operation": operation, "profile": "", "error": str(exc)})
+        return call()
+    try:
+        result = call()
+    except BaseException:
+        try:
+            profiler.__exit__(*sys.exc_info())
+        except (ee.EEException, OSError) as exc:
+            sink({"operation": operation, "profile": output.getvalue(), "error": str(exc)})
+        else:
+            sink({"operation": operation, "profile": output.getvalue(), "error": "Earth Engine request failed."})
+        raise
+    try:
+        profiler.__exit__(None, None, None)
+    except (ee.EEException, OSError) as exc:
+        sink({"operation": operation, "profile": output.getvalue(), "error": str(exc)})
+    else:
+        sink({"operation": operation, "profile": output.getvalue(), "error": None})
+    return result
 
 
 def _ee(S):
@@ -54,6 +99,11 @@ def _ee(S):
                 raise GEEError(f"Could not initialize Earth Engine for project '{project}': {exc}") from exc
     import ee
     return ee
+
+
+def initialize_earth_engine(S):
+    """Initialize Earth Engine through the provider's existing credential path."""
+    return _ee(S)
 
 
 class GEEScene:
@@ -83,8 +133,8 @@ def discover_gee(S, bbox, start: dt.date, end: dt.date):
             .filterDate(start.isoformat(), (end + dt.timedelta(days=1)).isoformat())
             .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", float(S.data_source.max_cloud_percent)))
             .sort("system:time_start"))
-        ids = collection.aggregate_array("system:index").getInfo()
-        acquired_times = collection.aggregate_array("system:time_start").getInfo()
+        ids = _profile_call(ee, f"{start:%Y-%m} scene IDs", collection.aggregate_array("system:index").getInfo)
+        acquired_times = _profile_call(ee, f"{start:%Y-%m} acquisition times", collection.aggregate_array("system:time_start").getInfo)
         if len(ids) != len(acquired_times):
             raise GEEError("Earth Engine returned mismatched scene IDs and acquisition times")
         scenes = []
@@ -209,19 +259,20 @@ def read_month_gee(S, scenes, grid, valid_classes, retries=0):
             "dimensions": [grid.width, grid.height],
             "format": "GEO_TIFF",
         }
-        url = image.getDownloadURL(params)
-        last_error = None
-        for attempt in range(max(1, int(retries) + 1)):
-            try:
-                with urllib.request.urlopen(url, timeout=120) as response:
-                    payload = response.read()
-                break
-            except Exception as exc:
-                last_error = exc
-                if attempt + 1 >= max(1, int(retries) + 1):
-                    raise
-        if last_error and not payload:
-            raise last_error
+        url = _profile_call(ee, f"{month} raster URL creation", lambda: image.getDownloadURL(params))
+        with timed_operation("Raster download", "Network"):
+            last_error = None
+            for attempt in range(max(1, int(retries) + 1)):
+                try:
+                    with urllib.request.urlopen(url, timeout=120) as response:
+                        payload = response.read()
+                    break
+                except Exception as exc:
+                    last_error = exc
+                    if attempt + 1 >= max(1, int(retries) + 1):
+                        raise
+            if last_error and not payload:
+                raise last_error
         if payload[:2] == b"PK":
             import io
             with zipfile.ZipFile(io.BytesIO(payload)) as archive:
@@ -278,8 +329,8 @@ def discover_dynamic_world(S, bbox, start: dt.date, end: dt.date):
             .filterDate(start.isoformat(), (end + dt.timedelta(days=1)).isoformat())
             .sort("system:time_start")
             .sort("system:id"))
-        asset_ids = collection.aggregate_array("system:id").getInfo()
-        acquired_times = collection.aggregate_array("system:time_start").getInfo()
+        asset_ids = _profile_call(ee, f"{start:%Y-%m} scene IDs", collection.aggregate_array("system:id").getInfo)
+        acquired_times = _profile_call(ee, f"{start:%Y-%m} acquisition times", collection.aggregate_array("system:time_start").getInfo)
         if len(asset_ids) != len(acquired_times):
             raise GEEError("Earth Engine returned mismatched Dynamic World IDs and acquisition times")
         scenes = [
@@ -395,20 +446,21 @@ def read_month_dynamic_world(S, scenes, grid, retries=0):
             "dimensions": [grid.width, grid.height],
             "format": "GEO_TIFF",
         }
-        url = image.getDownloadURL(params)
-        payload = None
-        last_error = None
-        for attempt in range(max(1, int(retries) + 1)):
-            try:
-                with urllib.request.urlopen(url, timeout=120) as response:
-                    payload = response.read()
-                break
-            except Exception as exc:
-                last_error = exc
-                if attempt + 1 >= max(1, int(retries) + 1):
-                    raise
-        if payload is None:
-            raise last_error or GEEError("Earth Engine returned no Dynamic World raster")
+        url = _profile_call(ee, f"{month} raster URL creation", lambda: image.getDownloadURL(params))
+        with timed_operation("Raster download", "Network"):
+            payload = None
+            last_error = None
+            for attempt in range(max(1, int(retries) + 1)):
+                try:
+                    with urllib.request.urlopen(url, timeout=120) as response:
+                        payload = response.read()
+                    break
+                except Exception as exc:
+                    last_error = exc
+                    if attempt + 1 >= max(1, int(retries) + 1):
+                        raise
+            if payload is None:
+                raise last_error or GEEError("Earth Engine returned no Dynamic World raster")
         if payload[:2] == b"PK":
             import io
             with zipfile.ZipFile(io.BytesIO(payload)) as archive:

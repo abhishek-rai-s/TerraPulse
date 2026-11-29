@@ -14,15 +14,43 @@ export async function searchPlaces<T = any>(query: string): Promise<T> {
 export async function post<T = any>(path: string, body?: unknown): Promise<T> {
   return (await parse(await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) }))).json();
 }
-export async function analyzeClimate<T = any>(body: { geometry: unknown; start_date: string; end_date: string }): Promise<T> {
+export async function analyzeClimate<T = any>(body: { geometry: unknown; start_date: string; end_date: string; run_id?: string }): Promise<T> {
   const precipitation = CLIMATE_PARAMETERS.find(parameter => parameter.id === "precipitation");
   return post<T>(precipitation?.endpoint ?? "/api/climatology/open-meteo", body);
 }
 export async function upload<T = any>(path: string, file: File): Promise<T> {
   const f = new FormData(); f.append("file", file); return (await parse(await fetch(path, { method: "POST", body: f }))).json();
 }
-export async function preview(id: string, layer: string) {
-  const r = await parse(await fetch(`/api/analyses/${id}/preview?layer=${encodeURIComponent(layer)}`)); const blob = await r.blob();
+async function imagePreview(path: string, options?: RequestInit) {
+  const r = await parse(await fetch(path, options)); const blob = await r.blob();
   return { url: URL.createObjectURL(blob), bounds: JSON.parse(r.headers.get("X-Bounds")!) as [[number, number], [number, number]], legend: JSON.parse(r.headers.get("X-Legend")!) };
+}
+export async function preview(id: string, layer: string) {
+  return imagePreview(`/api/analyses/${id}/preview?layer=${encodeURIComponent(layer)}`);
+}
+export async function terrainPreview(id: string, layer: string) {
+  return imagePreview(`/api/terrain/analyses/${id}/preview?layer=${encodeURIComponent(layer)}`, { cache: "no-store" });
+}
+export async function areaProfilePreview(id: string, year: number, classCode: number | null = null) {
+  const params = new URLSearchParams({ year: String(year) });
+  if (classCode != null) params.set("class_code", String(classCode));
+  return imagePreview(`/api/area-profiles/${id}/preview?${params}`);
+}
+
+export async function downloadBundle(body: unknown, onProgress?: (received: number, total: number) => void): Promise<Blob> {
+  const response = await parse(await fetch("/api/downloads", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }));
+  const total = Number(response.headers.get("Content-Length") ?? 0);
+  if (!response.body || !onProgress) return response.blob();
+  const reader = response.body.getReader(); const chunks: Uint8Array[] = []; let received = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value); received += value.length; onProgress(received, total);
+  }
+  return new Blob(chunks as BlobPart[], { type: "application/zip" });
+}
+
+export function vectorAreaProfile(id: string, dataset: "soil" | "aquifer", view: "principal" | "major" = "principal") {
+  return get<any>(`/api/area-profiles/${id}/vector-profile/${dataset}?view=${view}`);
 }
 

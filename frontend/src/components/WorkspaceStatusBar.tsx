@@ -1,7 +1,23 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { get, ApiError } from "../api";
+import { formatMeasurement } from "../lib/format";
 
-type Dataset = { id: string; name: string; latest_data: string | null };
+type Dataset = {
+  id: string;
+  name: string;
+  url?: string;
+  used_for?: string;
+  category?: "static" | "near_realtime";
+  latest_data: string | null;
+  latest_data_label?: string;
+  source?: {
+    label?: string;
+    url?: string;
+    resolution_m?: number;
+    version_note?: string;
+  };
+};
 export type MapViewSummary = { widthKm: number; heightKm: number; lat: number; lon: number };
 
 const dateFormat = new Intl.DateTimeFormat("en-US", { year: "numeric", month: "short", day: "numeric", timeZone: "UTC" });
@@ -24,18 +40,11 @@ export default function WorkspaceStatusBar({ lastUpdated, view, downloadSummary,
 
   useEffect(() => {
     if (!open) return;
-    const closeOnOutsideClick = (event: PointerEvent) => {
-      if (!control.current?.contains(event.target as Node)) setOpen(false);
-    };
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key === "Escape") setOpen(false);
     };
-    document.addEventListener("pointerdown", closeOnOutsideClick);
     document.addEventListener("keydown", closeOnEscape);
-    return () => {
-      document.removeEventListener("pointerdown", closeOnOutsideClick);
-      document.removeEventListener("keydown", closeOnEscape);
-    };
+    return () => document.removeEventListener("keydown", closeOnEscape);
   }, [open]);
 
   return <footer className="workspace-statusbar" aria-label="Workspace status">
@@ -72,21 +81,41 @@ export default function WorkspaceStatusBar({ lastUpdated, view, downloadSummary,
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 4.5-9 4.5-9-4.5L12 3Z" /><path d="m3 12 9 4.5 9-4.5M3 16.5 12 21l9-4.5" /></svg>
         Datasets{datasets ? ` (${datasets.length})` : ""}
       </button>
-      {open && <section className="dataset-popover" role="dialog" aria-label="Datasets and latest data">
+      {open && createPortal(<>
+        <div className="chart-window-backdrop" onClick={() => setOpen(false)} />
+        <section className="dataset-popover dataset-window" role="dialog" aria-modal="true" aria-label="Datasets and latest data">
         <div className="dataset-popover-heading">
           <h3>Datasets</h3>
           <button className="dataset-close" type="button" aria-label="Close datasets" onClick={() => setOpen(false)}>×</button>
         </div>
         {error ? <p className="dataset-error" role="alert">{error}</p> : datasets === null ? <p className="dataset-message" role="status">Loading dataset metadata…</p> :
-          <div className="dataset-table-scroll"><table><thead><tr><th>Dataset</th><th>Latest data</th></tr></thead>
-            <tbody>{datasets.map(dataset => <tr key={dataset.id}><td>{dataset.name}</td><td>{dataset.latest_data ? dateFormat.format(new Date(`${dataset.latest_data}T00:00:00Z`)) : "Unknown"}</td></tr>)}
-            {datasets.length === 0 && <tr><td colSpan={2}>No datasets configured</td></tr>}</tbody>
+          <div className="dataset-table-scroll"><table><thead><tr><th>Dataset</th><th>Data used for</th><th>Latest data</th></tr></thead>
+            <tbody>{(["static", "near_realtime"] as const).map(group => {
+              const rows = datasets.filter(dataset => (dataset.category ?? "static") === group);
+              if (!rows.length) return null;
+              return <Fragment key={group}>
+                <tr className="dataset-group"><th colSpan={3} scope="colgroup">{group === "static" ? "Static data" : "Near-real-time data"}</th></tr>
+                {rows.map(dataset => {
+                  const sourceDetails = dataset.source
+                    ? [dataset.source.label, dataset.source.url,
+                      dataset.source.resolution_m ? `${dataset.source.resolution_m} m resolution` : null,
+                      dataset.source.version_note].filter(Boolean).join(" · ")
+                    : undefined;
+                  const link = dataset.url ?? dataset.source?.url;
+                  return <tr key={dataset.id}>
+                    <td title={sourceDetails}>{link ? <a href={link} target="_blank" rel="noopener noreferrer">{dataset.name}</a> : dataset.name}</td>
+                    <td>{dataset.used_for ?? "—"}</td>
+                    <td>{dataset.latest_data ? dateFormat.format(new Date(`${dataset.latest_data}T00:00:00Z`)) : dataset.latest_data_label ?? "Unknown"}</td></tr>;
+                })}
+              </Fragment>;
+            })}
+            {datasets.length === 0 && <tr><td colSpan={3}>No datasets configured</td></tr>}</tbody>
           </table></div>}
-      </section>}
+      </section></>, document.body)}
     </div>
     <div className="statusbar-view" aria-label="Current map view">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s7-6.2 7-12a7 7 0 1 0-14 0c0 5.8 7 12 7 12Z" /><circle cx="12" cy="9" r="2.5" /></svg>
-      {view ? <span>Current view: {view.widthKm.toFixed(0)} × {view.heightKm.toFixed(0)} km <i /> {coordinate(view.lat, "N", "S")}, {coordinate(view.lon, "E", "W")}</span> : <span>Current view: Loading…</span>}
+      {view ? <span>Current view: {formatMeasurement(view.widthKm, 0)} × {formatMeasurement(view.heightKm, 0)} km <i /> {coordinate(view.lat, "N", "S")}, {coordinate(view.lon, "E", "W")}</span> : <span>Current view: Loading…</span>}
     </div>
   </footer>;
 }
