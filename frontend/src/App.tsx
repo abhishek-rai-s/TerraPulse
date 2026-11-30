@@ -121,6 +121,12 @@ export default function App() {
   const [areaProfileOverlay, setAreaProfileOverlay] = useState<Overlay | null>(null);
   const [areaProfileLegend, setAreaProfileLegend] = useState<any>(null);
   const [areaProfileVisible, setAreaProfileVisible] = useState(false);
+  const [groundwaterMapData, setGroundwaterMapData] = useState<any>(null);
+  const [groundwaterMapVisible, setGroundwaterMapVisible] = useState(false);
+  const [groundwaterStationsVisible, setGroundwaterStationsVisible] = useState(false);
+  const onGroundwaterMapDataChange = useCallback((value: any) => {
+    setGroundwaterMapData((current: any) => value ? { ...current, ...value } : null);
+  }, []);
   const [areaProfileError, setAreaProfileError] = useState("");
   const areaProfileIdentifyRequest = useRef(0);
   const [analysisBatch, setAnalysisBatch] = useState<AnalysisBatch | null>(null);
@@ -502,6 +508,10 @@ export default function App() {
   useEffect(() => () => {
     if (areaProfileOverlay?.url) URL.revokeObjectURL(areaProfileOverlay.url);
   }, [areaProfileOverlay?.url]);
+  useEffect(() => () => {
+    if (groundwaterMapData?.url) URL.revokeObjectURL(groundwaterMapData.url);
+  }, [groundwaterMapData?.url]);
+  useEffect(() => { setGroundwaterMapData(null); setGroundwaterMapVisible(false); setGroundwaterStationsVisible(false); }, [geom]);
   useEffect(() => () => { areaProfileIdentifyRequest.current++; },
     [areaProfileAnalysis?.id, areaProfileYear, mapDisplayMode, compareLeftPeriod, compareRightPeriod]);
   const identifyAreaProfilePoint = useCallback(async (point: { lat: number; lng: number }) => {
@@ -1142,6 +1152,14 @@ export default function App() {
                 {areaProfileVisible && (areaProfileOverlay || compareOverlays?.area_profile) && <span className="muted" role="status" style={{ fontSize: 11 }}>Click inside the map to identify a land-cover class.</span>}
                 {areaProfileError && <span className="err" role="alert">{areaProfileError}</span>}
               </div>}
+              {groundwaterMapData && <div className="map-product-legend">
+                <MapLayerLegend name={`Annual Groundwater · ${groundwaterMapData.year}`} legend={groundwaterMapData.legend}
+                  visible={groundwaterMapVisible} onChange={() => setGroundwaterMapVisible(value => !value)} />
+              </div>}
+              {!!groundwaterMapData?.stations?.length && <div className="map-product-legend">
+                <label className="map-layer-toggle"><input type="checkbox" checked={groundwaterStationsVisible}
+                  onChange={() => setGroundwaterStationsVisible(value => !value)} /><span>Groundwater Stations ({groundwaterMapData.stations.length})</span></label>
+              </div>}
               {terrainAnalysis?.status === "completed" && <>
                 {terrainOverlays.filter(layer => layer.id === "elevation_m" || layer.id === "slope_degrees").map(layer => <div className="map-product-legend" key={layer.id}>
                   <MapLayerLegend name={layer.label} legend={layer.legend}
@@ -1189,6 +1207,8 @@ export default function App() {
               vegetationOverlay={mapDisplayMode === "timeline" && vegetationVisible && vegetationOverlay ? { ...vegetationOverlay, opacity } : null}
               waterOverlay={mapDisplayMode === "timeline" && waterVisible && waterOverlay ? { ...waterOverlay, opacity } : null}
               areaProfileOverlay={mapDisplayMode === "timeline" && areaProfileVisible && areaProfileOverlay ? { ...areaProfileOverlay, opacity } : null}
+              groundwaterOverlay={mapDisplayMode === "timeline" && groundwaterMapVisible && groundwaterMapData?.url ? {url:groundwaterMapData.url,bounds:groundwaterMapData.bounds,opacity} : null}
+              groundwaterStations={mapDisplayMode === "timeline" && groundwaterStationsVisible ? groundwaterMapData?.stations ?? null : null}
               onAreaProfileClick={identifyAreaProfilePoint}
               terrainOverlays={terrainOverlays.map(layer => ({
                 ...layer,
@@ -1259,6 +1279,7 @@ export default function App() {
             wetnessLegend={terrainOverlayAnalysisId === terrainAnalysis?.id
               ? terrainOverlays.find(layer => layer.id === "twi_class")?.legend : null}
             onTerrainAnalysisChange={setTerrainAnalysis} onTerrainThresholdsChanged={() => setTerrainRefresh(value => value + 1)}
+            onGroundwaterMapDataChange={onGroundwaterMapDataChange}
             activeProduct={analysisProduct} onProductChange={setAnalysisProduct}
             geometry={climateSelection?.geometry ?? geom} startYear={climateSelection?.startYear ?? y0} endYear={climateSelection?.endYear ?? y1}
             runId={analysisBatch?.run_id ?? undefined} />

@@ -15,6 +15,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from . import __version__
 from . import aoi_io
+from .groundwater import GroundwaterService
 from .boundary_tiles import BoundaryTilesNotBuiltError, active_manifest, archive_path
 from .climatology import OpenMeteoClimateService, OpenMeteoService, SOIL_MOISTURE_VARIABLES
 from .climate_config import OpenMeteoConfig
@@ -99,6 +100,16 @@ class ClimateIn(BaseModel):
     end_date: str
     selected_month: str | None = None
     run_id: str | None = Field(default=None, pattern=r"^RUN_\d{8}_\d{3,}$")
+class GroundwaterIn(BaseModel):
+    geometry: dict
+    start_year: int = Field(ge=2017, le=2100)
+    end_year: int = Field(ge=2017, le=2100)
+class GroundwaterQueryIn(BaseModel):
+    geometry: dict
+class GroundwaterMapIn(BaseModel):
+    geometry: dict
+    year: int = Field(ge=2017, le=2100)
+    unit: str = Field(pattern="^(mbgl|amsl)$")
 
 class DownloadIn(BaseModel):
     items: dict[str, list[str]]
@@ -142,6 +153,9 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
     if public_mode_enabled():
         app.add_middleware(PublicAccessMiddleware)
     app.state.S, app.state.db, app.state.svc, app.state.climatology = S, db, svc, climatology
+    groundwater = GroundwaterService(S.db_path, S.root / "data" / "Shapefiles" / "INDIA_DISTRICTS.gpkg",
+                                    S.root / "config" / "wris_administrative_mapping.json", S.data_dir, grid)
+    app.state.groundwater = groundwater
     app.state.run_logger = run_logger
     latest_lulc_status = {"checked": None, "year": None, "error": None}
 
@@ -607,6 +621,41 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
     @app.post("/api/water/analyses", status_code=202)
     def create_water_analysis(body: AnalysisIn):
         return submit_analysis(body, "water")
+
+    @app.post("/api/groundwater/refresh")
+    def refresh_groundwater(body: GroundwaterIn):
+        if body.start_year > body.end_year:
+            err(422, "invalid_request", "The start year is after the end year")
+        try:
+            geometry, _, _ = normalize_aoi(body.geometry)
+            result = groundwater.refresh(geometry, body.start_year, body.end_year)
+            result["elevation_sampling"] = groundwater.sample_dem(geometry)
+            return result | {"result": groundwater.result(geometry)}
+        except Exception as exc:
+            log.exception("Groundwater refresh failed")
+            err(502, "groundwater_unavailable", f"Groundwater data could not be refreshed: {exc}")
+
+    @app.post("/api/groundwater/query")
+    def query_groundwater(body: GroundwaterQueryIn):
+        try:
+            geometry, _, _ = normalize_aoi(body.geometry)
+            return groundwater.result(geometry)
+        except Exception as exc:
+            err(422, "invalid_request", str(exc))
+
+    @app.post("/api/groundwater/annual-map")
+    def groundwater_annual_map(body: GroundwaterMapIn):
+        try:
+            geometry, _, _ = normalize_aoi(body.geometry)
+            png, metadata = groundwater.annual_map(geometry, body.year, body.unit)
+            return Response(png, media_type="image/png", headers={
+                "X-Bounds": json.dumps(metadata["bounds"]),
+                "X-Legend": json.dumps(metadata["legend"]),
+                "Cache-Control": "private, max-age=300",
+            })
+        except Exception as exc:
+            log.exception("Could not create annual groundwater map")
+            err(422, "groundwater_map_unavailable", str(exc))
 
     @app.post("/api/area-profiles", status_code=202)
     def create_area_profile(body: AnalysisIn):

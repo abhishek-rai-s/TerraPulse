@@ -2010,3 +2010,19 @@
   height: auto;
   min-height: 32px;
 }
+.groundwater-results { display: grid; gap: 12px; }
+.groundwater-controls { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding: 9px 11px; border: 1px solid #dfe6e0; border-radius: 8px; background: #f8faf8; }
+.groundwater-controls label { display: inline-flex; align-items: center; gap: 7px; color: #506057; font-size: 12px; }
+.groundwater-controls select { padding: 5px 8px; border: 1px solid #cfd8d2; border-radius: 5px; background: white; color: #27372f; }
+.groundwater-controls .segmented { display: inline-flex; padding: 3px; border: 1px solid #d5ded8; border-radius: 7px; background: white; }
+.groundwater-controls .segmented button { border: 0; border-radius: 5px; padding: 6px 10px; background: transparent; color: #506057; cursor: pointer; }
+.groundwater-controls .segmented button.selected { background: #245c45; color: white; }
+.groundwater-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.groundwater-stations { max-height: 270px; overflow: auto; border: 1px solid #e2e8e3; border-radius: 6px; }
+.groundwater-station-row { display: grid; grid-template-columns: 1.5fr 1.2fr .7fr .8fr .7fr; gap: 8px; padding: 7px 9px; border-bottom: 1px solid #edf0ed; font-size: 11px; }
+.groundwater-station-row.header { position: sticky; top: 0; background: #f2f6f2; color: #506057; font-weight: 600; }
+.groundwater-map-tooltip { line-height: 1.45; min-width: 150px; }
+.groundwater-map-tooltip strong { display: block; margin-bottom: 3px; }
+.groundwater-results .notice { padding: 9px 11px; border-left: 3px solid #d1a546; background: #fbf8ef; color: #62532d; font-size: 12px; }
+.chart-window.is-expanded .groundwater-chart { height: min(55vh, 500px) !important; }
+@media (max-width: 600px) { .groundwater-kpis { grid-template-columns: 1fr; } .groundwater-station-row { grid-template-columns: 1fr 1fr; } }
