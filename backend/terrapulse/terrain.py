@@ -191,7 +191,7 @@ def derive_terrain_products(
             "twi_thresholds": twi_thresholds,
             "slope_classes": class_area_statistics(
                 slope_classified, grid.aoi_mask, row_area,
-                ["0-2°", "2-5°", "5-10°", "10-20°", ">20°"],
+                ["0-1%", "1-3%", "3-8%", "8-15%", "15-30%", ">30%"],
             ),
             "twi_classes": class_area_statistics(twi_classified, grid.aoi_mask, row_area, labels),
             "valid_aoi_pixels": int((valid & grid.aoi_mask).sum()),
@@ -203,14 +203,9 @@ def derive_terrain_products(
     }
 
 
-def process_terrain_aoi(geometry, national_grid, data_dir, progress=lambda *_args: None) -> dict:
-    """Fetch cached GEM-15 cell windows and calculate products for a WGS84 AOI."""
+def fetch_terrain_windows(geometry, national_grid, data_dir, progress=lambda *_args: None):
+    """Fetch the same GEM-15 AOI and context windows used for terrain analysis."""
     from .terrain_source import (
-        GEM15_ATTRIBUTION,
-        GEM15_DATASET,
-        GEM15_LICENSE,
-        GEM15_VERSION,
-        GEM15_VERTICAL_DATUM,
         Gem15Catalog,
         TerrainCellStore,
     )
@@ -286,7 +281,14 @@ def process_terrain_aoi(geometry, national_grid, data_dir, progress=lambda *_arg
                 windows.append(store.read_cell(source_item, cell_id))
     if not windows:
         raise ValueError("GEM-15 source windows do not intersect the terrain processing grid")
+    return grid, windows, items
 
+
+def process_terrain_aoi(geometry, national_grid, data_dir, progress=lambda *_args: None) -> dict:
+    """Fetch cached GEM-15 cell windows and calculate products for a WGS84 AOI."""
+    from .terrain_source import GEM15_ATTRIBUTION, GEM15_DATASET, GEM15_LICENSE, GEM15_VERSION, GEM15_VERTICAL_DATUM
+
+    grid, windows, items = fetch_terrain_windows(geometry, national_grid, data_dir, progress)
     elevation, valid = assemble_dtm(windows, grid)
     products = derive_terrain_products(elevation, valid, grid)
     geographic_transform = Transformer.from_crs(grid.crs, 4326, always_xy=True)

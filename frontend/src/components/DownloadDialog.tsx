@@ -1,16 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
 import { ApiError, downloadBundle, get, post } from "../api";
 
-type Format = "csv" | "raster";
-type DatasetId = "lulc" | "soil" | "aquifer" | "climatology" | "vegetation" | "water";
+type Format = "csv" | "raster" | "shapefile";
+type DatasetId = "lulc" | "soil" | "aquifer" | "climatology" | "vegetation" | "water" | "groundwater";
 
 const DATASETS: { id: DatasetId; label: string; detail: string; formats: Format[] }[] = [
   { id: "lulc", label: "Land cover (LULC)", detail: "Class area, change and transitions · yearly class rasters", formats: ["csv", "raster"] },
-  { id: "soil", label: "Soil texture", detail: "Area by texture class · classified raster", formats: ["csv", "raster"] },
-  { id: "aquifer", label: "Aquifer", detail: "Area by principal and major aquifer · classified raster", formats: ["csv", "raster"] },
+  { id: "soil", label: "Soil texture", detail: "Area by texture class · classified polygons", formats: ["csv", "shapefile"] },
+  { id: "aquifer", label: "Aquifer", detail: "Area by principal and major aquifer · classified polygons", formats: ["csv", "shapefile"] },
   { id: "climatology", label: "Climatology", detail: "Rainfall, temperature and soil moisture tables", formats: ["csv"] },
   { id: "vegetation", label: "Vegetation", detail: "Monthly, seasonal and annual tables · vegetation rasters", formats: ["csv", "raster"] },
   { id: "water", label: "Water", detail: "Monthly, seasonal and annual tables · water rasters", formats: ["csv", "raster"] },
+  { id: "groundwater", label: "Groundwater", detail: "Monthly levels and station directory · station points", formats: ["csv", "shapefile"] },
 ];
 
 type Selection = Partial<Record<DatasetId, Format[]>>;
@@ -20,6 +21,7 @@ export interface DownloadDialogProps {
   vegetation: any;
   water: any;
   areaProfile: any;
+  groundwaterAvailable?: boolean;
   geometry: unknown;
   startYear: number | "";
   endYear: number | "";
@@ -28,7 +30,7 @@ export interface DownloadDialogProps {
 
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
-export default function DownloadDialog({ onClose, vegetation, water, areaProfile, geometry, startYear, endYear, onAnalysisUpdate }: DownloadDialogProps) {
+export default function DownloadDialog({ onClose, vegetation, water, areaProfile, groundwaterAvailable = false, geometry, startYear, endYear, onAnalysisUpdate }: DownloadDialogProps) {
   const [selection, setSelection] = useState<Selection>({});
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<{ label: string; value: number | null } | null>(null);
@@ -42,8 +44,9 @@ export default function DownloadDialog({ onClose, vegetation, water, areaProfile
       climatology: geometry && startYear !== "" && endYear !== "" ? "" : "Draw an area and choose years first",
       vegetation: done(vegetation) ? "" : "Run the vegetation analysis first",
       water: done(water) ? "" : "Run the water analysis first",
+      groundwater: groundwaterAvailable && geometry ? "" : "Run the groundwater analysis first",
     };
-  }, [areaProfile, vegetation, water, geometry, startYear, endYear]);
+  }, [areaProfile, vegetation, water, groundwaterAvailable, geometry, startYear, endYear]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => { if (event.key === "Escape" && !busy) onClose(); };
@@ -111,14 +114,14 @@ export default function DownloadDialog({ onClose, vegetation, water, areaProfile
         <p className="muted">Choose what to include. Everything selected is delivered as one ZIP file for the current area.</p>
         <label className="download-select-all"><input type="checkbox" checked={allSelected} onChange={toggleAll} disabled={busy || !available.length} /> Select all available</label>
         <table className="download-table">
-          <thead><tr><th scope="col">Data</th><th scope="col">CSV</th><th scope="col">Raster</th></tr></thead>
+          <thead><tr><th scope="col">Data</th><th scope="col">CSV</th><th scope="col">Raster / Shapefile</th></tr></thead>
           <tbody>
             {DATASETS.map(item => (
               <tr key={item.id} className={unavailable[item.id] ? "is-disabled" : ""}>
                 <th scope="row">{item.label}<small>{unavailable[item.id] || item.detail}</small></th>
-                {(["csv", "raster"] as Format[]).map(format => (
+                {(["csv", item.formats.includes("shapefile") ? "shapefile" : "raster"] as Format[]).map(format => (
                   <td key={format}>{item.formats.includes(format)
-                    ? <input type="checkbox" aria-label={`${item.label} ${format === "csv" ? "CSV" : "raster"}`}
+                    ? <input type="checkbox" aria-label={`${item.label} ${format === "csv" ? "CSV" : format === "shapefile" ? "Shapefile" : "raster"}`}
                         checked={selection[item.id]?.includes(format) ?? false} disabled={busy || !!unavailable[item.id]} onChange={() => toggle(item.id, format)} />
                     : <span aria-hidden="true">–</span>}</td>
                 ))}

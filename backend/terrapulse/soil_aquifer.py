@@ -3,6 +3,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import pyogrio
+import pandas as pd
 from shapely import make_valid
 from shapely.geometry import mapping
 from shapely.ops import transform, unary_union
@@ -13,6 +14,8 @@ from pyproj import CRS, Transformer
 CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "soil_aquifer_classification.json"
 SQM_TO_KM2 = 1e-6
 SQM_TO_HECTARES = 1e-4
+PROFILE_VERSION = "soil-aquifer-major-v2"
+SOIL_TYPE_PROFILE_VERSION = "soil-type-aesr-v2"
 
 
 @lru_cache(maxsize=1)
@@ -20,7 +23,7 @@ def load_classification():
     return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=3)
 def load_source(dataset):
     config = load_classification()
     settings = config["source"][dataset]
@@ -30,7 +33,7 @@ def load_source(dataset):
     return frame, settings
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=3)
 def load_projected_source(dataset):
     frame, settings = load_source(dataset)
     analysis_crs = load_classification()["source"]["analysis_crs"]
@@ -255,6 +258,10 @@ def analyze_aquifer(aoi):
             subtype_groups.setdefault((principal_key, subtype_key), []).append(geometry)
 
     principal_ambiguous = _ambiguous_overlap(records, "Aquifer")
+    major_ambiguous = _ambiguous_overlap([
+        ({"class": (row.get("Aquifer"), row.get("Sub_Aquifer"))}, geometry)
+        for row, geometry in records
+    ], "class")
     principals = []
     for name, principal_config in config["aquifer"]["principals"].items():
         if name == "Unclassified":
@@ -274,16 +281,20 @@ def analyze_aquifer(aoi):
             subtype_union = _union(subtype_geometries)
             if subtype_union is None:
                 continue
+            if major_ambiguous is not None:
+                subtype_union = subtype_union.difference(major_ambiguous)
             subtype_sqm = subtype_union.area
+            if subtype_sqm <= 0:
+                continue
             base_source = next((
                 str(row["Sub_Aquifer"]).strip() for row, geometry in records
                 if str(row.get("Aquifer")).strip() == name
                 and str(row.get("Sub_Aquifer")).strip() == subtype
-            ), subtype)
+            ), subtype or "Subtype not specified")
             interpretation = next((
                 value for key, value in config["aquifer"]["major_interpretations"].items()
                 if key in base_source
-            ), "")
+            ), "") or principal_config["interpretation"]
             major.append({
                 "name": base_source,
                 "shade": "#60a5fa",
@@ -338,6 +349,10 @@ def analyze_aquifer(aoi):
             principal_ambiguous.area if principal_ambiguous is not None else 0.0,
             total_sqm,
         ) | {"color": "#a855f7", "name": "Ambiguous Overlap"},
+        "major_ambiguous_overlap": _area_stats(
+            major_ambiguous.area if major_ambiguous is not None else 0.0,
+            total_sqm,
+        ) | {"color": "#a855f7", "name": "Ambiguous Overlap"},
         "source": {
             "dataset": "INDIA_AQUIFER.gpkg",
             "crs": config["source"]["aquifer"]["crs"],
@@ -346,6 +361,55 @@ def analyze_aquifer(aoi):
             "major_field": "Sub_Aquifer",
             "repair_notes": repair_notes,
         },
+    }
+
+
+def analyze_soil_type(aoi):
+    aoi_projected, records, repair_notes = _projected_intersections(aoi, "ae_subregion")
+    total_sqm = aoi_projected.area
+    groups = {}
+    normalized = []
+    for row, geometry in records:
+        raw_name = row.get("soil_type")
+        name = None if pd.isna(raw_name) or not str(raw_name).strip() else str(raw_name).strip()
+        groups.setdefault(name, []).append(geometry)
+        normalized.append(({"name": name}, geometry))
+    ambiguous = _ambiguous_overlap(normalized, "name")
+    covered = _union([geometry for _, geometry in records])
+    config = load_classification()
+    colors = config["soil_types"]
+    categories = []
+    for name, geometries in groups.items():
+        if name is None:
+            continue
+        if name not in colors:
+            raise ValueError(f"No soil type colour configured for {name!r}")
+        merged = _union(geometries)
+        if merged is None:
+            continue
+        if ambiguous is not None:
+            merged = merged.difference(ambiguous)
+        if merged.is_empty or merged.area <= 0:
+            continue
+        categories.append((merged.area, {
+            "name": name,
+            "color": colors[name],
+            "interpretation": config["soil_type_interpretations"].get(name, ""),
+            **_area_stats(merged.area, total_sqm),
+        }))
+    categories.sort(key=lambda item: (-item[0], item[1]["name"]))
+    missing = _union(groups.get(None, []))
+    if missing is not None and ambiguous is not None:
+        missing = missing.difference(ambiguous)
+    return {
+        "categories": [category for _, category in categories],
+        "unmapped": _area_stats(max(total_sqm - (covered.area if covered is not None else 0), 0), total_sqm) | {"color": "#f3f4f6"},
+        "null_or_missing": _area_stats(missing.area if missing is not None else 0, total_sqm) | {"color": "#d1d5db"},
+        "ambiguous_overlap": _area_stats(ambiguous.area if ambiguous is not None else 0, total_sqm) | {"color": "#a855f7"},
+        "source": {"dataset": "INDIA_AESR.gpkg", "provider": "ICAR",
+                   "category_field": "soil_type",
+                   "analysis_crs": load_classification()["source"]["analysis_crs"],
+                   "repair_notes": repair_notes},
     }
 
 
@@ -366,10 +430,27 @@ def vector_profile(aoi, dataset, view="principal"):
                 major_names.setdefault(principal, set())
                 if subtype is not None:
                     major_names[principal].add(subtype)
+    intersections = []
     for row, geometry in repaired:
+        if not source_aoi.intersects(geometry):
+            continue
         intersection = source_aoi.intersection(geometry)
         if intersection.is_empty or intersection.area <= 0:
             continue
+        intersections.append((row, intersection))
+    label = "DN" if dataset == "soil" else "Aquifer"
+    if dataset == "aquifer" and view == "major":
+        overlap_records = [({"class": (row.get("Aquifer"), row.get("Sub_Aquifer"))}, geometry)
+                           for row, geometry in intersections]
+        ambiguous = _ambiguous_overlap(overlap_records, "class")
+    else:
+        ambiguous = _ambiguous_overlap(intersections, label)
+    covered = _union([geometry for _, geometry in intersections])
+    for row, intersection in intersections:
+        if ambiguous is not None:
+            intersection = intersection.difference(ambiguous)
+            if intersection.is_empty:
+                continue
         intersection = transform(to_wgs84, intersection)
         if intersection.is_empty:
             continue
@@ -390,6 +471,7 @@ def vector_profile(aoi, dataset, view="principal"):
                 principal, config["aquifer"]["null"])
             properties = {
                 "name": principal or config["aquifer"]["null"]["name"],
+                "principal_name": principal,
                 "color": principal_config.get("color", config["aquifer"]["null"]["color"]),
                 "major_name": subtype,
                 "major_color": principal_config.get("color", config["aquifer"]["null"]["color"]),
@@ -400,12 +482,18 @@ def vector_profile(aoi, dataset, view="principal"):
                 shade = _shade(principal_config["color"], shade_index, max(len(names), 1))
                 properties["major_color"] = shade
                 properties["color"] = shade
-                properties["name"] = subtype or principal
+                properties["name"] = subtype or "Subtype not specified"
         features.append({
             "type": "Feature",
             "properties": properties,
             "geometry": mapping(intersection),
         })
+    for geometry, category in (
+        (ambiguous, {"name": "Ambiguous Overlap", "color": "#a855f7"}),
+        (source_aoi.difference(covered) if covered is not None else source_aoi, config[dataset]["unmapped"]),
+    ):
+        if geometry is not None and not geometry.is_empty and geometry.area > 0:
+            features.append({"type": "Feature", "properties": dict(category), "geometry": mapping(transform(to_wgs84, geometry))})
     return {
         "type": "FeatureCollection",
         "features": features,

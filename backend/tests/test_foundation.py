@@ -129,6 +129,7 @@ def test_database_job_queue_is_durable_deduplicated_and_recovers(tmp_path):
     assert db.create_analysis("job-b", "hash", {"type": "Polygon"}, [0, 0, 1, 1], 2020, 2020, "signature") == "job-a"
     db.enqueue_job("job-a", "analysis")
     assert db.q("SELECT count(*) AS n FROM processing_jobs")[0]["n"] == 1
+    assert db.job("job-a")["stage"] == "vegetation"
     claimed = db.claim_job("worker-1")
     assert claimed["id"] == "job-a" and claimed["attempts"] == 1
     db.recover_abandoned_jobs()
@@ -137,12 +138,24 @@ def test_database_job_queue_is_durable_deduplicated_and_recovers(tmp_path):
     db.finish_job("job-a", True)
     assert db.job("job-a")["status"] == "completed" and db.get_analysis("job-a")["status"] == "completed"
 
-def test_runoff_migration_preserves_existing_jobs_and_accepts_automatic_threshold(tmp_path):
-    path = tmp_path / "old-runoff.sqlite"
+def test_job_stage_migration_preserves_existing_jobs(tmp_path):
+    path = tmp_path / "old-jobs.sqlite"
     with sqlite3.connect(path) as connection:
         for migration in MIGRATIONS[:-1]:
             connection.executescript(migration)
         connection.execute(f"PRAGMA user_version={len(MIGRATIONS) - 1}")
+        connection.execute("INSERT INTO analyses(id,hash,geometry,bbox,start_year,end_year,status,created,product) VALUES('a','h','{}','[]',2020,2020,'queued','now','water')")
+        connection.execute("INSERT INTO processing_jobs(id,kind,status,available_at,created,updated) VALUES('a','analysis','queued','now','now','now')")
+    db = DB(path)
+    assert db.job("a")["stage"] == "water"
+    assert db.list_jobs()[0]["stage"] == "water"
+
+def test_runoff_migration_preserves_existing_jobs_and_accepts_automatic_threshold(tmp_path):
+    path = tmp_path / "old-runoff.sqlite"
+    with sqlite3.connect(path) as connection:
+        for migration in MIGRATIONS[:8]:
+            connection.executescript(migration)
+        connection.execute("PRAGMA user_version=8")
         connection.execute("INSERT INTO analyses(id,hash,geometry,bbox,start_year,end_year,status,created) VALUES('a','h','{}','[]',0,0,'completed','now')")
         connection.execute("INSERT INTO processing_jobs(id,kind,status,available_at,created,updated) VALUES('old','runoff','queued','now','now','now')")
         connection.execute("INSERT INTO runoff_jobs VALUES('old','a',0.25)")

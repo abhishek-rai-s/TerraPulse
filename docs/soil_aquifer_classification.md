@@ -17,6 +17,27 @@ TerraPulse uses local WRIS-derived GeoPackages. The files are not downloaded or 
 
 Both profiles are integrated into the existing Site Profile / Soil Profile panel. Spatial calculations use `EPSG:7755` as the equal-area analysis CRS.
 
+Site Profile also reads `data/Shapefiles/INDIA_AESR.gpkg`, layer `INDIA_AESR`
+(`EPSG:4326`), supplied as the ICAR agro-ecological sub-regions of India. The source's
+`soil_type` labels are grouped across sub-regions, with areas calculated in `EPSG:7755`
+against the full AOI. Overlap between different soil types is excluded from both categories;
+ambiguous, missing and unmapped areas are reported separately. The soil-type chart and
+prominent-soil-type card use these regional classifications; they are not site-specific soil
+measurements. Sub-regions themselves are not displayed. Add a colour to
+`soil_types` in `backend/config/soil_aquifer_classification.json` if the source introduces
+a new soil-type label. Rerun Site Profile after updating the application; cached land-cover
+cells are reused.
+
+The four prominent-category cards have interpretation buttons. All interpretation text lives in
+`backend/config/soil_aquifer_classification.json`: `land_cover_interpretations` (keyed by TerraPulse
+land-cover class ID, 1–9), `soil_type_interpretations` (keyed by the exact source `soil_type` label),
+and the existing soil and aquifer interpretations. Empty soil-type entries show placeholder text.
+Rerun Site Profile after editing so cached summaries pick up the new text.
+
+After Site Profile completes, Soil texture and Major aquifers can be switched on in the map legend. Both maps are clipped to the AOI and are static across timeline years. The major-aquifer chart and map use the same shades for subtypes of each principal aquifer. Conflicting overlaps and unmapped areas are shown separately. Run Site Profile again to update older cached summaries to the current major-aquifer accounting; cached land-cover cells are reused.
+
+The download panel offers polygon shapefiles for soil and major aquifers, with WGS84 projection and UTF-8 encoding. Class attributes are included in the DBF.
+
 ## Soil texture hierarchy
 
 The source `DN` values are preserved:
@@ -55,11 +76,12 @@ The reconciliation invariants are:
 
 - `Total AOI Area = Mapped Area + Unmapped Area`
 - Soil categories, null/missing and source Data Not Available do not double-count overlap areas.
-- Major aquifer areas reconcile within their principal aquifer; conflicting overlap is flagged rather than assigned by source priority.
+- Major aquifer areas exclude both conflicting principal and conflicting subtype overlap; overlap is reported separately rather than assigned by source priority.
 
 ## Interpretation limits
 
 Soil and aquifer interpretations are general qualitative descriptions, not measurements of infiltration, hydraulic conductivity, yield, recharge, water quality or groundwater availability.
+When a major aquifer has no specific interpretation, its principal aquifer's general interpretation is shown instead.
 
 USDA and WRIS texture terminology are not identical. Sandy loam is grouped under WRIS Medium Texture, loamy clay is retained as supplied, and Rocky and Non-Soil is a combined WRIS category rather than a USDA/FAO texture class.
 

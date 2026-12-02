@@ -31,6 +31,258 @@ def run(w, geom, y0=2020, y1=2020):
     aid = r.json()["id"]; w["app"].state.svc.wait(aid) if aid in w["app"].state.svc.futures else None; return aid, c.get(f"/api/analyses/{aid}").json()
 
 
+@pytest.mark.parametrize("outcome", ["success", "partial", "failure"])
+def test_groundwater_refresh_records_after_parallel_batch_finishes(tmp_path, monkeypatch, outcome):
+    settings = make_settings(tmp_path)
+    app = create_app(settings, today=TODAY)
+    logger, groundwater = app.state.run_logger, app.state.groundwater
+    run_id = logger.create(region_geom(settings), 2020, 2020, {})
+    parent = logger.start_processing(run_id)
+
+    def refresh(*_args):
+        logger.finish_stage(run_id, parent)
+        logger.finish_run(run_id, "Completed")
+        if outcome == "failure":
+            raise RuntimeError("WRIS unavailable")
+        return {"districts": 2, "observations_updated": 7, "failed_requests": int(outcome == "partial")}
+
+    monkeypatch.setattr(groundwater, "refresh", refresh)
+    monkeypatch.setattr(groundwater, "sample_dem", lambda _geometry, _check: {"sampled": 3, "missing": 1})
+    monkeypatch.setattr(groundwater, "result", lambda _geometry: {"monthly": [], "stations": []})
+    response = TestClient(app).post("/api/groundwater/refresh", json={
+        "geometry": region_geom(settings), "start_year": 2020, "end_year": 2020, "run_id": run_id,
+    })
+    assert response.status_code == (502 if outcome == "failure" else 200)
+    report = logger._path(run_id).read_text(encoding="utf-8")
+    status = {"success": "Completed", "partial": "Completed with errors", "failure": "Failed"}[outcome]
+    assert f"| Groundwater | {status} | 1 |" in report
+    assert "Groundwater refresh" in report
+    if outcome == "failure":
+        assert "WRIS unavailable" in report
+    else:
+        assert "Observations processed | 7" in report
+        assert f"WRIS request groups failed | {int(outcome == 'partial')}" in report
+        assert "Station elevations sampled | 3" in report
+
+
+def test_groundwater_only_prepares_aoi_dem_without_terrain_processing(tmp_path, monkeypatch):
+    settings = make_settings(tmp_path)
+    app = create_app(settings, today=TODAY)
+    calls = []
+    monkeypatch.setattr("terrapulse.terrain.fetch_terrain_windows",
+                        lambda geometry, _grid, _data_dir, progress: calls.append(("aoi_dem", geometry.bounds)))
+    monkeypatch.setattr("terrapulse.terrain.process_terrain_aoi",
+                        lambda *_args: pytest.fail("terrain derivatives must not run"))
+    monkeypatch.setattr(app.state.groundwater, "refresh",
+                        lambda *_args: calls.append(("refresh",)) or {"districts": 0, "observations_updated": 0, "failed_requests": 0})
+    monkeypatch.setattr(app.state.groundwater, "sample_dem",
+                        lambda _geometry, _check: calls.append(("station_dem",)) or {"sampled": 0, "missing": 0})
+    monkeypatch.setattr(app.state.groundwater, "result", lambda _geometry: {"monthly": [], "stations": []})
+    response = TestClient(app).post("/api/groundwater/refresh", json={
+        "geometry": region_geom(settings), "start_year": 2020, "end_year": 2020, "prepare_aoi_dem": True,
+    })
+    assert response.status_code == 200, response.text
+    assert [call[0] for call in calls] == ["aoi_dem", "refresh", "station_dem"]
+
+
+def test_cancel_batch_stops_parallel_groundwater_after_worker_finishes(tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    settings = make_settings(tmp_path)
+    app = create_app(settings, today=TODAY)
+    client = TestClient(app)
+    response = client.post("/api/analysis-batches", json={
+        "geometry": region_geom(settings), "start_year": 2020, "end_year": 2020,
+        "selected_analyses": ["groundwater"],
+    })
+    assert response.status_code == 202
+    batch_id, run_id = response.json()["id"], response.json()["run_id"]
+    assert app.state.svc.run_one(job_id=batch_id)
+    started, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(app.state.groundwater, "_districts", lambda _geometry: [("State", "District", "State", "District")])
+
+    def wait_for_wris(*_args):
+        started.set()
+        assert release.wait(10)
+        return [{"stationCode": "S1", "datatypeCode": "HGZ", "dataValue": 4,
+                 "latitude": 23.25, "longitude": 77.4, "dataTime": "2020-03-01"}]
+
+    monkeypatch.setattr(app.state.groundwater, "_api_rows", wait_for_wris)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(client.post, "/api/groundwater/refresh", json={
+            "geometry": region_geom(settings), "start_year": 2020, "end_year": 2020, "run_id": run_id,
+        })
+        assert started.wait(10)
+        try:
+            progress = client.get(f"/api/groundwater/refresh/{run_id}/progress")
+            assert progress.status_code == 200
+            assert progress.json() == {"done": 0, "total": 1, "pages": 0}
+            cancelled = client.post(f"/api/analysis-batches/{batch_id}/cancel")
+            assert cancelled.status_code == 200 and cancelled.json()["status"] == "completed"
+        finally:
+            release.set()
+        result = future.result(timeout=10)
+    assert result.status_code == 409 and result.json()["detail"]["code"] == "groundwater_cancelled"
+    assert client.get(f"/api/groundwater/refresh/{run_id}/progress").json() is None
+    with app.state.groundwater.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM groundwater_monthly").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM groundwater_coverage").fetchone()[0] == 0
+    report = app.state.run_logger._path(run_id).read_text(encoding="utf-8")
+    assert "| Groundwater | Cancelled |" in report
+    delayed = client.post("/api/groundwater/refresh", json={
+        "geometry": region_geom(settings), "start_year": 2020, "end_year": 2020, "run_id": run_id,
+    })
+    assert delayed.status_code == 409
+
+
+def test_groundwater_download_contains_monthly_tables_and_station_points(tmp_path, monkeypatch):
+    import csv
+
+    settings = make_settings(tmp_path)
+    app = create_app(settings, today=TODAY)
+    groundwater = app.state.groundwater
+    lon, lat = settings.region.center_lonlat
+    geometry = mapping(box(lon - .001, lat - .001, lon + .001, lat + .001))
+    with groundwater.connect() as db:
+        db.execute("""INSERT INTO groundwater_stations(station_id,station_code,station_name,agency,state,district,
+                   latitude,longitude,dem_elevation_m,dem_vertical_datum,elevation_status)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                   ("station1", "S1", "Test well", "CGWB", "State", "District",
+                    lat, lon + .01, 100, "EGM96", "valid"))
+        db.executemany("INSERT INTO groundwater_monthly VALUES(?,?,?,?,?,?,?,?)", [
+            ("station1", "2019-12", 8, 92, 1, "qc_approved", "low", "HGZ"),
+            ("station1", "2020-01", 10, 90, 2, "qc_approved", "moderate", "HGZ"),
+        ])
+    monkeypatch.setattr(groundwater, "_api_rows", lambda *_args: pytest.fail("download must use cache"))
+    client = TestClient(app)
+    response = client.post("/api/downloads", json={"geometry": geometry, "items": {"groundwater": ["csv", "shapefile"]}})
+    assert response.status_code == 200, response.text
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        assert {"groundwater/aoi_monthly.csv", "groundwater/station_monthly.csv",
+                "groundwater/station_directory.csv", "groundwater/shapefile/groundwater_stations.prj",
+                "groundwater/shapefile/groundwater_stations.cpg"} <= set(archive.namelist())
+        def table(name):
+            return list(csv.DictReader(io.StringIO(archive.read(name).decode("utf-8"))))
+        monthly = table("groundwater/aoi_monthly.csv")
+        stations = table("groundwater/station_monthly.csv")
+        directory = table("groundwater/station_directory.csv")
+        assert [row["month"] for row in monthly] == ["2019-12", "2020-01"]
+        assert "groundwater_mbgl_idw" not in monthly[0]
+        assert [float(row["groundwater_elevation_idw"]) for row in monthly] == pytest.approx([92, 90])
+        assert [(row["month"], float(row["groundwater_mbgl"]), float(row["groundwater_elevation_m"]))
+                for row in stations] == [("2019-12", 8, 92), ("2020-01", 10, 90)]
+        assert directory[0]["first_month"] == "2019-12" and directory[0]["last_month"] == "2020-01"
+        assert directory[0]["monthly_records"] == "2" and directory[0]["dem_elevation_m"] == "100.0"
+        name = "groundwater/shapefile/groundwater_stations"
+        reader = shapefile.Reader(shp=io.BytesIO(archive.read(name + ".shp")),
+                                  shx=io.BytesIO(archive.read(name + ".shx")),
+                                  dbf=io.BytesIO(archive.read(name + ".dbf")), encoding="utf-8")
+        record = reader.shapeRecord(0)
+        assert record.shape.points[0] == pytest.approx((lon + .01, lat))
+        assert record.record.as_dict()["name"] == "Test well"
+        assert record.record.as_dict()["dem_m"] == 100
+    missing = client.post("/api/downloads", json={"items": {"groundwater": ["csv"]}})
+    assert missing.status_code == 422
+    empty_geometry = mapping(box(lon - .09, lat - .09, lon - .089, lat - .089))
+    empty = client.post("/api/downloads", json={"geometry": empty_geometry, "items": {"groundwater": ["csv"]}})
+    assert empty.status_code == 409 and empty.json()["detail"]["dataset"] == "groundwater"
+
+
+@pytest.mark.parametrize("selection", [["vegetation"], ["groundwater"]])
+def test_batch_persists_selection_and_skips_unselected_stages(tmp_path, monkeypatch, selection):
+    settings = make_settings(tmp_path)
+    app = create_app(settings, today=TODAY)
+    service, db, client = app.state.svc, app.state.db, TestClient(app)
+    geometry = region_geom(settings)
+    events = []
+    def submit(_geometry, _y0, _y1, product):
+        events.append(product)
+        aid = "selected-vegetation"
+        db.create_analysis(aid, aid, geometry, list(box(*settings.bounds_lonlat).bounds), 2020, 2020, "test", product)
+        return aid, False
+    monkeypatch.setattr(service, "submit", submit)
+    monkeypatch.setattr(service, "submit_terrain", lambda *_args: pytest.fail("unselected terrain ran"))
+    monkeypatch.setattr(service, "submit_area_profile", lambda *_args: pytest.fail("unselected land cover ran"))
+    monkeypatch.setattr(service, "_cache_snapshot", lambda *_args: (0, 0, 0, 0, 0))
+    attempts = []
+    def run_selected(aid):
+        attempts.append(aid)
+        if len(attempts) == 1:
+            raise SystemExit("simulate worker interruption")
+    monkeypatch.setattr(service, "_run", run_selected)
+    response = client.post("/api/analysis-batches", json={
+        "geometry": geometry, "start_year": 2020, "end_year": 2020, "selected_analyses": selection,
+    })
+    assert response.status_code == 202, response.text
+    batch_id = response.json()["id"]
+    queued = client.get(f"/api/analysis-batches/{batch_id}").json()
+    assert queued["selected_analyses"] == selection and queued["sequence_version"] == 3
+    if "vegetation" in selection:
+        with pytest.raises(SystemExit):
+            service.run_one(job_id=batch_id)
+        db.recover_abandoned_jobs()
+    assert service.run_one(job_id=batch_id)
+    batch = client.get(f"/api/analysis-batches/{batch_id}").json()
+    assert batch["status"] == "completed" and batch["step"] == 5
+    assert events == (["vegetation"] if "vegetation" in selection else [])
+    assert len(attempts) == (2 if "vegetation" in selection else 0)
+    assert batch["terrain_id"] is None and batch["runoff_id"] is None
+    assert batch["water_id"] is None and batch["area_profile_id"] is None
+
+
+def test_terrain_only_batch_runs_runoff_and_no_other_products(tmp_path, monkeypatch):
+    settings = make_settings(tmp_path)
+    app = create_app(settings, today=TODAY)
+    service, db, client = app.state.svc, app.state.db, TestClient(app)
+    geometry = region_geom(settings)
+    events = []
+    def submit_terrain(_geometry):
+        aid = "terrain-only"
+        db.create_analysis(aid, aid, geometry, list(box(*settings.bounds_lonlat).bounds), 2020, 2020, "test", "terrain")
+        return aid, False
+    def run_terrain(aid):
+        events.append("terrain")
+        directory = settings.analyses_dir / aid
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "downstream.tif").write_bytes(b"grid")
+        (directory / "area.tif").write_bytes(b"grid")
+        (directory / "result.json").write_text(json.dumps({
+            "rasters": {"downstream_index": "downstream.tif", "contributing_area_km2": "area.tif"},
+        }))
+    def build_runoff(directory, _geometry, _threshold, job_id, _check_cancel):
+        events.append("runoff")
+        output = directory / "runoff"
+        output.mkdir(exist_ok=True)
+        (output / f"{job_id}.geojson").write_text('{"type":"FeatureCollection","features":[]}')
+    monkeypatch.setattr(service, "submit_terrain", submit_terrain)
+    monkeypatch.setattr(service, "_run", run_terrain)
+    monkeypatch.setattr("terrapulse.runoff.build_runoff", build_runoff)
+    monkeypatch.setattr(service, "submit", lambda *_args: pytest.fail("unselected product ran"))
+    monkeypatch.setattr(service, "submit_area_profile", lambda *_args: pytest.fail("unselected land cover ran"))
+    response = client.post("/api/analysis-batches", json={
+        "geometry": geometry, "start_year": 2020, "end_year": 2020, "selected_analyses": ["terrain"],
+    })
+    assert response.status_code == 202, response.text
+    batch_id = response.json()["id"]
+    assert service.run_one(job_id=batch_id)
+    batch = client.get(f"/api/analysis-batches/{batch_id}").json()
+    assert batch["status"] == "completed" and batch["errors"] == []
+    assert events == ["terrain", "runoff"]
+    assert batch["terrain_id"] and batch["runoff_id"]
+    assert batch["vegetation_id"] is None and batch["water_id"] is None and batch["area_profile_id"] is None
+
+
+@pytest.mark.parametrize("selection", [[], ["unknown"], ["water", "water"]])
+def test_batch_rejects_invalid_selections(tmp_path, selection):
+    settings = make_settings(tmp_path)
+    client = TestClient(create_app(settings, today=TODAY))
+    response = client.post("/api/analysis-batches", json={
+        "geometry": region_geom(settings), "start_year": 2020, "end_year": 2020, "selected_analyses": selection,
+    })
+    assert response.status_code == 422
+
+
 @pytest.mark.parametrize(("failed_step", "restart_worker", "version"), [
     ("", False, 2), ("runoff", False, 2), ("terrain", False, 2), ("vegetation", False, 2), ("area_profile", False, 2),
     ("", True, 2), ("runoff", True, 2), ("", True, 1),
@@ -56,6 +308,8 @@ def test_batch_runs_in_order_and_continues_after_failure(tmp_path, monkeypatch, 
 
     def run_product(aid):
         product = db.get_analysis(aid)["product"]
+        assert db.job(batch_id)["stage"] == product
+        assert db.job(aid)["stage"] == product
         events.append(product)
         if restart_worker and product == "vegetation" and events.count("vegetation") == 1:
             raise SystemExit("simulate worker interruption")
@@ -71,6 +325,8 @@ def test_batch_runs_in_order_and_continues_after_failure(tmp_path, monkeypatch, 
         (directory / "result.json").write_text(json.dumps(result))
 
     def build_runoff(directory, _geometry, _threshold, job_id, _check_cancel):
+        assert db.job(batch_id)["stage"] == "runoff"
+        assert db.job(job_id)["stage"] == "runoff"
         events.append("runoff")
         if failed_step == "runoff":
             raise ValueError("runoff failed")
@@ -85,8 +341,7 @@ def test_batch_runs_in_order_and_continues_after_failure(tmp_path, monkeypatch, 
     })
     assert response.status_code == 202, response.text
     batch_id = response.json()["id"]
-    if version == 1:
-        db.update_analysis_batch(batch_id, sequence_version=1)
+    db.update_analysis_batch(batch_id, sequence_version=version)
     run_id = response.json()["run_id"]
     assert client.get(f"/api/analysis-batches/{batch_id}").json()["step"] == 0
     assert client.get(f"/api/analysis-batches/{batch_id}").json()["run_id"] == run_id
@@ -97,6 +352,7 @@ def test_batch_runs_in_order_and_continues_after_failure(tmp_path, monkeypatch, 
     assert service.run_one(job_id=batch_id)
     result = client.get(f"/api/analysis-batches/{batch_id}").json()
     assert result["status"] == "completed" and result["step"] == 5 and result["sequence_version"] == version
+    assert db.list_jobs()[0]["stage"] is not None
     assert events == ((["area_profile"] if version == 2 else []) +
                       ["terrain"] + ([] if failed_step == "terrain" else ["runoff"]) +
                       ["vegetation"] + (["vegetation"] if restart_worker else []) + ["water"] +
@@ -125,9 +381,9 @@ def test_batch_sequence_migration_preserves_existing_jobs(tmp_path):
     from terrapulse.db import MIGRATIONS
     path = tmp_path / "old.sqlite"
     with sqlite3.connect(path) as connection:
-        for migration in MIGRATIONS[:-1]:
+        for migration in MIGRATIONS[:12]:
             connection.executescript(migration)
-        connection.execute(f"PRAGMA user_version={len(MIGRATIONS) - 1}")
+        connection.execute("PRAGMA user_version=12")
         connection.execute("INSERT INTO processing_jobs(id,kind,status,available_at,created,updated) VALUES('legacy','batch','queued','','','')")
         connection.execute("INSERT INTO analysis_batches(id,geometry,start_year,end_year,step) VALUES('legacy','{}',2020,2020,2)")
     batch = DB(path).analysis_batch("legacy")
@@ -287,6 +543,11 @@ def test_dataset_metadata_uses_latest_indexed_scene(world, monkeypatch):
     rainfall = next(dataset for dataset in datasets if dataset["id"] == "open-meteo-era5-precipitation")
     temperature = next(dataset for dataset in datasets if dataset["id"] == "open-meteo-era5-land-temperature")
     soil_moisture = next(dataset for dataset in datasets if dataset["id"] == "open-meteo-era5-land-soil-moisture")
+    groundwater = next(dataset for dataset in datasets if dataset["id"] == "india-wris-groundwater")
+    assert groundwater["name"] == "India-WRIS Ground Water Level"
+    assert groundwater["category"] == "near_realtime"
+    assert groundwater["latest_data_label"] == "No cached observations"
+    assert groundwater["url"] == "https://indiawris.gov.in/Dataset/Ground%20Water%20Level"
     assert imagery["name"] == "Sentinel-2 L2A"
     assert imagery["latest_data"] == max(scene.datetime.date() for scene in world["scenes"]).isoformat()
     assert terrain["name"] == "Google GEM-15 elevation model (15 m)"
@@ -302,6 +563,14 @@ def test_dataset_metadata_uses_latest_indexed_scene(world, monkeypatch):
     assert temperature["latest_data"] == climate_status["sources"]["temperature"]["available_through"]
     assert soil_moisture["name"].startswith("ERA5-Land soil moisture")
     assert soil_moisture["latest_data"] == climate_status["sources"]["soil_moisture"]["available_through"]
+
+    with world["app"].state.groundwater.connect() as db:
+        db.execute("INSERT INTO groundwater_stations(station_id,station_code) VALUES('well','W1')")
+        db.execute("INSERT INTO groundwater_monthly VALUES('well','2025-11',4,NULL,1,'qc_approved','low','HGZ')")
+    groundwater = next(dataset for dataset in world["client"].get("/api/datasets").json()["datasets"]
+                       if dataset["id"] == "india-wris-groundwater")
+    assert groundwater["latest_data"] is None
+    assert groundwater["latest_data_label"] == "Latest cached month: 2025-11"
 
 
 def test_land_cover_availability_failure_is_not_reported_as_cached_latest(tmp_path, monkeypatch):

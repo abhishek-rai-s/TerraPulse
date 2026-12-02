@@ -50,6 +50,23 @@ function TestAreaProfile() {
 }
 
 describe("Area Profile linked transitions", () => {
+  it("shows each major aquifer with its principal color shade", () => {
+    const profile = { principal_aquifers: [{ name: "Alluvium", color: "#2563eb", area_sq_km: 8,
+      major_aquifers: [
+        { name: "Older", shade: "#7fa7ef", area_sq_km: 5, percentage_of_aoi: 50 },
+        { name: "Younger", shade: "#1949ae", area_sq_km: 3, percentage_of_aoi: 30 },
+      ] }], unmapped_area_sq_km: 2, unmapped: { color: "#eeeeee", percentage_of_aoi: 20 } };
+    const view = render(<AreaProfilePanel result={{ ...result, aquifer_profile: profile }} year={2021}
+      selectedClass={null} onSelectClass={() => {}} />);
+    fireEvent.click(screen.getByRole("tab", { name: "Aquifer" }));
+    expect(screen.getByText("Major aquifer breakdown")).toBeTruthy();
+    const older = screen.getByText("Alluvium — Older · 50.00%");
+    expect(older.querySelector("i")?.getAttribute("style")).toContain("rgb(127, 167, 239)");
+    expect(screen.getByText("Alluvium — Younger · 30.00%")).toBeTruthy();
+    expect(screen.getByText("Unmapped Area · 20.00%")).toBeTruthy();
+    view.unmount();
+  });
+
   it("switches between Site Profile sub-panels while retaining land-cover selection", () => {
     const view = render(<TestAreaProfile />);
     const landCover = screen.getByRole("tab", { name: "Land Cover" });
@@ -113,18 +130,65 @@ describe("Area Profile linked transitions", () => {
     ] };
     const view = render(<AreaProfilePanel result={changed} year={2021} selectedClass={null} onSelectClass={() => {}} />);
     const cards = view.container.querySelectorAll(".lulc-kpis .kpi");
-    expect(cards).toHaveLength(5);
+    expect(cards).toHaveLength(6);
     expect(cards[0].textContent).toContain("Prominent land cover");
-    expect(cards[1].textContent).toContain("Prominent soil texture");
-    expect(cards[2].textContent).toContain("Prominent aquifer");
-    expect(cards[3].textContent).toBe("Largest net gain+4.26 km²Built Area · 2020–2021");
-    expect(cards[4].textContent).toBe("Largest net loss-10.07 km²Crops · 2020–2021");
+    expect(cards[1].textContent).toBe("Largest net gain+4.26 km²Built Area · 2020–2021");
+    expect(cards[2].textContent).toBe("Largest net loss-10.07 km²Crops · 2020–2021");
+    expect(cards[3].textContent).toContain("Prominent soil type");
+    expect(cards[4].textContent).toContain("Prominent soil texture");
+    expect(cards[5].textContent).toContain("Prominent aquifer");
     view.rerender(<AreaProfilePanel result={{ ...changed, comparison: [
       { code: 1, name: "Water", area_change_km2: 0 },
       { code: 255, name: "Unclassified / No data", area_change_km2: -100 },
     ] }} year={2021} selectedClass={null} onSelectClass={() => {}} />);
-    expect(cards[3].textContent).toBe("Largest net gain—No net gain");
-    expect(cards[4].textContent).toBe("Largest net loss—No net loss");
+    expect(cards[1].textContent).toBe("Largest net gain—No net gain");
+    expect(cards[2].textContent).toBe("Largest net loss—No net loss");
+    view.unmount();
+  });
+
+  it("shows soil type and existing interpretations in dismissible floating boxes", () => {
+    const data = { ...result,
+      soil_type_profile: { categories: [
+        { name: "Mixed Red and Black Soils", color: "#8f4850", area_sq_km: 6, percentage_of_aoi: 60 },
+        { name: "Red and Yellow Soils", color: "#d18449", area_sq_km: 2, percentage_of_aoi: 20 },
+      ], ambiguous_overlap: { area_sq_km: 1, percentage_of_aoi: 10, color: "#a855f7" },
+      unmapped: { area_sq_km: 1, percentage_of_aoi: 10, color: "#f3f4f6" } },
+      soil_profile: { categories: [
+        { source_value: 0, name: "Data Not Available", area_sq_km: 9, percentage_of_aoi: 90 },
+        { source_value: 1, name: "Fine Texture", area_sq_km: 4, percentage_of_aoi: 40, interpretation: "Clay-rich soil." },
+      ] },
+      aquifer_profile: { principal_aquifers: [
+        { name: "Alluvium", area_sq_km: 7, percentage_of_aoi: 70, interpretation: "Porous aquifer." },
+      ] },
+    };
+    const view = render(<AreaProfilePanel result={data} year={2021} selectedClass={null} onSelectClass={() => {}} />);
+    const cards = view.container.querySelectorAll(".lulc-kpis .kpi");
+    expect(cards[3].textContent).toContain("Mixed Red and Black Soils");
+    expect(cards[4].textContent).toContain("Fine Texture");
+    for (const [label, expected] of [
+      ["prominent land cover", "Interpretation will be added."],
+      ["prominent soil type", "Interpretation will be added."],
+      ["prominent soil texture", "Clay-rich soil."],
+      ["prominent aquifer", "Porous aquifer."],
+    ]) {
+      fireEvent.click(screen.getByRole("button", { name: new RegExp(`Show interpretation for ${label}`, "i") }));
+      expect(screen.getByRole("dialog").textContent).toContain(expected);
+    }
+    fireEvent.scroll(window);
+    expect(screen.getByRole("dialog").textContent).toContain("Porous aquifer.");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("button", { name: /Show interpretation for prominent aquifer/i }).getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(screen.getByRole("button", { name: /Show interpretation for prominent soil texture/i }));
+    fireEvent.pointerDown(document.body);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "Soil Profile" }));
+    const headings = [...screen.getByRole("tabpanel", { name: "Soil Profile" }).querySelectorAll("h4")];
+    expect(headings.map(heading => heading.textContent)).toEqual(["Soil type breakdown", "Soil texture breakdown"]);
+    expect(screen.getByText("Mixed Red and Black Soils · 60.00%")).toBeTruthy();
+    expect(screen.getByText("Red and Yellow Soils · 20.00%")).toBeTruthy();
+    expect(screen.getByText("Ambiguous Overlap · 10.00%")).toBeTruthy();
+    expect(screen.getByText("Unmapped Area · 10.00%")).toBeTruthy();
     view.unmount();
   });
 

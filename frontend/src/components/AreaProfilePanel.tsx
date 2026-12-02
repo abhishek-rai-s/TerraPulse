@@ -3,14 +3,68 @@ import { createPortal } from "react-dom";
 import { Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { chartNumber, chartXAxisLabel, chartYAxisLabel, fmtKm2 } from "../lib/format";
 import ExpandableChart from "./ExpandableChart";
+import ChartTooltip from "./ChartTooltip";
+import { INTERPRETATION_PLACEHOLDER } from "../lib/profile-interpretations";
 
-type ClassRecord = { code: number; name: string; color: string };
+type ClassRecord = { code: number; name: string; color: string; interpretation?: string };
 type AnnualClass = ClassRecord & { area_km2: number; share_of_aoi_percent: number };
 type ClassComparison = Pick<ClassRecord, "code" | "name"> & { area_change_km2: number };
 type Flow = { source: number; target: number; area_km2: number };
 type ClassHover = { code: number; side?: "source" | "target"; anchor: DOMRect };
 const UNCLASSIFIED = 255;
 const UNCLASSIFIED_COLOR = "#a1a1aa";
+
+type SummaryInterpretation = { key: string; label: string; name: string; text: string; anchor: HTMLButtonElement };
+
+function InterpretationPopover({ interpretation, onClose }: {
+  interpretation: SummaryInterpretation;
+  onClose: (restoreFocus: boolean) => void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
+  useLayoutEffect(() => {
+    const positionPopover = () => {
+      const box = ref.current?.getBoundingClientRect();
+      if (!box) return;
+      const anchor = interpretation.anchor.getBoundingClientRect();
+      const right = anchor.right + 8;
+      const left = right + box.width <= window.innerWidth - 8 ? right : anchor.left - box.width - 8;
+      setPosition({
+        left: Math.max(8, Math.min(left, window.innerWidth - box.width - 8)),
+        top: Math.max(8, Math.min(anchor.top, window.innerHeight - box.height - 8)),
+      });
+    };
+    positionPopover();
+    window.addEventListener("scroll", positionPopover, true);
+    window.addEventListener("resize", positionPopover);
+    return () => {
+      window.removeEventListener("scroll", positionPopover, true);
+      window.removeEventListener("resize", positionPopover);
+    };
+  }, [interpretation]);
+  useEffect(() => {
+    const outside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !ref.current?.contains(event.target) &&
+          !interpretation.anchor.contains(event.target)) onClose(false);
+    };
+    const escape = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(true); };
+    document.addEventListener("pointerdown", outside);
+    window.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      window.removeEventListener("keydown", escape);
+    };
+  }, [interpretation, onClose]);
+  return createPortal(<div ref={ref} className="profile-interpretation" role="dialog" aria-labelledby={titleId}
+    style={position ?? { left: -10000, top: -10000 }}>
+    <div className="profile-interpretation-heading">
+      <b id={titleId}>{interpretation.label}: {interpretation.name}</b>
+      <button type="button" aria-label="Close interpretation" onClick={() => onClose(true)}>×</button>
+    </div>
+    <p>{interpretation.text}</p>
+  </div>, document.body);
+}
 
 function ProfileChartTooltip({ chartRef, pointer, children }: {
   chartRef: RefObject<HTMLDivElement | null>;
@@ -50,39 +104,32 @@ function ProfileChartTooltip({ chartRef, pointer, children }: {
   );
 }
 
-function SoilTextureProfile({ profile }: { profile: any }) {
+type SoilChartItem = {
+  name: string; area_sq_km: number; percentage_of_aoi: number; color: string;
+  interpretation?: string; detailed_soil_types?: string[] | string;
+};
+
+function SoilBreakdownChart({ title, label, items, ambiguous }: {
+  title: string; label: string; items: SoilChartItem[];
+  ambiguous?: { area_sq_km: number; percentage_of_aoi: number };
+}) {
   const chartRef = useRef<HTMLDivElement>(null);
   const [pointer, setPointer] = useState<{ x: number; y: number } | null>(null);
-  if (!profile) return <div className="chartbox muted">Soil and aquifer data are unavailable. Run the analysis again to create the soil profile.</div>;
-  const items = [
-    ...(profile.categories ?? []).filter((item: any) => item.area_sq_km > 0),
-    ...(profile.null_or_missing?.area_sq_km > 0 ? [{
-      name: "Null/Missing", area_sq_km: profile.null_or_missing.area_sq_km,
-      percentage_of_aoi: profile.null_or_missing.percentage_of_aoi, color: profile.null_or_missing.color,
-      source_description: "Source texture attributes are missing.", interpretation: "",
-    }] : []),
-    ...(profile.unmapped_area_sq_km > 0 ? [{
-      name: "Unmapped Area", area_sq_km: profile.unmapped_area_sq_km,
-      percentage_of_aoi: profile.unmapped?.percentage_of_aoi ?? 0, color: profile.unmapped?.color,
-      source_description: "No source polygon intersects this part of the AOI.", interpretation: "",
-    }] : []),
-  ];
-  const row: any = { name: "Soil area" };
-  items.forEach((item: any, index: number) => { row[`item_${index}`] = item.percentage_of_aoi; row.details ??= {}; row.details[`item_${index}`] = item; });
+  const row: Record<string, string | number> = { name: "Soil area" };
+  items.forEach((item, index) => { row[`item_${index}`] = item.percentage_of_aoi; });
   const tooltip = ({ active, payload }: any) => {
     if (!active || !payload?.length) return null;
-    const item = payload.map((entry: any) => row.details?.[entry.dataKey]).find(Boolean);
+    const item = payload.map((entry: any) => items[Number(String(entry.dataKey).replace("item_", ""))]).find(Boolean);
     if (!item) return null;
     return <ProfileChartTooltip chartRef={chartRef} pointer={pointer}>
-      <b>Soil Texture: {item.name}</b>
+      <b>{label}: {item.name}</b>
       {item.detailed_soil_types?.length > 0 && <div><b>Details:</b> {Array.isArray(item.detailed_soil_types) ? item.detailed_soil_types.join(", ") : item.detailed_soil_types}</div>}
       <div><b>Area:</b> {fmtKm2(item.area_sq_km)} km² · {chartNumber(item.percentage_of_aoi)}%</div>
       {item.interpretation && <div><b>Interpretation:</b> {item.interpretation}</div>}
     </ProfileChartTooltip>;
   };
-  return <>
-    <ExpandableChart className="chartbox" title="Soil texture breakdown">
-      <h4>Soil texture breakdown</h4>
+  return <ExpandableChart className="chartbox" title={title}>
+      <h4>{title}</h4>
       <div ref={chartRef} className="profile-stacked-chart"
         onMouseMove={event => setPointer({ x: event.clientX, y: event.clientY })}
         onMouseLeave={() => setPointer(null)}>
@@ -91,26 +138,54 @@ function SoilTextureProfile({ profile }: { profile: any }) {
             <XAxis type="number" domain={[0, 100]} hide />
             <YAxis type="category" dataKey="name" hide />
             <Tooltip shared={false} cursor={false} wrapperStyle={{ display: "none" }} content={tooltip} />
-            {items.map((item: any, index: number) => <Bar key={item.name} dataKey={`item_${index}`} stackId="soil"
+            {items.map((item, index) => <Bar key={item.name} dataKey={`item_${index}`} stackId="soil"
               fill={item.color} isAnimationActive={false} />)}
           </BarChart>
         </ResponsiveContainer>
       </div>
-      <div className="profile-chart-legend">{items.map((item: any) =>
+      <div className="profile-chart-legend">{items.map(item =>
         <span key={item.name}><i style={{ backgroundColor: item.color }} />{item.name} · {chartNumber(item.percentage_of_aoi)}%</span>)}</div>
-      {profile.ambiguous_overlap?.area_sq_km > 0 && <p className="err" role="status">
-        Ambiguous overlapping soil polygons: {fmtKm2(profile.ambiguous_overlap.area_sq_km)} km²
-        ({chartNumber(profile.ambiguous_overlap.percentage_of_aoi)}% of AOI). This area is not assigned to a conflicting category.
+      {ambiguous && ambiguous.area_sq_km > 0 && <p className="err" role="status">
+        Ambiguous overlapping {label === "Soil Texture" ? "soil" : "soil type"} polygons: {fmtKm2(ambiguous.area_sq_km)} km²
+        ({chartNumber(ambiguous.percentage_of_aoi)}% of AOI). This area is not assigned to a conflicting category.
       </p>}
-      <div className="climate-method"><b>Source</b><p>
-        
-        
-      </p>{(profile.categories?.[0]?.sources ?? []).length > 0 && <p>
-        {profile.categories[0].sources.map((source: any, index: number) =>
-          <span key={source.url}>{index > 0 ? " · " : ""}<a href={source.url} target="_blank" rel="noreferrer">{source.name}</a></span>)}
-      </p>}</div>
-    </ExpandableChart>
-  </>;
+    </ExpandableChart>;
+}
+
+function SoilTextureProfile({ profile }: { profile: any }) {
+  if (!profile) return <div className="chartbox muted">Soil and aquifer data are unavailable. Run the analysis again to create the soil profile.</div>;
+  const items: SoilChartItem[] = [
+    ...(profile.categories ?? []).filter((item: SoilChartItem) => item.area_sq_km > 0),
+    ...(profile.null_or_missing?.area_sq_km > 0 ? [{ name: "Null/Missing", ...profile.null_or_missing }] : []),
+    ...(profile.unmapped_area_sq_km > 0 ? [{ name: "Unmapped Area", ...profile.unmapped, area_sq_km: profile.unmapped_area_sq_km }] : []),
+  ];
+  return <SoilBreakdownChart title="Soil texture breakdown" label="Soil Texture" items={items}
+    ambiguous={profile.ambiguous_overlap} />;
+}
+
+function SoilTypeProfile({ profile }: { profile: any }) {
+  if (!profile) return <div className="chartbox muted">Soil type data is unavailable. Run Site Profile again to calculate it.</div>;
+  const items: SoilChartItem[] = [
+    ...(profile.categories ?? []).filter((item: SoilChartItem) => item.area_sq_km > 0).map((item: SoilChartItem) => ({
+      ...item, interpretation: item.interpretation?.trim() || INTERPRETATION_PLACEHOLDER,
+    })),
+    ...(["null_or_missing", "unmapped", "ambiguous_overlap"] as const).flatMap(key =>
+      profile[key]?.area_sq_km > 0 ? [{ ...profile[key], name: {
+        null_or_missing: "Null/Missing", unmapped: "Unmapped Area", ambiguous_overlap: "Ambiguous Overlap",
+      }[key] }] : []),
+  ];
+  return <SoilBreakdownChart title="Soil type breakdown" label="Soil Type" items={items}
+    ambiguous={profile.ambiguous_overlap} />;
+}
+
+function SoilSources({ soilTypeProfile, soilProfile }: { soilTypeProfile: any; soilProfile: any }) {
+  const textureSources: any[] = soilProfile?.categories?.[0]?.sources ?? [];
+  if (!soilTypeProfile && textureSources.length === 0) return null;
+  return <div className="climate-method"><b>Source</b>
+    {soilTypeProfile && <p>Soil type: ICAR agro-ecological sub-regions (INDIA_AESR), soil type field.</p>}
+    {textureSources.length > 0 && <p>Soil texture: {textureSources.map((item: any, index: number) =>
+      <span key={item.url}>{index > 0 ? " · " : ""}<a href={item.url} target="_blank" rel="noreferrer">{item.name}</a></span>)}</p>}
+  </div>;
 }
 
 function AquiferProfile({ profile }: { profile: any }) {
@@ -118,7 +193,10 @@ function AquiferProfile({ profile }: { profile: any }) {
   const [pointer, setPointer] = useState<{ x: number; y: number } | null>(null);
   if (!profile) return <div className="chartbox muted">Aquifer data is unavailable. Run the analysis again to create the aquifer profile.</div>;
   const items = [
-    ...(profile.principal_aquifers ?? []).filter((item: any) => item.area_sq_km > 0),
+    ...(profile.principal_aquifers ?? []).flatMap((principal: any) =>
+      (principal.major_aquifers ?? []).filter((item: any) => item.area_sq_km > 0)
+        .map((item: any) => ({ ...item, principal: principal.name, color: item.shade,
+          interpretation: item.interpretation?.trim() || principal.interpretation }))),
     ...(profile.unclassified?.area_sq_km > 0 ? [{
       name: "Unclassified", area_sq_km: profile.unclassified.area_sq_km,
       percentage_of_aoi: profile.unclassified.percentage_of_aoi, color: profile.unclassified.color,
@@ -134,6 +212,7 @@ function AquiferProfile({ profile }: { profile: any }) {
       percentage_of_aoi: profile.unmapped?.percentage_of_aoi ?? 0, color: profile.unmapped?.color,
       source_description: "No source polygon intersects this part of the AOI.", interpretation: "", major_aquifers: [],
     }] : []),
+    ...(profile.major_ambiguous_overlap?.area_sq_km > 0 ? [profile.major_ambiguous_overlap] : []),
   ];
   const row: any = { name: "Aquifer area" };
   items.forEach((item: any, index: number) => { row[`item_${index}`] = item.percentage_of_aoi; row.details ??= {}; row.details[`item_${index}`] = item; });
@@ -142,15 +221,15 @@ function AquiferProfile({ profile }: { profile: any }) {
     const item = payload.map((entry: any) => row.details?.[entry.dataKey]).find(Boolean);
     if (!item) return null;
     return <ProfileChartTooltip chartRef={chartRef} pointer={pointer}>
-      <b>Principal Aquifer: </b>{item.name}
-      {item.major_aquifers?.length > 0 && <div><b>Major Aquifer / Sub-Type:</b>:{item.major_aquifers[0].name}</div>}
+      <b>{item.principal ? "Major Aquifer" : "Aquifer"}: </b>{item.name}
+      {item.principal && <div><b>Principal Aquifer:</b> {item.principal}</div>}
       <div><b>Area:</b> {fmtKm2(item.area_sq_km)} km² · {chartNumber(item.percentage_of_aoi)}%</div>
       {item.interpretation && <div><b>Interpretation:</b> {item.interpretation}</div>}
     </ProfileChartTooltip>;
   };
   return <>
-    <ExpandableChart className="chartbox" title="Principal aquifer breakdown">
-      <h4>Principal aquifer breakdown</h4>
+    <ExpandableChart className="chartbox" title="Major aquifer breakdown">
+      <h4>Major aquifer breakdown</h4>
       <div ref={chartRef} className="profile-stacked-chart"
         onMouseMove={event => setPointer({ x: event.clientX, y: event.clientY })}
         onMouseLeave={() => setPointer(null)}>
@@ -159,16 +238,16 @@ function AquiferProfile({ profile }: { profile: any }) {
             <XAxis type="number" domain={[0, 100]} hide />
             <YAxis type="category" dataKey="name" hide />
             <Tooltip shared={false} cursor={false} wrapperStyle={{ display: "none" }} content={tooltip} />
-            {items.map((item: any, index: number) => <Bar key={item.name} dataKey={`item_${index}`} stackId="aquifer"
+            {items.map((item: any, index: number) => <Bar key={`${item.principal ?? ""}:${item.name}`} dataKey={`item_${index}`} stackId="aquifer"
               fill={item.color} isAnimationActive={false} />)}
           </BarChart>
         </ResponsiveContainer>
       </div>
       <div className="profile-chart-legend">{items.map((item: any) =>
-        <span key={item.name}><i style={{ backgroundColor: item.color }} />{item.name} · {chartNumber(item.percentage_of_aoi)}%</span>)}</div>
-      {profile.ambiguous_overlap?.area_sq_km > 0 && <p className="err" role="status">
-        Ambiguous overlapping aquifer polygons: {fmtKm2(profile.ambiguous_overlap.area_sq_km)} km²
-        ({chartNumber(profile.ambiguous_overlap.percentage_of_aoi)}% of AOI). This area is not assigned to a conflicting principal or subtype.
+        <span key={`${item.principal ?? ""}:${item.name}`}><i style={{ backgroundColor: item.color }} />{item.principal ? `${item.principal} — ` : ""}{item.name} · {chartNumber(item.percentage_of_aoi)}%</span>)}</div>
+      {profile.major_ambiguous_overlap?.area_sq_km > 0 && <p className="err" role="status">
+        Ambiguous overlapping aquifer polygons: {fmtKm2(profile.major_ambiguous_overlap.area_sq_km)} km²
+        ({chartNumber(profile.major_ambiguous_overlap.percentage_of_aoi)}% of AOI). This area is not assigned to a conflicting principal or subtype.
       </p>}
       <div className="climate-method"><b>Source</b><p>
       </p>{(profile.principal_aquifers?.[0]?.sources ?? []).length > 0 && <p>
@@ -407,17 +486,18 @@ function AreaProfileSankey({ result, selectedClass, onSelectClass, onHover, tool
   </div>;
 }
 
-export default function AreaProfilePanel({ result, year, selectedClass, onSelectClass, onVectorProfileChange }: {
+export default function AreaProfilePanel({ result, year, selectedClass, onSelectClass }: {
   result: any;
   year: number;
   selectedClass: number | null;
   onSelectClass: (code: number | null) => void;
-  onVectorProfileChange?: (dataset: "soil" | "aquifer", view: "principal" | "major") => void;
 }) {
   const [section, setSection] = useState<"land-cover" | "soil-profile" | "aquifer">("land-cover");
   const [hoveredClass, setHoveredClass] = useState<ClassHover | null>(null);
+  const [interpretation, setInterpretation] = useState<SummaryInterpretation | null>(null);
   const tooltipId = useId();
   const tabsId = useId();
+  useEffect(() => { setInterpretation(null); }, [result, year]);
   useEffect(() => {
     if (!hoveredClass) return;
     const dismiss = () => setHoveredClass(null);
@@ -447,11 +527,6 @@ export default function AreaProfilePanel({ result, year, selectedClass, onSelect
   const prominent = annualClasses.reduce<AnnualClass | null>((largest, item) =>
     item.code !== UNCLASSIFIED && Number.isFinite(item.area_km2) && item.area_km2 > 0 &&
       (!largest || item.area_km2 > largest.area_km2) ? item : largest, null);
-  const baselineYear = result.transition_years[0];
-  const baselineClass: AnnualClass | undefined = result.annual.find((row: any) => row.year === baselineYear)
-    ?.classes.find((item: AnnualClass) => item.code === prominent?.code);
-  const prominentChange = prominent && selectedAnnual.year !== baselineYear && baselineClass &&
-    Number.isFinite(baselineClass.area_km2) ? prominent.area_km2 - baselineClass.area_km2 : null;
   const comparisons: ClassComparison[] = result.years.length > 1 ? result.comparison.filter((item: ClassComparison) =>
     item.code !== UNCLASSIFIED && Number.isFinite(item.area_change_km2)) : [];
   const largestGain = comparisons.filter(item => item.area_change_km2 > 0)
@@ -459,11 +534,25 @@ export default function AreaProfilePanel({ result, year, selectedClass, onSelect
   const largestLoss = comparisons.filter(item => item.area_change_km2 < 0)
     .sort((a, b) => a.area_change_km2 - b.area_change_km2)[0];
   const prominentSoil = [...(result.soil_profile?.categories ?? [])]
-    .filter((item: any) => item.area_sq_km > 0)
+    .filter((item: any) => item.source_value !== 0 && item.area_sq_km > 0)
     .sort((a: any, b: any) => b.area_sq_km - a.area_sq_km)[0];
   const prominentAquifer = [...(result.aquifer_profile?.principal_aquifers ?? [])]
     .filter((item: any) => item.area_sq_km > 0)
     .sort((a: any, b: any) => b.area_sq_km - a.area_sq_km)[0];
+  const prominentSoilType = result.soil_type_profile?.categories?.[0];
+  const soilTypeSummaryName = prominentSoilType?.name?.replace(/\s*\([^)]*\)/g, "").trim() ?? "—";
+  const closeInterpretation = (restoreFocus: boolean) => {
+    if (restoreFocus) interpretation?.anchor.focus();
+    setInterpretation(null);
+  };
+  const interpretationButton = (key: string, label: string, item: { name: string } | null | undefined, text: string) =>
+    <button type="button" className="profile-interpretation-toggle" aria-label={`Show interpretation for ${label}`}
+      aria-expanded={interpretation?.key === key} disabled={!item}
+      onClick={event => {
+        if (!item) return;
+        const anchor = event.currentTarget;
+        setInterpretation(current => current?.key === key ? null : { key, label, name: item.name, text, anchor });
+      }}>→</button>;
   const numberOfChanges = result.transitions.flows.filter((flow: Flow) =>
     flow.source !== flow.target && flow.source !== UNCLASSIFIED && flow.target !== UNCLASSIFIED)
     .reduce((sum: number, flow: Flow) => sum + flow.area_km2, 0);
@@ -488,14 +577,10 @@ export default function AreaProfilePanel({ result, year, selectedClass, onSelect
       {result.administrative_warnings?.map((warning: string) => <p className="err" role="status" key={warning}>{warning}</p>)}
     </div>
     <div className="kpis lulc-kpis profile-summary-primary">
-      <div className="kpi"><b>{prominent?.name ?? "—"}</b>
+      <div className="kpi profile-prominent-kpi">{interpretationButton("lulc", "Prominent land cover", prominent,
+        result.classes.find((item: ClassRecord) => item.code === prominent?.code)?.interpretation?.trim()
+          || INTERPRETATION_PLACEHOLDER)}<b>{prominent?.name ?? "—"}</b>
         <span style={{ padding: "0px" }}>Prominent land cover · {selectedAnnual.year} <br /> {prominent ? `${fmtKm2(prominent.area_km2)} km² · ${chartNumber(prominent.share_of_aoi_percent)}%` : "No classified area"} </span></div>
-      <div className="kpi"><b>{prominentSoil?.name ?? "—"}</b>
-        <span style={{ padding: "0px" }}>Prominent soil texture<br />{prominentSoil ? `  ${fmtKm2(prominentSoil.area_sq_km)} km² · ${chartNumber(prominentSoil.percentage_of_aoi)}%` : ""}</span></div>
-      <div className="kpi"><b>{prominentAquifer?.name ?? "—"}</b>
-        <span style={{ padding: "0px" }}>Prominent aquifer<br />{prominentAquifer ? ` ${fmtKm2(prominentAquifer.area_sq_km)} km² · ${chartNumber(prominentAquifer.percentage_of_aoi)}%` : ""}</span></div>
-    </div>
-    <div className="kpis lulc-kpis profile-summary-secondary">
       {([["Largest net gain", largestGain, "gain"], ["Largest net loss", largestLoss, "loss"]] as const).map(([label, change, tone]) =>
         <div className={`kpi lulc-change-kpi ${tone}`} key={label}
           title="Net area change between the first and last available years may include missing classification.">
@@ -505,6 +590,18 @@ export default function AreaProfilePanel({ result, year, selectedClass, onSelect
             : result.years.length > 1 ? `No net ${tone}` : "Requires at least two years"}</span>
         </div>)}
     </div>
+    <div className="kpis lulc-kpis profile-summary-secondary">
+      <div className="kpi profile-prominent-kpi">{interpretationButton("soil-type", "Prominent soil type", prominentSoilType,
+        prominentSoilType?.interpretation?.trim() || INTERPRETATION_PLACEHOLDER)}<b>{soilTypeSummaryName}</b>
+        <span>Prominent soil type<br />{prominentSoilType ? `${fmtKm2(prominentSoilType.area_sq_km)} km² · ${chartNumber(prominentSoilType.percentage_of_aoi)}%` : result.soil_type_profile ? "No classified area" : "Run Site Profile again to calculate soil type"}</span></div>
+      <div className="kpi profile-prominent-kpi">{interpretationButton("soil", "Prominent soil texture", prominentSoil,
+        prominentSoil?.interpretation?.trim() || "Interpretation is unavailable.")}<b>{prominentSoil?.name ?? "—"}</b>
+        <span>Prominent soil texture<br />{prominentSoil ? `${fmtKm2(prominentSoil.area_sq_km)} km² · ${chartNumber(prominentSoil.percentage_of_aoi)}%` : "No classified area"}</span></div>
+      <div className="kpi profile-prominent-kpi">{interpretationButton("aquifer", "Prominent aquifer", prominentAquifer,
+        prominentAquifer?.interpretation?.trim() || "Interpretation is unavailable.")}<b>{prominentAquifer?.name ?? "—"}</b>
+        <span>Prominent aquifer<br />{prominentAquifer ? `${fmtKm2(prominentAquifer.area_sq_km)} km² · ${chartNumber(prominentAquifer.percentage_of_aoi)}%` : "No classified area"}</span></div>
+    </div>
+    {interpretation && <InterpretationPopover interpretation={interpretation} onClose={closeInterpretation} />}
     <div className="site-profile-tabs" role="tablist" aria-label="Site Profile sections">
       {([["land-cover", "Land Cover"], ["soil-profile", "Soil Profile"], ["aquifer", "Aquifer"]] as const).map(([id, label]) =>
         <button key={id} type="button" role="tab" id={`${tabsId}-${id}-tab`} aria-controls={`${tabsId}-${id}-panel`}
@@ -520,7 +617,7 @@ export default function AreaProfilePanel({ result, year, selectedClass, onSelect
         <XAxis dataKey="year" label={chartXAxisLabel("Year")} tick={{ fontSize: 11, fill: "#69756f" }} />
         <YAxis domain={[0, 100]} allowDataOverflow ticks={[0, 25, 50, 75, 100]} label={chartYAxisLabel("AOI area (%)")}
           tickFormatter={value => `${Math.round(Number(value))}%`} width={65} tick={{ fontSize: 11, fill: "#69756f" }} />
-        <Tooltip content={tooltip} />
+        <ChartTooltip content={tooltip} />
         {classes.map(item => <Bar key={item.code} dataKey={`class_${item.code}`} stackId="area" name={item.name} fill={item.color}>
           {chartData.map((_row: any, index: number) => <Cell key={`${item.code}-${index}`}
             fillOpacity={selectedClass == null || selectedClass === item.code ? 1 : 0.25}
@@ -574,7 +671,9 @@ export default function AreaProfilePanel({ result, year, selectedClass, onSelect
        }. Net gains and losses compare first and last year class areas and may include changes in missing classification.</p></div>
     </div>
     <div role="tabpanel" id={`${tabsId}-soil-profile-panel`} aria-labelledby={`${tabsId}-soil-profile-tab`} hidden={section !== "soil-profile"}>
+      <SoilTypeProfile profile={result.soil_type_profile} />
       <SoilTextureProfile profile={result.soil_profile} />
+      <SoilSources soilTypeProfile={result.soil_type_profile} soilProfile={result.soil_profile} />
     </div>
     <div role="tabpanel" id={`${tabsId}-aquifer-panel`} aria-labelledby={`${tabsId}-aquifer-tab`} hidden={section !== "aquifer"}>
       <AquiferProfile profile={result.aquifer_profile} />

@@ -131,6 +131,12 @@ def test_wetness_thresholds_and_class_area_cover_valid_cells():
     assert stats["mean"] == 8.75
 
 
+def test_slope_percent_class_boundaries():
+    edges = np.degrees(np.arctan(np.array([1., 3., 8., 15., 30.]) / 100))
+    values = np.array([0., *[value for edge in edges for value in (edge - 1e-8, edge)], edges[-1] + 1e-8, np.nan])
+    assert slope_classes(values).tolist() == [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 4, 5, -1]
+
+
 def test_fixed_mad_thresholds_and_class_boundaries():
     thresholds = median_mad_thresholds(np.array([0., 1., 2., 3., 4., np.nan]))
     boundaries = thresholds["thresholds"]

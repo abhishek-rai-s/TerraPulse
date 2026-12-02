@@ -12,8 +12,42 @@ vi.mock("recharts", async importOriginal => {
 });
 
 import ResultsPanel from "./components/ResultsPanel";
+import { withThreeMonthAverage } from "./components/MovingAverage";
 import { chartDecimalPlaces, chartNumber, chartTickNumber, fmtKm2, formatMeasurement } from "./lib/format";
 import { runoffAreaColor, runoffAreaRange } from "./lib/runoff";
+
+describe("three-month moving averages", () => {
+  it("uses three consecutive available months, including zero and across years", () => {
+    const rows = [
+      { month: "2020-11", value: 0 }, { month: "2020-12", value: 3 }, { month: "2021-01", value: 6 },
+      { month: "2021-02", value: null }, { month: "2021-03", value: 9 }, { month: "2021-05", value: 12 },
+      { month: "2021-06", value: 15 }, { month: "2021-07", value: 18 },
+    ];
+    expect(withThreeMonthAverage(rows, row => row.value).map(row => row.moving_average))
+      .toEqual([null, null, 3, null, null, null, null, 15]);
+    expect(withThreeMonthAverage([
+      { month: "2023-01", value: 1 }, { month: "2023-02", value: Infinity }, { month: "2023-03", value: 3 },
+    ], row => row.value)[2].moving_average).toBeNull();
+  });
+
+  it("draws the outlined dashed average on both monthly area charts", () => {
+    const monthly = [1, 2, 3, 4].map((value, index) => ({
+      month: `2020-0${index + 1}`, vegetation_km2: value, water_km2: value, observed_pct: 100,
+    }));
+    const result = { monthly, seasonal: [], annual: [], aoi: { area_km2: 5 } };
+    const view = render(<ResultsPanel a={{ result }} waterAnalysis={{ result }} />);
+    for (const [tab, title] of [["Vegetation", "Monthly | Area under Vegetation (km²)"],
+      ["Surface Water", "Monthly | Surface Water Area (km²)"]]) {
+      fireEvent.click(screen.getByRole("tab", { name: tab }));
+      const chart = screen.getByRole("heading", { name: title }).closest(".chartbox")!;
+      expect(chart.textContent).toContain("3-month moving average");
+      expect(chart.querySelector('path.recharts-line-curve[stroke="#222"]')?.getAttribute("stroke-dasharray")).toBe("5 4");
+      expect(chart.querySelector('path.recharts-line-curve[stroke="#fff"]')).toBeTruthy();
+      expect(chart.querySelectorAll(".recharts-bar-rectangle")).toHaveLength(4);
+    }
+    view.unmount();
+  });
+});
 
 describe("annual intensity chart scales", () => {
   it("rounds small measurements to their first significant digit without collapsing ranges", () => {
@@ -114,7 +148,21 @@ describe("annual intensity chart scales", () => {
       expect(section.textContent).toContain("map colour is unavailable");
     });
 
-    it("summarizes terrain relief and slope<5°, without inventing missing values", () => {
+    it("shows the predominant percent-slope class in the summary", () => {
+      const classes = ["0-1%", "1-3%", "3-8%", "8-15%", "15-30%", ">30%"]
+        .map((name, index) => ({ class: name, area_km2: index === 2 ? 3 : 0.4 }));
+      const terrain = { id: "terrain", status: "completed", result: { source: { resolution_m: 1000 }, summary: {
+        elevation: {}, aoi_pixels: 5, slope_classes: classes,
+      } } };
+      const view = render(<ResultsPanel a={null} terrainAnalysis={terrain} />);
+      fireEvent.click(within(view.container).getByRole("tab", { name: "Terrain" }));
+      expect(view.container.querySelector('[aria-label="Terrain summary"]')?.textContent)
+        .toContain("Gently sloping (3-8%)Predominant slope · 3.00 km² (60.0% of total AOI)");
+      expect(view.container.querySelector('[aria-label="Slope classes"]')?.textContent)
+        .toContain("Nearly level (0-1%)");
+    });
+
+    it("summarizes legacy terrain relief and slope<5°, without inventing missing values", () => {
       const slopeClasses = [
         { class: "0-2°", area_km2: 1.2, percentage: 30 },
         { class: "2-5°", area_km2: 0.8, percentage: 20 },
@@ -253,10 +301,10 @@ describe("annual intensity chart scales", () => {
       expect(key.querySelector(".terrain-no-data")).toBeTruthy();
       expect(section.querySelector(".terrain-class-list")).toBeNull();
       fireEvent.mouseEnter(bars()[1]);
-      await waitFor(() => expect(section.querySelector(".terrain-chart-tooltip")?.textContent)
+      await waitFor(() => expect([...document.body.querySelectorAll(".floating-chart-tooltip .terrain-chart-tooltip")].at(-1)?.textContent)
         .toBe("0.50–1.50 TWI2.00 km² of valid AOI"));
       fireEvent.mouseEnter(bars()[0]);
-      await waitFor(() => expect(section.querySelector(".terrain-chart-tooltip")?.textContent)
+      await waitFor(() => expect([...document.body.querySelectorAll(".floating-chart-tooltip .terrain-chart-tooltip")].at(-1)?.textContent)
         .toBe("0.00–0.50 TWI1.00 km² of valid AOI"));
 
       view.rerender(<ResultsPanel a={null} wetnessLegend={legend} terrainAnalysis={{ ...terrain, result: { ...terrain.result, summary: {
@@ -311,7 +359,7 @@ describe("annual intensity chart scales", () => {
         runoffAreaColor(feature.properties.contributing_area_km2, areaRange)));
       expect(bars[0].getAttribute("stroke")).toBe("#aebbc2");
       fireEvent.mouseEnter(bars[0]);
-      await waitFor(() => expect(section.querySelector(".terrain-chart-tooltip")?.textContent)
+      await waitFor(() => expect([...document.body.querySelectorAll(".floating-chart-tooltip .terrain-chart-tooltip")].at(-1)?.textContent)
         .toContain("Median catchment area: 1.00 km²"));
 
       const uniform = features.map(feature => ({ ...feature,
@@ -410,11 +458,11 @@ describe("annual intensity chart scales", () => {
         .toBe("0-2° · 25.00%2-5° · 50.00%No data · 25.00%");
       fireEvent.mouseEnter(bars[1]);
       await waitFor(() => {
-        expect(section.querySelector(".terrain-chart-tooltip")?.textContent).toBe("2-5°0.0005 km² (50.00%)");
+        expect([...document.body.querySelectorAll(".floating-chart-tooltip .terrain-chart-tooltip")].at(-1)?.textContent).toBe("2-5°0.0005 km² (50.00%)");
       });
       fireEvent.mouseEnter(bars[0]);
       await waitFor(() => {
-        expect(section.querySelector(".terrain-chart-tooltip")?.textContent).toBe("0-2°0.0002 km² (25.00%)");
+        expect([...document.body.querySelectorAll(".floating-chart-tooltip .terrain-chart-tooltip")].at(-1)?.textContent).toBe("0-2°0.0002 km² (25.00%)");
       });
     });
 

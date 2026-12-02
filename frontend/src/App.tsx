@@ -4,22 +4,32 @@ import L from "leaflet";
 import { get, post, upload, preview, terrainPreview, areaProfilePreview, searchPlaces, ApiError } from "./api";
 import Logo from "./components/Logo";
 import MapView, { CoverageLayer, Overlay, SearchLocation, TerrainOverlay } from "./components/MapView";
-import type { CatchmentFeature, RunoffFeature, RunoffNetwork } from "./components/MapView";
+import type { CatchmentFeature, GroundwaterStationPoint, ProfileVector, RunoffFeature, RunoffNetwork } from "./components/MapView";
 import RunoffControls from "./components/RunoffControls";
 import { BOUNDARY_LEVELS, BOUNDARY_STYLES, CSS_LINE_TYPES } from "./boundaryStyles";
 import type { BoundaryTileManifest } from "./components/AdministrativeBoundaryTiles";
 import ResultsPanel from "./components/ResultsPanel";
+import type { GroundwaterMapData, GroundwaterProgress, GroundwaterRefresh, GroundwaterRefreshResponse } from "./components/GroundwaterPanel";
 import DownloadDialog from "./components/DownloadDialog";
-import TerrainResults from "./components/TerrainResults";
 import WorkspaceStatusBar from "./components/WorkspaceStatusBar";
 import type { MapViewSummary } from "./components/WorkspaceStatusBar";
 import { reduce, initial, Tool } from "./lib/drawing";
 import { Box, boxPolygon } from "./lib/bounds";
-import { comparisonLeftCandidates, findAvailablePeriod, previousYearPeriod } from "./lib/comparison";
+import { comparisonLeftCandidates, findAvailablePeriod } from "./lib/comparison";
 import { chartDecimalPlaces, chartNumber, formatMeasurement, storeChip } from "./lib/format";
+import { parseCoordinateSearch } from "./lib/coordinates";
 
 const KINDS: [string, string][] = [["class", "Monthly"], ["season", "Season"], ["annual", "Annual"]];
 const DONE = ["completed", "failed", "interrupted"];
+const ANALYSES = [
+  { id: "area_profile", label: "Site Profile" },
+  { id: "terrain", label: "Terrain" },
+  { id: "vegetation", label: "Vegetation" },
+  { id: "water", label: "Surface water" },
+  { id: "groundwater", label: "Groundwater" },
+] as const;
+type AnalysisSelection = typeof ANALYSES[number]["id"];
+const ALL_ANALYSES: AnalysisSelection[] = ANALYSES.map(item => item.id);
 type AnalysisBatch = {
   id: string;
   run_id: string | null;
@@ -59,6 +69,28 @@ export function batchProgress(batch: Pick<AnalysisBatch, "step" | "status"> & { 
   }
   return batch.status === "completed" ? 100 : Math.min(99, Math.floor(100 * (batch.step + fraction) / 5));
 }
+export function fiveStageProgress(batch: Pick<AnalysisBatch, "step" | "status" | "sequence_version">,
+  analysis: Parameters<typeof batchProgress>[1], groundwater: GroundwaterRefresh | null,
+  selected: readonly AnalysisSelection[] = ALL_ANALYSES) {
+  const stages: AnalysisSelection[] = batch.sequence_version === 1
+    ? ["terrain", "terrain", "vegetation", "water", "area_profile"]
+    : ["area_profile", "terrain", "terrain", "vegetation", "water"];
+  const weights = stages.map(stage => selected.includes(stage) ? (stage === "terrain" ? 0.5 : 1) : 0);
+  const done = batch.status === "completed" ? 5 : Math.min(batch.step, 5);
+  const fraction = batch.status === "running" ? Math.max(0, batchProgress(batch, analysis) / 20 - batch.step) : 0;
+  const batchUnits = weights.slice(0, done).reduce<number>((sum, weight) => sum + weight, 0) +
+    (weights[done] ?? 0) * fraction;
+  const groundwaterDone = selected.includes("groundwater") && groundwater != null && groundwater.status !== "loading";
+  const gwProgress = groundwater?.status === "loading" ? groundwater.progress : undefined;
+  const groundwaterFraction = selected.includes("groundwater") && gwProgress && gwProgress.total > 0
+    ? Math.max(0, Math.min(1, gwProgress.done / gwProgress.total)) * 0.95 : 0;
+  const completed = batch.sequence_version === 1
+    ? Number(selected.includes("terrain") && done >= 2) + Number(selected.includes("vegetation") && done >= 3) + Number(selected.includes("water") && done >= 4) + Number(selected.includes("area_profile") && done >= 5)
+    : Number(selected.includes("area_profile") && done >= 1) + Number(selected.includes("terrain") && done >= 3) + Number(selected.includes("vegetation") && done >= 4) + Number(selected.includes("water") && done >= 5);
+  const maximum = batch.status === "queued" || batch.status === "running" || groundwater?.status === "loading" ? 99 : 100;
+  return { percent: Math.min(maximum, Math.floor((batchUnits + Number(groundwaterDone) + groundwaterFraction) * 100 / selected.length)),
+    completed: completed + Number(groundwaterDone) };
+}
 function mapLayer(product: string, kind: string, period: string) {
   if (product !== "water") return `${kind}:${period}`;
   if (kind === "annual") return `annual:${period}`;
@@ -68,6 +100,13 @@ function mapLayer(product: string, kind: string, period: string) {
 function defaultComparisonPeriods(kind: string, periods: string[]): [string, string] {
   const latest = periods[periods.length - 1] ?? "";
   return [comparisonLeftCandidates(kind, periods, latest)[0] ?? latest, latest];
+}
+export function fitGroundwaterStations(map: Pick<L.Map, "invalidateSize" | "fitBounds"> | null, stations: GroundwaterStationPoint[]) {
+  const points = stations.filter(station => Number.isFinite(station.latitude) && Number.isFinite(station.longitude))
+    .map(station => L.latLng(station.latitude, station.longitude));
+  if (!map || !points.length) return;
+  map.invalidateSize({ pan: false });
+  map.fitBounds(L.latLngBounds(points), { padding: [40, 40], maxZoom: 14 });
 }
 
 export function MapLayerLegend({ name, legend, visible, onChange }: {
@@ -121,15 +160,20 @@ export default function App() {
   const [areaProfileOverlay, setAreaProfileOverlay] = useState<Overlay | null>(null);
   const [areaProfileLegend, setAreaProfileLegend] = useState<any>(null);
   const [areaProfileVisible, setAreaProfileVisible] = useState(false);
-  const [groundwaterMapData, setGroundwaterMapData] = useState<any>(null);
-  const [groundwaterMapVisible, setGroundwaterMapVisible] = useState(false);
+  const [profileVectorVisibility, setProfileVectorVisibility] = useState({ soil: false, aquifer: false });
+  const [profileVectors, setProfileVectors] = useState<Partial<Record<"soil" | "aquifer", { id: string; data: ProfileVector }>>>({});
+  const [profileVectorErrors, setProfileVectorErrors] = useState<Partial<Record<"soil" | "aquifer", string>>>({});
+  const [groundwaterMapData, setGroundwaterMapData] = useState<GroundwaterMapData | null>(null);
+  const [groundwaterRefresh, setGroundwaterRefresh] = useState<GroundwaterRefresh | null>(null);
+  const groundwaterRequestId = useRef(0);
   const [groundwaterStationsVisible, setGroundwaterStationsVisible] = useState(false);
-  const onGroundwaterMapDataChange = useCallback((value: any) => {
-    setGroundwaterMapData((current: any) => value ? { ...current, ...value } : null);
-  }, []);
+  const onGroundwaterMapDataChange = useCallback((value: GroundwaterMapData | null) => setGroundwaterMapData(value), []);
   const [areaProfileError, setAreaProfileError] = useState("");
   const areaProfileIdentifyRequest = useRef(0);
   const [analysisBatch, setAnalysisBatch] = useState<AnalysisBatch | null>(null);
+  const [selectedAnalyses, setSelectedAnalyses] = useState<AnalysisSelection[]>(ALL_ANALYSES);
+  const [runAnalyses, setRunAnalyses] = useState<AnalysisSelection[]>(ALL_ANALYSES);
+  const [analysisChoicesOpen, setAnalysisChoicesOpen] = useState(false);
   const [terrainOverlays, setTerrainOverlays] = useState<TerrainOverlay[]>([]);
   const [terrainOverlayAnalysisId, setTerrainOverlayAnalysisId] = useState<string | null>(null);
   const [terrainVisibility, setTerrainVisibility] = useState<Record<string, boolean>>({ elevation_m: false });
@@ -203,9 +247,25 @@ export default function App() {
   const basemapPopover = useRef<HTMLDivElement>(null);
   const opacityToggle = useRef<HTMLButtonElement>(null);
   const opacityPopover = useRef<HTMLDivElement>(null);
+  const analysisChoices = useRef<HTMLDivElement>(null);
 
   useEffect(() => { get("/api/config").then(c => { setCfg(c); setStore(c.store); setBasemapId(c.default_basemap); setY0(Math.max(c.start_year, c.water_start_year ?? c.start_year)); setY1(new Date().getFullYear()); }).catch(e => setFatal(e.message)); }, []);
   useEffect(() => { const h = setInterval(() => get("/api/store/status").then(setStore).catch(() => {}), 8000); return () => clearInterval(h); }, []);
+  useEffect(() => {
+    if (!analysisChoicesOpen) return;
+    const closeOnOutsideClick = (event: PointerEvent) => {
+      if (!analysisChoices.current?.contains(event.target as Node)) setAnalysisChoicesOpen(false);
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setAnalysisChoicesOpen(false);
+    };
+    document.addEventListener("pointerdown", closeOnOutsideClick);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutsideClick);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [analysisChoicesOpen]);
   useEffect(() => {
     if (!helpOpen) return;
     const closeOnOutsideClick = (event: PointerEvent) => {
@@ -336,7 +396,8 @@ export default function App() {
         const response = await get<CoverageLayer & { message?: string | null }>(`/api/coverage?${params}`);
         if (!disposed && id === requestId) {
           setCoverage(response);
-          setCoverageMessage(response.message ?? "");
+          setCoverageMessage(response.features.some(feature => !feature.properties.cached_bounds)
+            ? "Coverage zoom requires a backend restart." : response.message ?? "");
         }
       } catch (error) {
         if (!disposed && id === requestId) {
@@ -357,8 +418,7 @@ export default function App() {
       window.clearTimeout(timer);
       mapInstance.off("moveend", scheduleLoad);
     };
-  }, [mapInstance, coverageVisible, store?.last_processed_at]);
-  const years: number[] = store?.years_available ?? [];
+  }, [mapInstance, coverageVisible, store?.last_processed_at, groundwaterRefresh?.status]);
   const firstSelectableYear = cfg ? Math.max(cfg.start_year, cfg.water_start_year ?? cfg.start_year) : 0;
   const selectableYears = cfg ? Array.from({ length: new Date().getFullYear() - firstSelectableYear + 1 }, (_, i) => firstSelectableYear + i) : [];
 
@@ -371,6 +431,15 @@ export default function App() {
   const tool = (t: Tool) => dispatch({ t: "selectTool", tool: draw.tool === t ? "none" : t });
   const clear = () => {
     runTiming.current = null;
+    groundwaterRequestId.current++;
+    if (analysisBatch?.run_id && groundwaterRefresh?.status === "loading") {
+      void post(`/api/analysis-batches/${analysisBatch.id}/cancel`, {}).catch(error => {
+        setRunErr(`Could not cancel groundwater: ${error instanceof Error ? error.message : "request failed"}`);
+      });
+    }
+    setGroundwaterRefresh(null);
+    setGroundwaterMapData(null);
+    setSubmitting(false);
     void post<{ cancelled: number; requested: number }>("/api/jobs/cancel-all", {}).catch(error => {
       setRunErr(`Could not cancel background jobs: ${error instanceof Error ? error.message : "request failed"}`);
     });
@@ -386,10 +455,16 @@ export default function App() {
 
   // ---- analysis lifecycle
   const run = async () => {
+    const selected = [...selectedAnalyses];
     const clickedAt = new Date().toISOString();
     const clickedPerf = performance.now();
     runTiming.current = null;
+    const groundwaterId = ++groundwaterRequestId.current;
+    setGroundwaterRefresh(null);
+    setGroundwaterMapData(null);
     setSubmitting(true);
+    setRunAnalyses(selected);
+    setAnalysisChoicesOpen(false);
     setCoverageVisible(false);
     setRunErr(""); setVegetationAnalysis(null); setWaterAnalysis(null); setTerrainAnalysis(null); setAreaProfileAnalysis(null); setAreaProfileYear(null); setAreaProfileClass(null); setAreaProfileOverlay(null); setAreaProfileError(""); setAnalysisBatch(null); setTerrainOverlays([]); setTerrainVisibility({ elevation_m: false }); setTerrainContoursVisible(false); setTerrainError(""); setContourLabelError(""); setAnalysisProduct("vegetation"); setVegetationOverlay(null); setWaterOverlay(null); setVegetationLegend(null); setWaterLegend(null); setLayers(null); setKind("class"); setSel(""); setPlaying(false); setMapDisplayMode("timeline"); setCompareOverlays(null); setCompareLegends(null); setCompareError(""); setVegetationVisible(true); setWaterVisible(true); setAreaProfileVisible(false);
     setClimateSelection({ geometry: geom, startYear: y0, endYear: y1 });
@@ -397,9 +472,14 @@ export default function App() {
     try {
       const { id, run_id: runId } = await post<{ id: string; run_id: string }>("/api/analysis-batches", {
         ...body,
+        selected_analyses: selected,
         client_started_at: clickedAt,
         aoi_area_km2: info?.area_km2,
       });
+      if (groundwaterId !== groundwaterRequestId.current) {
+        await post(`/api/analysis-batches/${id}/cancel`, {});
+        return;
+      }
       const responseReceivedAt = new Date().toISOString();
       runTiming.current = {
         runId,
@@ -414,12 +494,22 @@ export default function App() {
       }).catch(error => {
         setRunErr(`Could not record run response timing: ${error instanceof Error ? error.message : "request failed"}`);
       });
-      setAnalysisBatch({ id, run_id: runId, status: "queued", step: 0, sequence_version: 2, terrain_id: null, runoff_id: null,
+      setAnalysisBatch({ id, run_id: runId, status: "queued", step: 0, sequence_version: 3, terrain_id: null, runoff_id: null,
         vegetation_id: null, water_id: null, area_profile_id: null, errors: [], last_error: null });
+      if (selected.includes("groundwater") && groundwaterId === groundwaterRequestId.current) {
+        setGroundwaterRefresh({ status: "loading" });
+        void post<GroundwaterRefreshResponse>("/api/groundwater/refresh", {
+          ...body, run_id: runId, ...(!selected.includes("terrain") ? { prepare_aoi_dem: true } : {}),
+        }).then(response => {
+          if (groundwaterId === groundwaterRequestId.current) setGroundwaterRefresh({ status: "success", response });
+        }).catch(error => {
+          if (groundwaterId === groundwaterRequestId.current) setGroundwaterRefresh({ status: "error", error: error instanceof Error ? error.message : "request failed" });
+        });
+      }
     } catch (reason) {
       setRunErr(`Could not start analyses: ${reason instanceof Error ? reason.message : "request failed"}`);
     } finally {
-      setSubmitting(false);
+      if (groundwaterId === groundwaterRequestId.current) setSubmitting(false);
     }
   };
   useEffect(() => {
@@ -437,6 +527,23 @@ export default function App() {
     }, 1000);
     return () => { cancelled = true; clearInterval(timer); };
   }, [analysisBatch?.id, analysisBatch?.status]);
+  useEffect(() => {
+    const runId = analysisBatch?.run_id;
+    if (!runId || groundwaterRefresh?.status !== "loading") return;
+    let cancelled = false;
+    const timer = setInterval(() => {
+      void get<GroundwaterProgress | null>(`/api/groundwater/refresh/${encodeURIComponent(runId)}/progress`)
+        .then(progress => {
+          if (!cancelled && progress) {
+            setGroundwaterRefresh(current => current?.status === "loading" ? { ...current, progress } : current);
+            setRunErr(current => current.startsWith("Could not update groundwater progress:") ? "" : current);
+          }
+        }).catch(reason => {
+          if (!cancelled) setRunErr(`Could not update groundwater progress: ${reason instanceof Error ? reason.message : "request failed"}`);
+        });
+    }, 1000);
+    return () => { cancelled = true; clearInterval(timer); };
+  }, [analysisBatch?.run_id, groundwaterRefresh?.status]);
   useEffect(() => {
     if (!analysisBatch) return;
     let cancelled = false;
@@ -484,6 +591,42 @@ export default function App() {
     setAreaProfileYear(Number.isFinite(periodYear) && sel ? periodYear : available[available.length - 1]);
   }, [areaProfileAnalysis?.result, sel]);
   useEffect(() => {
+    setProfileVectorVisibility({ soil: false, aquifer: false });
+    setProfileVectors({});
+    setProfileVectorErrors({});
+  }, [areaProfileAnalysis?.id]);
+  useEffect(() => {
+    const id = areaProfileAnalysis?.id;
+    if (!id || areaProfileAnalysis?.status !== "completed") return;
+    let cancelled = false;
+    for (const dataset of ["soil", "aquifer"] as const) {
+      if (!profileVectorVisibility[dataset] || profileVectors[dataset]?.id === id) continue;
+      void get<ProfileVector>(`/api/area-profiles/${id}/vector-profile/${dataset}?view=${dataset === "aquifer" ? "major" : "principal"}`).then(data => {
+        if (!cancelled) {
+          setProfileVectors(current => ({ ...current, [dataset]: { id, data } }));
+          setProfileVectorErrors(current => ({ ...current, [dataset]: "" }));
+        }
+      }).catch(error => {
+        if (!cancelled) setProfileVectorErrors(current => ({ ...current, [dataset]: error instanceof Error ? error.message : `Could not load ${dataset} map.` }));
+      });
+    }
+    return () => { cancelled = true; };
+  }, [areaProfileAnalysis?.id, areaProfileAnalysis?.status, profileVectorVisibility, profileVectors]);
+  const visibleProfileVectors = (["soil", "aquifer"] as const).flatMap(dataset => {
+    const vector = profileVectors[dataset];
+    if (!profileVectorVisibility[dataset] || !vector || vector.id !== areaProfileAnalysis?.id) return [];
+    const data = dataset === "aquifer" ? {
+      ...vector.data,
+      features: vector.data.features.map(feature => {
+        const principal = areaProfileAnalysis.result?.aquifer_profile?.principal_aquifers?.find(
+          (item: any) => item.name === feature.properties.principal_name);
+        const major = principal?.major_aquifers?.find((item: any) => item.name === (feature.properties.major_name ?? "Subtype not specified"));
+        return { ...feature, properties: { ...feature.properties, color: major?.shade ?? feature.properties.color } };
+      }),
+    } : vector.data;
+    return [{ id: `${dataset}-${vector.id}`, dataset, data, opacity }];
+  });
+  useEffect(() => {
     const id = areaProfileAnalysis?.id;
     if (!id || areaProfileAnalysis?.status !== "completed" || areaProfileYear == null || !areaProfileVisible ||
         mapDisplayMode !== "timeline" || !areaProfileAnalysis.result?.years.includes(areaProfileYear)) {
@@ -508,10 +651,7 @@ export default function App() {
   useEffect(() => () => {
     if (areaProfileOverlay?.url) URL.revokeObjectURL(areaProfileOverlay.url);
   }, [areaProfileOverlay?.url]);
-  useEffect(() => () => {
-    if (groundwaterMapData?.url) URL.revokeObjectURL(groundwaterMapData.url);
-  }, [groundwaterMapData?.url]);
-  useEffect(() => { setGroundwaterMapData(null); setGroundwaterMapVisible(false); setGroundwaterStationsVisible(false); }, [geom]);
+  useEffect(() => { setGroundwaterMapData(null); setGroundwaterStationsVisible(false); }, [geom]);
   useEffect(() => () => { areaProfileIdentifyRequest.current++; },
     [areaProfileAnalysis?.id, areaProfileYear, mapDisplayMode, compareLeftPeriod, compareRightPeriod]);
   const identifyAreaProfilePoint = useCallback(async (point: { lat: number; lng: number }) => {
@@ -898,10 +1038,21 @@ export default function App() {
   const submitLocationSearch = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const query = searchQuery.trim();
-    if (query.length < 2) { setSearchError("Enter at least 2 characters to search."); return; }
     const requestId = ++searchRequest.current;
-    setSearchBusy(true); setSearchError(""); setSearchStatus(""); setSearchResults([]);
+    setSearchBusy(false); setSearchError(""); setSearchStatus(""); setSearchResults([]);
     setSearchPanelOpen(true);
+    if (query.length < 2) { setSearchError("Enter at least 2 characters to search."); return; }
+    const coordinates = parseCoordinateSearch(query);
+    if (coordinates) {
+      if ("error" in coordinates) { setSearchError(coordinates.error); return; }
+      const { lat, lon } = coordinates;
+      const [west, south, east, north] = cfg.region_bounds as Box;
+      const inside_region = lon >= west && lon <= east && lat >= south && lat <= north;
+      selectSearchResult({ lat, lon, name: query, inside_region, exactCoordinate: true });
+      if (!inside_region) setSearchPanelOpen(true);
+      return;
+    }
+    setSearchBusy(true);
     try {
       const response = await searchPlaces<{ results: SearchLocation[] }>(query);
       if (requestId !== searchRequest.current) return;
@@ -922,12 +1073,13 @@ export default function App() {
 
   const basemap = useMemo(() => cfg?.basemaps.find((b: any) => b.id === basemapId) ?? cfg?.basemaps[0], [cfg, basemapId]);
   const areaProfileBusy = !!(areaProfileAnalysis && ["queued", "running"].includes(areaProfileAnalysis.status));
-  const busy = submitting || areaProfileBusy || !!(analysisBatch && ["queued", "running"].includes(analysisBatch.status)) || [vegetationAnalysis, waterAnalysis, terrainAnalysis].some(analysis => analysis && !DONE.includes(analysis.status));
-  const canRun = !!geom && y0 !== "" && y1 !== "" && y0 <= y1 && !busy && store?.ready;
-  const showAnalysisPanel = [vegetationAnalysis, waterAnalysis, terrainAnalysis, areaProfileAnalysis].some(analysis => analysis?.status === "completed" && !!analysis.result);
+  const busy = submitting || areaProfileBusy || groundwaterRefresh?.status === "loading" || !!(analysisBatch && ["queued", "running"].includes(analysisBatch.status)) || [vegetationAnalysis, waterAnalysis, terrainAnalysis].some(analysis => analysis && !DONE.includes(analysis.status));
+  const canRun = !!geom && y0 !== "" && y1 !== "" && y0 <= y1 && !busy && store?.ready && cfg?.selective_analysis === true && selectedAnalyses.length > 0;
+  const hasCompletedAnalysis = [vegetationAnalysis, waterAnalysis, terrainAnalysis, areaProfileAnalysis].some(analysis => analysis?.status === "completed" && !!analysis.result);
+  const showAnalysisPanel = !!analysisBatch || hasCompletedAnalysis;
   useEffect(() => {
-    if (showAnalysisPanel) zoomAoi();
-  }, [showAnalysisPanel, zoomAoi]);
+    if (hasCompletedAnalysis) zoomAoi();
+  }, [hasCompletedAnalysis, zoomAoi]);
   useEffect(() => {
     const timing = runTiming.current;
     if (!timing || timing.reported || timing.runId !== analysisBatch?.run_id ||
@@ -974,15 +1126,27 @@ export default function App() {
 
   const productLabel = (product: string) => product === "water" ? "Surface Water" : product === "terrain" ? "Terrain" : "Vegetation";
   const legacyBatch = analysisBatch?.sequence_version === 1;
-  const steps = legacyBatch ? ["Terrain", "Vegetation", "Surface Water", "Site Profile"] : ["Site Profile", "Terrain", "Vegetation", "Surface Water"];
-  const displayStep = analysisBatch ? legacyBatch ? Math.max(0, analysisBatch.step - 1)
-    : analysisBatch.step <= 1 ? analysisBatch.step : analysisBatch.step - 1 : 0;
+  const steps = legacyBatch ? ["Terrain", "Runoff", "Vegetation", "Surface Water", "Site Profile"] : ["Site Profile", "Terrain", "Runoff", "Vegetation", "Surface Water"];
+  const displayStep = analysisBatch?.step ?? 0;
   const statusAnalysis = legacyBatch
     ? analysisBatch?.step === 0 ? terrainAnalysis : analysisBatch?.step === 2 ? vegetationAnalysis : analysisBatch?.step === 3 ? waterAnalysis : analysisBatch?.step === 4 ? areaProfileAnalysis : null
     : analysisBatch?.step === 0 ? areaProfileAnalysis : analysisBatch?.step === 1 ? terrainAnalysis : analysisBatch?.step === 3 ? vegetationAnalysis : analysisBatch?.step === 4 ? waterAnalysis : null;
   const pr = statusAnalysis?.progress;
-  const pct = analysisBatch ? batchProgress(analysisBatch, statusAnalysis) : 0;
+  const progressVisible = busy;
+  const groupedProgress = analysisBatch ? fiveStageProgress(analysisBatch, statusAnalysis, groundwaterRefresh, runAnalyses) : null;
+  const pct = groupedProgress?.percent ?? 0;
+  const groupedSteps: { id: AnalysisSelection; label: string; last: number }[] = legacyBatch
+    ? [{ id: "terrain", label: "Terrain / Runoff", last: 1 }, { id: "vegetation", label: "Vegetation", last: 2 }, { id: "water", label: "Surface Water", last: 3 }, { id: "area_profile", label: "Site Profile", last: 4 }]
+    : [{ id: "area_profile", label: "Site Profile", last: 0 }, { id: "terrain", label: "Terrain / Runoff", last: 2 }, { id: "vegetation", label: "Vegetation", last: 3 }, { id: "water", label: "Surface Water", last: 4 }];
   const batchErrors = analysisBatch?.errors ?? [];
+  const activeProcesses = [
+    analysisBatch?.status === "running" ? steps[displayStep] ?? "Finishing" : null,
+    groundwaterRefresh?.status === "loading" ? "Groundwater" : null,
+  ].filter(Boolean);
+  const currentGroup = groupedSteps.findIndex(step => displayStep <= step.last);
+  const queuedSteps = currentGroup < 0 || !analysisBatch || !["queued", "running"].includes(analysisBatch.status)
+    ? [] : groupedSteps.slice(currentGroup + (analysisBatch.status === "running" ? 1 : 0)).filter(step => runAnalyses.includes(step.id)).map(step => step.label);
+  const progressErrors = [...batchErrors, runErr, analysisBatch?.status === "failed" || analysisBatch?.status === "cancelled" ? analysisBatch.last_error : null].filter(Boolean);
   const downloadStatus = store ? storeChip(store) : null;
 
   return (<div className="shell">
@@ -999,7 +1163,7 @@ export default function App() {
       <div className="map-search" ref={searchPanel}>
         <form className="map-search-form" onSubmit={submitLocationSearch} role="search">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.3" /><path d="m15.5 15.5 5 5" /></svg>
-          <input value={searchQuery} onChange={e => { setSearchQuery(e.target.value); setSearchPanelOpen(false); setSearchResults([]); setSearchStatus(""); setSearchError(""); }} placeholder="Search places or addresses" aria-label="Search places or addresses" />
+          <input value={searchQuery} onChange={e => { searchRequest.current++; setSearchBusy(false); setSearchQuery(e.target.value); setSearchPanelOpen(false); setSearchResults([]); setSearchStatus(""); setSearchError(""); }} placeholder="Search places, addresses or lat, lon" aria-label="Search places, addresses or latitude, longitude" />
           <button type="submit" aria-label="Search locations" disabled={searchBusy}>
             {searchBusy ? <span className="search-spinner" aria-hidden="true" /> : "Search"}
           </button>
@@ -1068,10 +1232,36 @@ export default function App() {
         </section>
         <section className="step analyse-step"><h3><b>3</b> Analysis</h3>
           <p className="analysis-products"> </p>
-          <button className="primary block analysis-run-button" disabled={!canRun} onClick={run}>
-            {!busy && <svg aria-hidden="true" viewBox="0 0 16 16"><path d="M5 3.5 12 8l-7 4.5v-9Z" /></svg>}
-            {busy ? "Working…" : "Run analysis"}
-          </button>
+          <div className="analysis-run-control" ref={analysisChoices}>
+            <div className="analysis-run-split">
+              <button className="primary analysis-run-button" disabled={!canRun} onClick={run}>
+                {!busy && <svg aria-hidden="true" viewBox="0 0 16 16"><path d="M5 3.5 12 8l-7 4.5v-9Z" /></svg>}
+                {busy ? "Working…" : "Run analysis"}
+              </button>
+              <button type="button" className="primary analysis-choices-toggle" aria-label="Select analyses"
+                aria-expanded={analysisChoicesOpen} aria-controls="analysis-choices" disabled={busy}
+                onClick={() => setAnalysisChoicesOpen(value => !value)}>▾</button>
+            </div>
+            {analysisChoicesOpen && <div id="analysis-choices" className="analysis-choices" role="group" aria-label="Analyses to run">
+              <label>
+                <input type="checkbox" checked={selectedAnalyses.length === ALL_ANALYSES.length}
+                  ref={node => { if (node) node.indeterminate = selectedAnalyses.length > 0 && selectedAnalyses.length < ALL_ANALYSES.length; }}
+                  onChange={event => setSelectedAnalyses(event.target.checked ? ALL_ANALYSES : [])} />
+                <span>Select all</span>
+              </label>
+              {ANALYSES.map(item => <label key={item.id}>
+                <input type="checkbox" checked={selectedAnalyses.includes(item.id)} onChange={event => {
+                  const checked = event.target.checked;
+                  setSelectedAnalyses(current => checked
+                    ? ANALYSES.filter(option => option.id === item.id || current.includes(option.id)).map(option => option.id)
+                    : current.filter(id => id !== item.id));
+                }} />
+                <span>{item.label}</span>
+              </label>)}
+              <div className="analysis-choices-note">Select at least one analysis.</div>
+            </div>}
+          </div>
+          {cfg.selective_analysis !== true && <p className="err" role="alert">Restart the backend and worker to enable analysis selection.</p>}
         </section>
         <section className="step download-step"><h3><b>4</b> Download</h3>
           <div className="download-options">
@@ -1081,10 +1271,11 @@ export default function App() {
           </div>
         </section>
     </aside>
-    <div className={`controls-statusbar${busy ? " is-busy" : ""}`} role={runErr || batchErrors.length || analysisBatch?.status === "failed" || vegetationAnalysis?.status === "failed" || waterAnalysis?.status === "failed" || terrainAnalysis?.status === "failed" || areaProfileAnalysis?.status === "failed" || areaProfileError || aoiErr || draw.error ? "alert" : "status"} aria-live="polite">
-      {busy ? <>
+    <div className={`controls-statusbar${progressVisible ? " is-busy" : ""}`} role={runErr || batchErrors.length || analysisBatch?.status === "failed" || vegetationAnalysis?.status === "failed" || waterAnalysis?.status === "failed" || terrainAnalysis?.status === "failed" || areaProfileAnalysis?.status === "failed" || areaProfileError || aoiErr || draw.error ? "alert" : "status"} aria-live="polite">
+      {progressVisible ? <>
         <div className="controls-progress" role="progressbar" aria-label="Analysis progress (estimated by step)" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}><i style={{ width: `${pct}%` }} /></div>
-        <span className="controls-status-message">{batchErrors.length ? `${batchErrors.join(" · ")} · ` : ""}{runErr ? `${runErr} · ` : ""}{!analysisBatch ? "Starting analyses…" : analysisBatch.status === "queued" ? "Waiting for analysis worker…" : `${steps[displayStep] ?? "Finishing"} · ${Math.min(displayStep, steps.length)}/${steps.length} steps finished${pr?.total ? ` · ${statusAnalysis.stage === "cache_check" ? "Checking cached data" : statusAnalysis.stage === "cache" ? "Preparing monthly products" : "Analyzing"} ${pr.done}/${pr.total}` : ""}${displayStep < steps.length - 1 ? ` · Next: ${steps.slice(displayStep + 1).join(", ")}` : ""}`}</span>
+        <span className="controls-status-message">{!analysisBatch ? "Starting analyses…" : `${groupedProgress?.completed ?? 0}/${runAnalyses.length} finished · Ongoing process: ${activeProcesses.join(", ") || (analysisBatch.status === "queued" ? "Waiting for analysis worker" : "Finishing")}${analysisBatch.status === "running" && pr?.total ? ` · ${statusAnalysis.stage === "cache_check" ? "Checking cached data" : statusAnalysis.stage === "cache" ? "Preparing monthly products" : "Analyzing"} ${pr.done}/${pr.total}` : ""}${groundwaterRefresh?.status === "loading" && groundwaterRefresh.progress ? ` · Groundwater groups ${groundwaterRefresh.progress.done}/${groundwaterRefresh.progress.total}, API pages ${groundwaterRefresh.progress.pages}` : ""} · Queued: ${queuedSteps.join(", ") || "None"}`}</span>
+        {progressErrors.length > 0 && <span className="controls-status-message is-error">{progressErrors.join(" · ")}</span>}
       </> : areaProfileError ? <span className="controls-status-message is-error">{areaProfileError}</span>
         : areaProfileAnalysis?.status === "failed" ? <span className="controls-status-message is-error">{areaProfileAnalysis.error ?? "Site Profile processing failed."}</span>
           : runErr ? <span className="controls-status-message is-error">{runErr}</span>
@@ -1097,6 +1288,8 @@ export default function App() {
                   : draw.tool === "rectangle" ? <span className="controls-status-message">Press and drag on the map.</span>
                     : store?.failed_months?.length ? <span className="controls-status-message is-warning">{store.failed_months.length} cell-month product(s) failed; retry the analysis to try again.</span>
                         : <span className="controls-status-message is-empty">&nbsp;</span>}
+      {groundwaterRefresh?.status === "error" && <span className="controls-status-message is-error" role="alert">Groundwater refresh failed: {groundwaterRefresh.error}</span>}
+      {groundwaterRefresh?.status === "success" && groundwaterRefresh.response.failed_requests > 0 && <span className="controls-status-message is-warning" role="alert">Groundwater: {groundwaterRefresh.response.failed_requests} WRIS request group(s) failed.</span>}
       {info?.area_km2 != null && <strong className="controls-status-area">AOI area: {formatMeasurement(Number(info.area_km2))} km²</strong>}
     </div>
     <div className="body">
@@ -1152,13 +1345,32 @@ export default function App() {
                 {areaProfileVisible && (areaProfileOverlay || compareOverlays?.area_profile) && <span className="muted" role="status" style={{ fontSize: 11 }}>Click inside the map to identify a land-cover class.</span>}
                 {areaProfileError && <span className="err" role="alert">{areaProfileError}</span>}
               </div>}
-              {groundwaterMapData && <div className="map-product-legend">
-                <MapLayerLegend name={`Annual Groundwater · ${groundwaterMapData.year}`} legend={groundwaterMapData.legend}
-                  visible={groundwaterMapVisible} onChange={() => setGroundwaterMapVisible(value => !value)} />
-              </div>}
+              {areaProfileAnalysis?.result && (["soil", "aquifer"] as const).map(dataset => {
+                const layer = visibleProfileVectors.find(item => item.dataset === dataset);
+                const items = layer ? [...new Map(layer.data.features.map(feature => {
+                  const properties = feature.properties;
+                  const label = dataset === "aquifer" && properties.principal_name && properties.major_name
+                    ? `${properties.principal_name} — ${properties.name}` : properties.name;
+                  return [label, { label, color: properties.color }] as const;
+                })).values()].sort((a, b) => a.label.localeCompare(b.label)) : [];
+                return <div className="map-product-legend" key={dataset}>
+                  <MapLayerLegend name={dataset === "soil" ? "Soil texture" : "Major aquifers"}
+                    visible={profileVectorVisibility[dataset]} legend={layer ? { type: "classes", items } : null}
+                    onChange={() => {
+                      setProfileVectorErrors(current => ({ ...current, [dataset]: "" }));
+                      setProfileVectorVisibility(current => ({ ...current, [dataset]: !current[dataset] }));
+                    }} />
+                  {profileVectorVisibility[dataset] && !layer && !profileVectorErrors[dataset] && <span className="muted" role="status">Loading map…</span>}
+                  {profileVectorVisibility[dataset] && layer && !items.length && <span className="muted" role="status">No mapped features in this area.</span>}
+                  {profileVectorVisibility[dataset] && profileVectorErrors[dataset] && <span className="err" role="alert">{profileVectorErrors[dataset]}</span>}
+                </div>;
+              })}
               {!!groundwaterMapData?.stations?.length && <div className="map-product-legend">
                 <label className="map-layer-toggle"><input type="checkbox" checked={groundwaterStationsVisible}
-                  onChange={() => setGroundwaterStationsVisible(value => !value)} /><span>Groundwater Stations ({groundwaterMapData.stations.length})</span></label>
+                  onChange={event => {
+                    setGroundwaterStationsVisible(event.target.checked);
+                    if (event.target.checked) fitGroundwaterStations(map.current, groundwaterMapData.stations);
+                  }} /><span>Groundwater Stations ({groundwaterMapData.stations.length})</span></label>
               </div>}
               {terrainAnalysis?.status === "completed" && <>
                 {terrainOverlays.filter(layer => layer.id === "elevation_m" || layer.id === "slope_degrees").map(layer => <div className="map-product-legend" key={layer.id}>
@@ -1204,11 +1416,11 @@ export default function App() {
           </aside>
           <div className="map-canvas">
             <MapView nav={cfg.nav_bounds as Box} region={cfg.region_bounds as Box} basemap={basemap} aoi={geom}
+              profileVectors={visibleProfileVectors}
               vegetationOverlay={mapDisplayMode === "timeline" && vegetationVisible && vegetationOverlay ? { ...vegetationOverlay, opacity } : null}
               waterOverlay={mapDisplayMode === "timeline" && waterVisible && waterOverlay ? { ...waterOverlay, opacity } : null}
               areaProfileOverlay={mapDisplayMode === "timeline" && areaProfileVisible && areaProfileOverlay ? { ...areaProfileOverlay, opacity } : null}
-              groundwaterOverlay={mapDisplayMode === "timeline" && groundwaterMapVisible && groundwaterMapData?.url ? {url:groundwaterMapData.url,bounds:groundwaterMapData.bounds,opacity} : null}
-              groundwaterStations={mapDisplayMode === "timeline" && groundwaterStationsVisible ? groundwaterMapData?.stations ?? null : null}
+              groundwaterStations={groundwaterStationsVisible ? groundwaterMapData?.stations ?? null : null}
               onAreaProfileClick={identifyAreaProfilePoint}
               terrainOverlays={terrainOverlays.map(layer => ({
                 ...layer,
@@ -1280,6 +1492,8 @@ export default function App() {
               ? terrainOverlays.find(layer => layer.id === "twi_class")?.legend : null}
             onTerrainAnalysisChange={setTerrainAnalysis} onTerrainThresholdsChanged={() => setTerrainRefresh(value => value + 1)}
             onGroundwaterMapDataChange={onGroundwaterMapDataChange}
+            groundwaterRefresh={groundwaterRefresh}
+            groundwaterEnabled={runAnalyses.includes("groundwater") && groundwaterRefresh != null && groundwaterRefresh.status !== "loading"}
             activeProduct={analysisProduct} onProductChange={setAnalysisProduct}
             geometry={climateSelection?.geometry ?? geom} startYear={climateSelection?.startYear ?? y0} endYear={climateSelection?.endYear ?? y1}
             runId={analysisBatch?.run_id ?? undefined} />
@@ -1287,6 +1501,7 @@ export default function App() {
       </main>
     </div>
     {downloadOpen && <DownloadDialog onClose={() => setDownloadOpen(false)} vegetation={vegetationAnalysis} water={waterAnalysis} areaProfile={areaProfileAnalysis}
+      groundwaterAvailable={runAnalyses.includes("groundwater") && !!groundwaterRefresh && groundwaterRefresh.status !== "loading"}
       geometry={climateSelection?.geometry ?? geom} startYear={climateSelection?.startYear ?? y0} endYear={climateSelection?.endYear ?? y1}
       onAnalysisUpdate={(product, updated) => product === "water" ? setWaterAnalysis(updated) : setVegetationAnalysis(updated)} />}
     <WorkspaceStatusBar lastUpdated={store?.last_processed_at} view={mapView} downloadSummary={downloadStatus ? `${downloadStatus.text}${downloadStatus.detail ? ` · ${downloadStatus.detail}` : ""}` : undefined} coverageVisible={coverageVisible} coverageAggregated={!!coverage?.aggregated} onCoverageVisibleChange={setCoverageVisible} coverageMessage={coverageMessage} />

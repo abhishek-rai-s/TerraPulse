@@ -15,8 +15,63 @@
       "principal_field": "Aquifer",
       "major_field": "Sub_Aquifer"
     },
+    "ae_subregion": {
+      "path": "data/Shapefiles/INDIA_AESR.gpkg",
+      "layer": "INDIA_AESR",
+      "crs": "EPSG:4326",
+      "category_field": "soil_type"
+    },
     "analysis_crs": "EPSG:7755"
   },
+
+  "soil_types": {
+    "Alluvial-derived Soils (with saline phases)": "#e9c46a",
+    "Brown Forest and Podzolic Soils": "#73513b",
+    "Brown and Red Hill Soils": "#a65e40",
+    "Coastal and Deltaic Alluvium derived Soils": "#78a8a0",
+    "Deep Black soils (with shallow and medium Black Soils as inclusion)": "#403c45",
+    "Desert (saline) Soils": "#d9b786",
+    "Grey Brown Soils": "#958b7e",
+    "Mixed Red and Black Soils": "#8f4850",
+    "Red and Yellow Soils": "#d18449",
+    "Red and lateritic Soils": "#b94732",
+    "Red loamy Soils": "#cf645b",
+    "Saline and Sodic Soils": "#b9a2c2",
+    "Shallow Black Soils (with medium and deep Black Soils as  inclusion)": "#66606c",
+    "Skeletal Soils": "#a5a58d",
+    "Tarai Soils": "#6d9668"
+  },
+
+  "soil_type_interpretations": {
+    "Alluvial-derived Soils (with saline phases)": "Developed from river-deposited sediments, with textures ranging from sandy to clayey. Generally productive, but some areas have salt accumulation that can affect crop growth.",
+    "Brown Forest and Podzolic Soils": "Found mainly in humid, forested hill regions. Usually acidic, with organic matter near the surface and nutrient loss through leaching under high rainfall.",
+    "Brown and Red Hill Soils": "Developed on hilly terrain from weathered rocks. Their depth and texture vary with slope and parent material, and they are often vulnerable to soil erosion.",
+    "Coastal and Deltaic Alluvium derived Soils": "Formed from river and coastal sediments in low-lying plains and deltas. Often fine-textured and moisture-retentive, but may experience waterlogging and salinity.",
+    "Deep Black soils (with shallow and medium Black Soils as inclusion)": "Deep, clay-rich soils, generally developed over basaltic rocks. They retain considerable moisture, swell when wet and develop deep cracks when dry.",
+    "Desert (saline) Soils": "Found in arid regions and characterised by limited moisture, low organic matter and often sandy textures. Salt accumulation can further restrict vegetation growth.",
+    "Grey Brown Soils": "Generally associated with dry to semi-arid environments. They have variable texture and moisture retention, with limited organic matter and possible accumulation of calcium carbonate.",
+    "Mixed Red and Black Soils": "Developed in transitional regions where red and black soil characteristics occur together. Texture, depth, drainage and moisture retention vary considerably across the landscape.",
+    "Red and Yellow Soils": "Formed through weathering of crystalline and metamorphic rocks. Their red or yellow colour comes from iron compounds, and they generally have low organic matter and variable natural fertility.",
+    "Red and lateritic Soils": "Developed under conditions of strong weathering and leaching, often in high-rainfall regions. Rich in iron and aluminium compounds, they are commonly acidic and may have low nutrient availability.",
+    "Red loamy Soils": "Developed from weathered crystalline rocks and contain a mixture of sand and clay. Generally well-drained, with moderate moisture retention and variable natural fertility.",
+    "Saline and Sodic Soils": "Contain excessive soluble salts or exchangeable sodium. Salinity affects water uptake by plants, while sodicity can damage soil structure and reduce water infiltration.",
+    "Shallow Black Soils (with medium and deep Black Soils as  inclusion)": "Clay-rich soils associated mainly with basaltic regions, but generally having limited soil depth. They retain moisture but offer restricted rooting space and can be affected by runoff and erosion.",
+    "Skeletal Soils": "Very shallow soils containing abundant rock fragments and stones. They have limited fine soil material, low water storage and restricted conditions for root development.",
+    "Tarai Soils": "Developed from river-borne sediments along the Himalayan foothills. Generally deep and moisture-retentive, with locally high groundwater levels and drainage-related limitations."
+  },
+
+  "land_cover_interpretations": {
+    "1": "Water: Permanent water bodies such as rivers, lakes, ponds, reservoirs and oceans.",
+    "2": "Trees: Dense, tall woody vegetation, including forests, plantations and mangroves.",
+    "3": "Flooded Vegetation: Vegetated areas mixed with surface water, including wetlands, marshes and rice paddies.",
+    "4": "Crops: Cultivated agricultural fields, including cereals, vegetables, pulses and fallow fields.",
+    "5": "Built Area: Human-made structures and impervious surfaces, including buildings, settlements, roads and infrastructure.",
+    "6": "Bare Ground: Exposed soil, rock or sand with little to no vegetation, including deserts and dry lake beds.",
+    "7": "Snow/Ice: Areas covered by persistent snow or ice, including glaciers and snowfields.",
+    "8": "Clouds: Areas obscured by clouds, where underlying land cover cannot be identified.",
+    "9": "Rangeland: Natural grasslands, shrublands, pastures and sparsely vegetated areas."
+  },
+
   "soil": {
     "categories": {
       "0": {
@@ -52,6 +107,7 @@
     "null": {"name": "Null/Missing", "color": "#d1d5db"},
     "unmapped": {"name": "Unmapped Area", "color": "#f3f4f6"}
   },
+
   "aquifer": {
     "principals": {
       "Alluvium": {
@@ -115,6 +171,7 @@
         "interpretation": "The aquifer formation is not classified in the source dataset. No hydrogeological interpretation is assigned."
       }
     },
+    
     "major_interpretations": {
       "Younger Alluvium": "Recent unconsolidated deposits of clay, silt, sand and calcareous concretions. Groundwater conditions depend on the thickness and arrangement of these sediment layers.",
       "Older Alluvium": "Older sediment deposits containing silt, sand, gravel and lithomargic clay. Sand and gravel layers provide pathways for groundwater movement, while clay layers restrict flow.",

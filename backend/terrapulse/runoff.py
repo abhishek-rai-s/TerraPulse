@@ -12,7 +12,7 @@ import rasterio
 from pyproj import Transformer
 from rasterio.features import geometry_mask
 from shapely import transform as transform_geometry
-from shapely.geometry import LineString, Point, mapping, shape
+from shapely.geometry import LineString, Point, mapping
 
 
 def upstream_cells(downstream, valid, outlet, check_cancel=lambda: None):

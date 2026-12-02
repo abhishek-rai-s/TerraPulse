@@ -3,7 +3,6 @@ from __future__ import annotations
 import csv, datetime as dt, io, json, logging, os, shutil, time, uuid, zipfile
 from contextlib import nullcontext
 from dataclasses import dataclass
-from pathlib import Path
 import numpy as np, rasterio
 from rasterio import features
 from rasterio.enums import Resampling
@@ -14,7 +13,7 @@ from . import __version__
 from .core import classify, from_i16, CLASS_VEG, CLASS_NODATA
 from .db import hash_json
 from .dates import current_label
-from .render import ANNUAL_CATEGORY_ITEMS, annual_category_layer, class_layer, ndvi_layer, to_png_mercator
+from .render import ANNUAL_CATEGORY_ITEMS, annual_category_layer, class_layer, to_png_mercator
 from .run_logging import RunLogger
 
 log = logging.getLogger("terrapulse.analysis")
@@ -253,7 +252,6 @@ def layer_image(S, store, ctx, layer, statuses, today=None):
     def need(label):
         if statuses.get(label) not in VALID_DATA: raise AnalysisError(f"No data for {label}")
     if kind == "class": need(arg); cls, _, _, _, _ = month_arrays(store, th, arg, ctx); rgba, lg = class_layer(cls, f"Monthly Vegetation")
-    #elif kind == "ndvi": need(arg); _, mx, _, _, _ = month_arrays(store, th, arg, ctx); rgba, lg = ndvi_layer(mx, f"Maximum NDVI {arg}")
     elif kind in ("season", "annual"):
         if kind == "season": y, name = arg.split("-"); months = [f"{y}-{m:02d}" for m in S.seasons[name]]
         else: y = arg; months = year_months(int(arg), today)
@@ -338,6 +336,9 @@ def build_export(S, db, store, grid, aid, progress=lambda *a: None, today=None):
 
 
 # ---------------------------------------------------------------------------------------------- service
+ANALYSIS_SELECTIONS = ("area_profile", "terrain", "vegetation", "water", "groundwater")
+
+
 class AnalysisService:
     def __init__(self, S, db, grid, store, today=None):
         self.S, self.db, self.grid, self.store, self.today = S, db, grid, store, today
@@ -350,15 +351,18 @@ class AnalysisService:
         self._active_gee_operations = 0
         self._active_gee_discoveries = 0
 
-    def submit_batch(self, geometry, y0, y1, run_id=None):
+    def submit_batch(self, geometry, y0, y1, run_id=None, selected_analyses=None):
         if y0 > y1:
             raise AnalysisError("The start year is after the end year")
         if y1 > (self.today or dt.date.today()).year:
             raise AnalysisError("The end year is in the future")
+        selected = list(ANALYSIS_SELECTIONS if selected_analyses is None else selected_analyses)
+        if not selected or len(selected) != len(set(selected)) or not set(selected).issubset(ANALYSIS_SELECTIONS):
+            raise AnalysisError("Select at least one valid analysis without duplicates")
         geom, _, _ = normalize_aoi(geometry)
         prepare(self.S, self.grid, geom)
         batch_id = "batch-" + uuid.uuid4().hex[:16]
-        self.db.create_analysis_batch(batch_id, geom, y0, y1, run_id)
+        self.db.create_analysis_batch(batch_id, geom, y0, y1, run_id, selected)
         return batch_id
 
     def _cache_snapshot(self, product, geometry, y0, y1):
@@ -409,10 +413,11 @@ class AnalysisService:
         if not initial_batch:
             raise AnalysisError("Analysis batch is missing")
         run_id = initial_batch.get("run_id")
+        selected = set(json.loads(initial_batch["selected_analyses"]))
         parent_stage_id = self.run_logger.start_processing(run_id) if run_id else None
         previous_run_id = self._active_run_id
         self._active_run_id = run_id
-        if run_id:
+        if run_id and selected.intersection(("area_profile", "vegetation", "water")):
             try:
                 metadata = self.run_logger.get_eecu_metadata(run_id)
                 from .eecu import initialize_eecu_tracking
@@ -440,6 +445,7 @@ class AnalysisService:
         sequences = {
             1: ("terrain", "runoff", "vegetation", "water", "area_profile"),
             2: ("area_profile", "terrain", "runoff", "vegetation", "water"),
+            3: ("area_profile", "terrain", "runoff", "vegetation", "water"),
         }
         if initial_batch["sequence_version"] not in sequences:
             raise AnalysisError("Unknown analysis batch sequence version")
@@ -453,6 +459,12 @@ class AnalysisService:
                 if step >= len(steps):
                     break
                 name = steps[step]
+                if self.db.cancellation_requested(batch_id):
+                    raise JobCancelled("Cancelled from terminal.")
+                if ("terrain" if name == "runoff" else name) not in selected:
+                    self.db.update_analysis_batch(batch_id, step=step + 1)
+                    continue
+                self.db.update_job_stage(batch_id, name)
                 label = "Site Profile" if name == "area_profile" else name.title()
                 if name == "area_profile":
                     from .lulc_source import GEE_COLLECTION
@@ -584,7 +596,7 @@ class AnalysisService:
             "grid_version": self.S.grid.version,
             "resolution_m": 15,
             "context_m": 3000,
-            "processing": "terrain-core-v6",
+            "processing": "terrain-core-v7",
         })
         analysis_hash = hash_json({
             "product": "terrain",
@@ -619,10 +631,13 @@ class AnalysisService:
         geom = mapping(supported_aoi(self.S, self.grid, geom))
         geometry_hash = hash_json(geom)
         from .area_profile import PROCESSING_VERSION, TRANSITION_VERSION, product_hash
+        from .soil_aquifer import PROFILE_VERSION, SOIL_TYPE_PROFILE_VERSION
         signature = hash_json({
             "dataset": "earth-engine-esri-annual-lulc",
             "processing_version": PROCESSING_VERSION,
             "transition_version": TRANSITION_VERSION,
+            "soil_aquifer_profile_version": PROFILE_VERSION,
+            "soil_type_profile_version": SOIL_TYPE_PROFILE_VERSION,
             "cache_product_hash": product_hash(self.S),
             "years": [int(y0), int(y1)],
         })

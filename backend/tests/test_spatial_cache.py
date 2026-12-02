@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 import zarr
 from fastapi.testclient import TestClient
+from pyproj import Transformer
 from shapely.geometry import box, mapping
 
 from terrapulse.core import from_i16
@@ -219,14 +220,96 @@ def test_coverage_api_reports_distinct_available_years_per_cell(tmp_path):
                                "east": 80.01, "north": 20.01})
     assert response.status_code == 200, response.text
     feature = next(item for item in response.json()["features"] if item["properties"]["cell_id"] == cell_id)
-    # Vegetation has 2 years, water has 1, and land cover has none:
-    # the average across all three cached data types is 1.0.
-    assert feature["properties"]["year_count"] == 1.0
+    # Three cached product-years averaged across all four products.
+    assert feature["properties"]["year_count"] == 0.8
     assert feature["properties"]["vegetation_years"] == [2020, 2021]
     assert feature["properties"]["water_years"] == [2020]
     assert feature["properties"]["lulc_years"] == []
+    assert feature["properties"]["groundwater_years"] == []
     assert feature["properties"]["years"] == [2020, 2021]
     assert feature["properties"]["months"] == 4
+    bounds = feature["properties"]["cached_bounds"]
+    coords = feature["geometry"]["coordinates"][0]
+    assert bounds == pytest.approx([min(p[0] for p in coords), min(p[1] for p in coords),
+                                    max(p[0] for p in coords), max(p[1] for p in coords)])
+
+
+def test_groundwater_coverage_uses_complete_requests_for_all_mapped_groups(tmp_path, monkeypatch):
+    import pandas as pd
+    from terrapulse import groundwater as gw
+
+    S = make_settings(tmp_path)
+    app = create_app(S)
+    service = app.state.groundwater
+    monkeypatch.setitem(gw.AGENCIES, "test state", ["State agency"])
+    monkeypatch.setattr(gw, "load_wris_mappings", lambda _: (
+        {"test state": "WRIS state"}, {("test state", "test district"): ["Old", "New"]}
+    ))
+    district = box(80.001, 20.001, 80.006, 20.006)
+    monkeypatch.setattr(gw.pyogrio, "read_dataframe", lambda *_args, **_kwargs: pd.DataFrame([
+        {"state_name": "Test state", "district": "Test district", "geometry": district}
+    ]))
+    with service.connect() as db:
+        for name in ("Old", "New"):
+            for agency in ("CGWB", "State agency"):
+                db.execute("INSERT INTO groundwater_coverage VALUES(?,?,?,?,?,?,?)",
+                           ("WRIS state", name, agency, "2020-01-01", "2020-12-31", "complete", "now"))
+                db.execute("INSERT INTO groundwater_coverage VALUES(?,?,?,?,?,?,?)",
+                           ("WRIS state", name, agency, "2021-01-01", "2021-12-31",
+                            "failed" if (name, agency) == ("New", "CGWB") else "complete", "now"))
+                for start, end in (("2023-01-01", "2023-01-15"), ("2023-01-16", "2023-01-31")):
+                    db.execute("INSERT INTO groundwater_coverage VALUES(?,?,?,?,?,?,?)",
+                               ("WRIS state", name, agency, start, end, "complete", "now"))
+                db.execute("INSERT INTO groundwater_coverage VALUES(?,?,?,?,?,?,?)",
+                           ("WRIS state", name, agency, "2024-01-02", "2024-01-31", "complete", "now"))
+    assert service.coverage_districts((79, 19, 81, 21))[0][1] == {
+        *(f"2020-{month:02d}" for month in range(1, 13)), "2023-01"
+    }
+    grid = app.state.svc.grid
+    transformer = Transformer.from_crs(4326, S.grid.crs, always_xy=True)
+    inside = grid.cell_id(*grid.cell_indices(*transformer.transform(80.004, 20.004)))
+    outside = grid.cell_id(*grid.cell_indices(*transformer.transform(79.99, 19.99)))
+    for cell_id in (inside, outside):
+        app.state.db.put_cell_product(S.grid.version, cell_id, "2020-03", "water-hash", "valid",
+                                      "unused.zarr", 1000, 500, [], [], 0.1, product="water")
+    client = TestClient(app)
+    result = client.get("/api/coverage", params={"west": 79.99, "south": 19.99, "east": 80.01, "north": 20.01})
+    assert result.status_code == 200, result.text
+    features = result.json()["features"]
+    assert features
+    properties = {feature["properties"]["cell_id"]: feature["properties"] for feature in features}
+    assert properties[inside]["groundwater_years"] == [2020, 2023]
+    assert properties[inside]["year_count"] == 0.8
+    assert properties[inside]["months"] == 14
+    assert properties[outside]["groundwater_years"] == []
+    assert properties[outside]["year_count"] == 0.2
+    assert len(features) == 2
+
+
+def test_groundwater_aggregate_counts_same_cells_as_detail(tmp_path, monkeypatch):
+    S = make_settings(tmp_path)
+    app = create_app(S)
+    monkeypatch.setattr(app.state.groundwater, "coverage_districts", lambda _bounds: [
+        (box(79.99, 19.99, 80.01, 20.01), {"2020-01", "2021-02"}),
+        (box(80.005, 20.005, 80.015, 20.015), {"2021-02", "2022-03"}),
+    ])
+    client = TestClient(app)
+    params = {"west": 79.98, "south": 19.98, "east": 80.02, "north": 20.02}
+    assert client.get("/api/coverage", params=params).json()["features"] == []
+    grid = app.state.svc.grid
+    transformer = Transformer.from_crs(4326, S.grid.crs, always_xy=True)
+    for lon, lat in ((79.995, 19.995), (80.007, 20.007), (80.019, 20.019)):
+        cell_id = grid.cell_id(*grid.cell_indices(*transformer.transform(lon, lat)))
+        app.state.db.put_cell_product(S.grid.version, cell_id, "2020-01", S.store_hash,
+                                      "valid", "unused.zarr", 1000, 500, [], [], 0.1)
+    detail = client.get("/api/coverage", params=params).json()
+    aggregate = client.get("/api/coverage", params={"west": 75, "south": 18, "east": 85, "north": 24}).json()
+    assert not detail["aggregated"] and aggregate["aggregated"]
+    assert len(detail["features"]) == 3
+    assert sum(feature["properties"]["covered_cells"] for feature in aggregate["features"]) == len(detail["features"])
+    assert set(aggregate["years"]) == {2020, 2021, 2022}
+    assert any(feature["properties"]["groundwater_years"] == [2020, 2021, 2022]
+               for feature in detail["features"])
 
 
 def test_coverage_api_aggregates_at_wide_zoom_instead_of_hiding_data(tmp_path):
@@ -245,6 +328,55 @@ def test_coverage_api_aggregates_at_wide_zoom_instead_of_hiding_data(tmp_path):
     props = payload["features"][0]["properties"]
     assert props["covered_cells"] <= props["total_cells"]
     assert 0 < props["coverage_pct"] < 100
+
+
+def test_coverage_aggregate_bounds_include_all_cached_cells_in_partially_visible_bin(tmp_path):
+    S = make_settings(tmp_path)
+    app = create_app(S)
+    grid = app.state.svc.grid
+    client = TestClient(app)
+    inverse = Transformer.from_crs(S.grid.crs, 4326, always_xy=True)
+    forward = Transformer.from_crs(4326, S.grid.crs, always_xy=True)
+    ox, oy = S.grid.origin_m
+    size = float(S.grid.cell_size_m)
+    for west in (75, 75.1, 75.2, 75.3):
+        params = {"west": west, "south": 20, "east": 90, "north": 30}
+        bounds = forward.transform_bounds(west, 20, 90, 30, densify_pts=21)
+        factor = max(1, int(np.ceil(min(100_000, max(1_000, max(bounds[2]-bounds[0], bounds[3]-bounds[1]) / 100)) / size)))
+        min_x = int(np.floor((bounds[0] - ox) / size))
+        if factor >= 11 and 0 < min_x % factor < 10:
+            break
+    else:
+        pytest.fail("Could not construct a partially visible aggregate")
+    min_y = int(np.floor((bounds[1] - oy) / size))
+    bx, by = min_x // factor, min_y // factor + 2
+    cells = [(bx * factor + x, by * factor + y) for x in range(10) for y in range(10)]
+    for ix, iy in cells:
+        app.state.db.put_cell_product(S.grid.version, grid.cell_id(ix, iy), "2020-01", S.store_hash,
+                                      "valid", "unused.zarr", 10000, 10000, [], [], 0.1)
+    single = ((bx + 2) * factor, by * factor)
+    app.state.db.put_cell_product(S.grid.version, grid.cell_id(*single), "2020-01", S.store_hash,
+                                  "valid", "unused.zarr", 10000, 10000, [], [], 0.1)
+    response = client.get("/api/coverage", params=params)
+    assert response.status_code == 200, response.text
+    feature = next(item for item in response.json()["features"]
+                   if item["properties"]["cell_id"] == f"aggregate_{factor}km_{bx}_{by}")
+    assert feature["properties"]["covered_cells"] == 100
+    corners = [inverse.transform(ox + (ix + dx) * size, oy + (iy + dy) * size)
+               for ix, iy in cells for dx, dy in ((0, 0), (0, 1), (1, 0), (1, 1))]
+    assert feature["properties"]["cached_bounds"] == pytest.approx([
+        min(p[0] for p in corners), min(p[1] for p in corners),
+        max(p[0] for p in corners), max(p[1] for p in corners),
+    ])
+    single_feature = next(item for item in response.json()["features"]
+                          if item["properties"]["cell_id"] == f"aggregate_{factor}km_{bx + 2}_{by}")
+    single_corners = [inverse.transform(ox + (single[0] + dx) * size, oy + (single[1] + dy) * size)
+                      for dx, dy in ((0, 0), (0, 1), (1, 0), (1, 1))]
+    assert single_feature["properties"]["covered_cells"] == 1
+    assert single_feature["properties"]["cached_bounds"] == pytest.approx([
+        min(p[0] for p in single_corners), min(p[1] for p in single_corners),
+        max(p[0] for p in single_corners), max(p[1] for p in single_corners),
+    ])
 
 
 def test_sparse_worker_completes_requested_area_and_persists_analysis(tmp_path, monkeypatch):

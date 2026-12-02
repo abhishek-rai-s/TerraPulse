@@ -36,12 +36,6 @@ export async function areaProfilePreview(id: string, year: number, classCode: nu
   if (classCode != null) params.set("class_code", String(classCode));
   return imagePreview(`/api/area-profiles/${id}/preview?${params}`);
 }
-export async function groundwaterPreview(body: { geometry: unknown; year: number; unit: "mbgl" | "amsl" }) {
-  return imagePreview("/api/groundwater/annual-map", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-  });
-}
-
 export async function downloadBundle(body: unknown, onProgress?: (received: number, total: number) => void): Promise<Blob> {
   const response = await parse(await fetch("/api/downloads", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }));
   const total = Number(response.headers.get("Content-Length") ?? 0);

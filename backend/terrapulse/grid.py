@@ -105,7 +105,6 @@ def build_cell_grid(S, x_index: int, y_index: int) -> RegionGrid:
     """Canonical 100 x 100 raster window for a versioned 1 km cell."""
     from rasterio.transform import from_origin
     from pyproj import Transformer
-    from shapely.geometry import box
     ox, oy = map(float, S.grid.origin_m); size = float(S.grid.cell_size_m); res = float(S.grid.pixel_size)
     if size % res: raise GridError("cell_size_m must be an integer multiple of pixel_size")
     x0, y0 = ox + x_index * size, oy + y_index * size

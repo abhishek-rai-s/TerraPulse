@@ -67,9 +67,9 @@ export default function WorkspaceStatusBar({ lastUpdated, view, downloadSummary,
           <span><i className="coverage-swatch coverage-share-50" />50–79%</span>
           <span><i className="coverage-swatch coverage-share-80" />80%+</span>
           </> : <>
-          <span><i className="coverage-swatch coverage-1" />1 year</span>
-          <span><i className="coverage-swatch coverage-2" />2–3</span>
-          <span><i className="coverage-swatch coverage-4" />4–6</span>
+          <span><i className="coverage-swatch coverage-1" />&lt;2 years</span>
+          <span><i className="coverage-swatch coverage-2" />2–&lt;4</span>
+          <span><i className="coverage-swatch coverage-4" />4–&lt;7</span>
           <span><i className="coverage-swatch coverage-7" />7+</span>
           </>}
         </div>}

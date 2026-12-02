@@ -27,7 +27,7 @@
 .res-head {
   position: sticky;
   top: 0;
-  z-index: 2;
+  z-index: 3;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -135,6 +135,12 @@
 
 .climatology-panel { min-width: 0; padding-bottom: 12px; }
 .climate-parameters, .site-profile-tabs { padding: 9px 12px; border-bottom: 1px solid var(--line); }
+.climate-parameters, .site-profile-tabs, .groundwater-controls {
+  position: sticky;
+  top: var(--results-header-height, 0px);
+  z-index: 2;
+  background: var(--panel);
+}
 .climate-source-status { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; padding: 9px 12px 5px; }
 .climate-source-status > div { display: grid; gap: 2px; flex: 1 1 150px; min-width: 0; font-size: 11px; }
 .climate-source-status > div span { color: var(--muted); }
@@ -164,9 +170,7 @@
 .climate-chart { padding-top: 6px; }
 .missing-data-tooltip { max-width: 210px; padding: 6px 8px; border: 1px solid #cfd8d2; border-radius: 6px; background: #fff; box-shadow: 0 2px 8px #1e30261a; color: #33433b; font-size: 11px; line-height: 1.35; }
 .missing-data-tooltip b { display: block; margin-bottom: 2px; font-weight: 650; }
-.missing-data-marker-popup { visibility: hidden; opacity: 0; pointer-events: none; transition: opacity .12s ease; overflow: visible; }
-.missing-data-marker:hover .missing-data-marker-popup,
-.missing-data-marker:focus .missing-data-marker-popup { visibility: visible; opacity: 1; }
+.floating-chart-tooltip { position: fixed; z-index: 4000; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px); overflow: auto; pointer-events: none; }
 
 .soil-kpis .kpi b { font-size: 15px; }
 
@@ -362,9 +366,7 @@
   margin-bottom: auto;
 }
 
-.controls-panel > .analyse-step > .analysis-run-button {
-  height: 36px;
-  min-height: 36px;
+.controls-panel > .analyse-step > .analysis-run-control {
   margin-top: auto;
   margin-bottom: 4px;
 }
@@ -477,6 +479,7 @@
 }
 
 .controls-statusbar.is-busy { color: var(--ink); }
+.controls-statusbar.is-busy .controls-status-message { white-space: normal; overflow-wrap: anywhere; }
 
 .controls-status-message {
   display: block;
@@ -512,7 +515,14 @@
 .profile-principal { border-top: 1px solid var(--line); }
 
 .profile-summary-primary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.profile-summary-secondary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.profile-summary-secondary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.profile-prominent-kpi { position: relative; min-width: 0; padding-right: 32px; overflow-wrap: anywhere; }
+.profile-interpretation-toggle { position: absolute; top: 5px; right: 5px; width: 25px; height: 25px; padding: 0; border: 0; background: transparent; color: var(--ink); cursor: pointer; }
+.profile-interpretation-toggle:disabled { opacity: .35; cursor: default; }
+.profile-interpretation { position: fixed; z-index: 4000; box-sizing: border-box; width: min(340px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: auto; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); box-shadow: 0 6px 24px #10251c40; color: var(--ink); font-size: 12px; }
+.profile-interpretation-heading { display: flex; align-items: flex-start; gap: 8px; justify-content: space-between; }
+.profile-interpretation-heading button { border: 0; background: transparent; color: inherit; font-size: 18px; cursor: pointer; }
+.profile-interpretation p { margin: 8px 0 0; white-space: pre-wrap; }
 .profile-stacked-chart { height: 84px; width: 100%; }
 .chart-window.is-expanded .profile-stacked-chart { height: min(55vh, 500px); }
 .profile-chart-legend {
@@ -534,6 +544,7 @@
 .controls-status-message.is-empty { visibility: hidden; }
 .controls-status-area {
   flex: 0 0 auto;
+  margin-left: auto;
   padding: 1px 8px;
   border-radius: 4px;
   background: var(--accent-soft);
@@ -541,6 +552,19 @@
   font-size: 11px;
   font-weight: 700;
   white-space: nowrap;
+}
+
+.moving-average-legend {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.moving-average-legend span {
+  width: 18px;
+  border-top: 1.5px dashed #555;
 }
 
 .controls-progress {
@@ -804,6 +828,25 @@
   height: 15px;
   fill: currentColor;
 }
+
+.analysis-run-control { position: relative; }
+.analysis-run-split { display: flex; width: 100%; }
+.analysis-run-split .analysis-run-button { flex: 1; min-width: 0; height: 36px; border-radius: 6px 0 0 6px; }
+.controls-panel .analysis-choices-toggle { width: 36px; height: 36px; border-left: 1px solid #ffffff66 !important; border-radius: 0 6px 6px 0; }
+.analysis-choices {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 1200;
+  width: 210px;
+  padding: 6px;
+  border: 1px solid var(--line2);
+  border-radius: 6px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+.analysis-choices label { display: flex; align-items: center; gap: 8px; padding: 6px; font-size: 12px; cursor: pointer; }
+.analysis-choices-note { padding: 6px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11px; }
 
 .controls-panel :is(button, select, a):focus-visible {
   outline: 2px solid #245c45;
@@ -1841,6 +1884,8 @@
 /* Keep the name popup above the GL canvas, which Leaflet raises as an image layer. */
 .leaflet-gl-layer .maplibregl-popup { z-index: 1000; }
 .leaflet-gl-layer canvas { z-index: 1; }
+.leaflet-tooltip-pane { z-index: 1400; }
+.leaflet-popup-pane { z-index: 1401; }
 .catchment-tooltip table { border-collapse: collapse; font-size: 11px; }
 .catchment-tooltip th, .catchment-tooltip td { padding: 2px 6px; white-space: nowrap; text-align: right; }
 .catchment-tooltip th:first-child { text-align: left; }
@@ -2010,19 +2055,30 @@
   height: auto;
   min-height: 32px;
 }
-.groundwater-results { display: grid; gap: 12px; }
-.groundwater-controls { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding: 9px 11px; border: 1px solid #dfe6e0; border-radius: 8px; background: #f8faf8; }
-.groundwater-controls label { display: inline-flex; align-items: center; gap: 7px; color: #506057; font-size: 12px; }
-.groundwater-controls select { padding: 5px 8px; border: 1px solid #cfd8d2; border-radius: 5px; background: white; color: #27372f; }
+.groundwater-results { min-width: 0; padding-bottom: 12px; }
+.groundwater-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 9px 12px; border-bottom: 1px solid var(--line); }
 .groundwater-controls .segmented { display: inline-flex; padding: 3px; border: 1px solid #d5ded8; border-radius: 7px; background: white; }
-.groundwater-controls .segmented button { border: 0; border-radius: 5px; padding: 6px 10px; background: transparent; color: #506057; cursor: pointer; }
+.groundwater-controls .segmented button { border: 0; border-radius: 5px; padding: 6px 10px; background: transparent; color: #506057; font-size: 11px; cursor: pointer; }
 .groundwater-controls .segmented button.selected { background: #245c45; color: white; }
 .groundwater-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .groundwater-stations { max-height: 270px; overflow: auto; border: 1px solid #e2e8e3; border-radius: 6px; }
-.groundwater-station-row { display: grid; grid-template-columns: 1.5fr 1.2fr .7fr .8fr .7fr; gap: 8px; padding: 7px 9px; border-bottom: 1px solid #edf0ed; font-size: 11px; }
-.groundwater-station-row.header { position: sticky; top: 0; background: #f2f6f2; color: #506057; font-weight: 600; }
+.groundwater-stations table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 11px; }
+.groundwater-stations th, .groundwater-stations td { padding: 7px 9px; border-bottom: 1px solid #edf0ed; text-align: left; white-space: nowrap; }
+.groundwater-stations th { position: sticky; top: 0; background: #f2f6f2; color: #506057; font-weight: 600; }
+.groundwater-stations td:first-child { min-width: 100px; white-space: normal; overflow-wrap: anywhere; }
+.groundwater-stations .groundwater-station-agency { max-width: 90px; overflow: hidden; text-overflow: ellipsis; }
+.groundwater-station-name { display: flex; align-items: flex-start; gap: 5px; }
+.groundwater-station-name i { width: 10px; height: 10px; flex: none; margin-top: 3px; border-radius: 2px; }
 .groundwater-map-tooltip { line-height: 1.45; min-width: 150px; }
 .groundwater-map-tooltip strong { display: block; margin-bottom: 3px; }
-.groundwater-results .notice { padding: 9px 11px; border-left: 3px solid #d1a546; background: #fbf8ef; color: #62532d; font-size: 12px; }
-.chart-window.is-expanded .groundwater-chart { height: min(55vh, 500px) !important; }
-@media (max-width: 600px) { .groundwater-kpis { grid-template-columns: 1fr; } .groundwater-station-row { grid-template-columns: 1fr 1fr; } }
+.groundwater-results .notice { margin: 6px 12px; padding: 9px 11px; border-left: 3px solid #d1a546; background: #fbf8ef; color: #62532d; font-size: 11px; }
+.groundwater-results > .muted, .groundwater-results > .error-banner { margin: 6px 12px; font-size: 11px; }
+.groundwater-results > .error-banner { color: var(--err); }
+.groundwater-results .chartbox p.muted { margin: 6px 0; font-size: 11px; }
+.groundwater-chart-legend { display: flex; justify-content: center; flex-wrap: wrap; gap: 0 8px; margin-top: 4px; color: var(--muted); font-size: 11px; line-height: 1.2; }
+.groundwater-chart-legend span { display: inline-flex; align-items: center; gap: 4px; }
+.groundwater-chart-legend button { display: inline-flex; align-items: center; gap: 3px; min-height: 18px; max-width: 100%; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; white-space: normal; overflow-wrap: anywhere; text-align: left; }
+.groundwater-chart-legend button[aria-pressed="false"] { opacity: .4; }
+.groundwater-chart-legend i { width: 10px; height: 3px; flex: none; }
+.groundwater-results .chart-window.is-expanded .chart-expandable-plot { height: min(500px, max(240px, 55vh)) !important; }
+@media (max-width: 600px) { .groundwater-kpis { grid-template-columns: 1fr; } }

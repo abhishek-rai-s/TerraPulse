@@ -9,7 +9,24 @@ import { downloadBundle } from "./api";
 afterEach(cleanup);
 
 describe("DownloadDialog", () => {
+  it("offers shapefiles for vector datasets and groundwater downloads", async () => {
+    vi.mocked(downloadBundle).mockClear();
+    URL.createObjectURL = vi.fn(() => "blob:x"); URL.revokeObjectURL = vi.fn();
+    render(<DownloadDialog onClose={vi.fn()} vegetation={null} water={null} areaProfile={{ id: "p1", status: "completed" }}
+      groundwaterAvailable geometry={{ type: "Polygon", coordinates: [] }} startYear={2020} endYear={2021} onAnalysisUpdate={vi.fn()} />);
+    expect(screen.getByRole("columnheader", { name: "Raster / Shapefile" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Soil texture Shapefile" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Aquifer Shapefile" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Groundwater CSV" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Groundwater Shapefile" }));
+    fireEvent.click(screen.getByRole("button", { name: "Download ZIP" }));
+    await waitFor(() => expect(downloadBundle).toHaveBeenCalled());
+    const body = vi.mocked(downloadBundle).mock.calls[0][0] as { items: unknown };
+    expect(body.items).toEqual({ soil: ["shapefile"], aquifer: ["shapefile"], groundwater: ["csv", "shapefile"] });
+  });
+
   it("disables datasets that were not run and downloads only the selection", async () => {
+    vi.mocked(downloadBundle).mockClear();
     URL.createObjectURL = vi.fn(() => "blob:x"); URL.revokeObjectURL = vi.fn();
     const onClose = vi.fn();
     render(<DownloadDialog onClose={onClose} vegetation={null} water={null} areaProfile={{ id: "p1", status: "completed" }}

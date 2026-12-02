@@ -15,7 +15,7 @@ The current source and documentation describe these implemented areas:
 - Vegetation analysis with Sentinel-2, a sparse Zarr cache, durable queued processing, maps, charts, and exports.
 - Dynamic World surface-water monitoring and cache behavior.
 - Open-Meteo climatology with daily/monthly SQLite caching and rainfall, temperature, and soil-moisture views.
-- India-WRIS groundwater monitoring with editable administrative aliases, SQLite observation caching, GEM-15 station elevations, AOI-centroid IDW charts, and annual groundwater IDW surfaces on the map.
+- India-WRIS groundwater monitoring with editable administrative aliases, SQLite observation caching, GEM-15 station elevations, AOI-centroid IDW charts, and a groundwater station map layer.
 - Site Profile support for land cover, soil texture, and aquifer summaries from local sources.
 - GEM-15 terrain processing, terrain statistics and maps, contours, flow accumulation, runoff corridors, and contributing-area selection.
 - Versioned administrative boundary tiles and local boundary metadata.

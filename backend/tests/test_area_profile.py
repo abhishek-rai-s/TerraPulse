@@ -220,6 +220,7 @@ def test_area_profile_worker_api_and_cell_cache(tmp_path, monkeypatch, end_year)
     assert analysis.status_code == 200
     result = analysis.json()["result"]
     assert result["years"] == list(range(2020, end_year + 1))
+    assert result["soil_type_profile"]["source"]["dataset"] == "INDIA_AESR.gpkg"
     assert result["administrative_areas"]["village"] == ["Village A"]
     assert result["annual"][0]["classes"][0]["pixel_count"] > 0
     if end_year == 2020:
@@ -293,6 +294,16 @@ def test_area_profile_worker_api_and_cell_cache(tmp_path, monkeypatch, end_year)
         assert not rerun["reused"] and rerun["id"] != aid
         app.state.svc.wait(rerun["id"])
         assert client.get(f"/api/area-profiles/{rerun['id']}").json()["status"] == "completed"
+        assert len(reads) == previous_reads
+        monkeypatch.setattr("terrapulse.soil_aquifer.SOIL_TYPE_PROFILE_VERSION", "test-new-soil-type-version")
+        soil_type_rerun = client.post("/api/area-profiles", json={
+            "geometry": geometry, "start_year": 2020, "end_year": end_year,
+        }).json()
+        assert not soil_type_rerun["reused"] and soil_type_rerun["id"] != rerun["id"]
+        app.state.svc.wait(soil_type_rerun["id"])
+        soil_type_result = client.get(f"/api/area-profiles/{soil_type_rerun['id']}").json()
+        assert soil_type_result["status"] == "completed"
+        assert soil_type_result["result"]["soil_type_profile"]["source"]["dataset"] == "INDIA_AESR.gpkg"
         assert len(reads) == previous_reads
     result["source"]["collection"] = "old-mixed-source"
     result_path = settings.analyses_dir / aid / "result.json"

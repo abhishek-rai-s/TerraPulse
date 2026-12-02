@@ -1,11 +1,14 @@
-import { useState, type ReactNode } from "react";
-import { Bar, BarChart, Cell, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { Bar, BarChart, Cell, CartesianGrid, ComposedChart, ResponsiveContainer, XAxis, YAxis } from "recharts";
+import Tooltip from "./ChartTooltip";
 import { chartDecimalPlaces, chartNumber, chartTickNumber, chartXAxisLabel, chartYAxisLabel, fmtKm2, formatMeasurement } from "../lib/format";
 import ClimatologyPanel from "./ClimatologyPanel";
 import TerrainResults from "./TerrainResults";
 import AreaProfilePanel from "./AreaProfilePanel";
 import ExpandableChart from "./ExpandableChart";
 import GroundwaterPanel from "./GroundwaterPanel";
+import { MovingAverageLegend, MovingAverageLine, withThreeMonthAverage } from "./MovingAverage";
+import type { GroundwaterMapData, GroundwaterRefresh } from "./GroundwaterPanel";
 import type { ElevationLegend, SlopeLegend, WetnessLegend } from "./TerrainResults";
 import type { RunoffNetwork } from "./MapView";
 
@@ -110,6 +113,7 @@ type ChartTooltipProps = {
   label?: string | number;
   payload?: Array<{ value?: number | null; payload?: Record<string, any> }>;
 };
+type MonthlyAreaRow = { month: string; vegetation_km2?: number | null; water_km2?: number | null; observed_pct?: number | null };
 
 function TooltipBox({ children }: { children: ReactNode }) {
   return <div className="missing-data-tooltip">
@@ -125,6 +129,7 @@ function MonthlyAreaTooltip({ active, label, payload = [], product }: ChartToolt
   return <TooltipBox>
     <b>{label ?? month.month}</b>
     <div>{area == null ? reason : `${product === "water" ? "Water" : "Vegetation"} area: ${formatTooltipValue(area)} km²`}</div>
+    {month.moving_average != null && <div>3-month moving average: {formatTooltipValue(month.moving_average)} km²</div>}
     <div>Valid observation coverage: {month.observed_pct == null ? "Unavailable" : `${formatTooltipValue(month.observed_pct)}%`}</div>
   </TooltipBox>;
 }
@@ -209,7 +214,8 @@ function coverageKpis(result: any, key: "vegetation_km2" | "water_km2", noun: st
 }
 
 function WaterResults({ result }: { result: any }) {
-  const monthly = (result.monthly ?? []).map((row: any) => ({ ...row, chart_water_km2: row.water_km2 ?? 0 }));
+  const rows: MonthlyAreaRow[] = result.monthly ?? [];
+  const monthly = withThreeMonthAverage(rows.map(row => ({ ...row, chart_water_km2: row.water_km2 ?? 0 })), row => row.water_km2);
   const seasonal = (result.seasonal ?? []).map((row: any) => ({
     ...row, label: `${row.year} ${row.season}`, chart_water_km2: row.water_km2 ?? 0,
   }));
@@ -236,21 +242,23 @@ function WaterResults({ result }: { result: any }) {
       <div className="muted" style={{ fontSize: 11 }}>Bars show the full analysed area in km².</div>
     </ExpandableChart>
     <ExpandableChart className="chartbox" title="Monthly | Surface Water Area (km²)"><h4>Monthly | Surface Water Area (km²)</h4>
-      <div className="chart-expandable-plot" style={{ height: 210 }}><ResponsiveContainer><BarChart data={monthly}>{grid}
+      <div className="chart-expandable-plot" style={{ height: 210 }}><ResponsiveContainer><ComposedChart data={monthly}>{grid}
         <XAxis dataKey="month" tick={{ fontSize: 10, fill: "#69756f" }} minTickGap={18} height={45} label={chartXAxisLabel("Year-Month")} />
         <YAxis tick={tick} width={85} tickFormatter={value => chartTickNumber(Number(value))} label={chartYAxisLabel("Water area (km²)")} /><Tooltip content={<MonthlyWaterTooltip />} />
         <Bar dataKey="chart_water_km2" name="Water km²" shape={<MissingDataBarShape />}>
-          {monthly.map((row: any) => <Cell key={row.month} fill={waterCoverageStatus(row.observed_pct).color} />)}
+          {monthly.map(row => <Cell key={row.month} fill={waterCoverageStatus(row.observed_pct).color} />)}
         </Bar>
-      </BarChart></ResponsiveContainer></div>
+        <MovingAverageLine />
+      </ComposedChart></ResponsiveContainer></div>
       <div className="muted water-chart-legend">{Object.values(WATER_MONTHLY_COVERAGE).map(item =>
         <span key={item.label}><i style={{ background: item.color }} />{item.label}</span>)}</div>
+      <MovingAverageLegend />
     </ExpandableChart>
     <div className="climate-method"><b>Source</b><p>Monthly water Mask is calculated based on water probability and observation frequency from <a href="https://developers.google.com/earth-engine/datasets/catalog/GOOGLE_DYNAMICWORLD_V1" target="_blank" rel="noopener noreferrer">Google Dynamic World V1</a>. This is a rule-based vegetation indicator, not a validated land-cover map.</p></div>
   </div>;
 }
 
-export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaProfileAnalysis, areaProfileYear, selectedAreaProfileClass, onAreaProfileClassChange, onAreaProfileVectorChange, slopeLegend, elevationLegend, wetnessLegend, runoff, runoffStatus, onTerrainAnalysisChange, onTerrainThresholdsChanged, onGroundwaterMapDataChange, activeProduct = "vegetation", onProductChange, aoiName, geometry = null, startYear = "", endYear = "", runId }: {
+export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaProfileAnalysis, areaProfileYear, selectedAreaProfileClass, onAreaProfileClassChange, slopeLegend, elevationLegend, wetnessLegend, runoff, runoffStatus, onTerrainAnalysisChange, onTerrainThresholdsChanged, onGroundwaterMapDataChange, groundwaterRefresh, groundwaterEnabled = true, activeProduct = "vegetation", onProductChange, aoiName, geometry = null, startYear = "", endYear = "", runId }: {
   a: any;
   waterAnalysis?: any;
   terrainAnalysis?: any;
@@ -258,7 +266,6 @@ export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaPr
   areaProfileYear?: number;
   selectedAreaProfileClass?: number | null;
   onAreaProfileClassChange?: (code: number | null) => void;
-  onAreaProfileVectorChange?: (dataset: "soil" | "aquifer", view: "principal" | "major") => void;
   slopeLegend?: SlopeLegend | null;
   elevationLegend?: ElevationLegend | null;
   wetnessLegend?: WetnessLegend | null;
@@ -266,7 +273,9 @@ export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaPr
   runoffStatus?: "idle" | "starting" | "loading" | "queued" | "ready" | "error";
   onTerrainAnalysisChange?: (analysis: any) => void;
   onTerrainThresholdsChanged?: () => void;
-  onGroundwaterMapDataChange?: (value: any) => void;
+  onGroundwaterMapDataChange?: (value: GroundwaterMapData | null) => void;
+  groundwaterRefresh?: GroundwaterRefresh | null;
+  groundwaterEnabled?: boolean;
   activeProduct?: "vegetation" | "water";
   onProductChange?: (product: "vegetation" | "water") => void;
   aoiName?: string;
@@ -276,6 +285,21 @@ export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaPr
   runId?: string;
 }) {
   const [tab, setTab] = useState<"summary" | "analysis" | "climatology" | "terrain" | "area_profile" | "groundwater">("summary");
+  const headerRef = useRef<HTMLDivElement>(null);
+  const [headerHeight, setHeaderHeight] = useState(0);
+  useEffect(() => {
+    const header = headerRef.current;
+    if (!header) return;
+    const measure = () => setHeaderHeight(header.getBoundingClientRect().height);
+    measure();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(header);
+    window.addEventListener("resize", measure);
+    return () => { observer?.disconnect(); window.removeEventListener("resize", measure); };
+  }, []);
+  useEffect(() => {
+    if (!groundwaterEnabled && tab === "groundwater") setTab("summary");
+  }, [groundwaterEnabled, tab]);
   const [localProduct, setLocalProduct] = useState<"vegetation" | "water">("vegetation");
   const selectedProduct = onProductChange ? activeProduct : localProduct;
   const selectProduct = (product: "vegetation" | "water") => {
@@ -285,9 +309,10 @@ export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaPr
   const activeAnalysis = selectedProduct === "water" ? waterAnalysis : a;
   const r = activeAnalysis?.result;
   const seasonal = (r?.seasonal ?? []).map((s: any) => ({ ...s, label: `${s.year} ${s.season}`, chart_vegetation_km2: s.vegetation_km2 ?? 0 }));
-  const monthly = (r?.monthly ?? []).map((m: any) => ({ ...m, chart_vegetation_km2: m.vegetation_km2 ?? 0 }));
-  return (<section className="results" aria-label="Results">
-    <div className="res-head">
+  const rows: MonthlyAreaRow[] = r?.monthly ?? [];
+  const monthly = withThreeMonthAverage(rows.map(row => ({ ...row, chart_vegetation_km2: row.vegetation_km2 ?? 0 })), row => row.vegetation_km2);
+  return (<section className="results" aria-label="Results" style={{ "--results-header-height": `${headerHeight}px` } as CSSProperties}>
+    <div className="res-head" ref={headerRef}>
       <h3>{tab === "analysis" ? `${selectedProduct === "water" ? "Surface Water" : "Vegetation"}${aoiName ? ` · ${aoiName}` : ""}` : tab === "summary" ? "Summary" : tab === "terrain" ? "Terrain" : tab === "area_profile" ? `Site Profile${aoiName ? ` · ${aoiName}` : ""}` : tab === "groundwater" ? `Groundwater${aoiName ? ` · ${aoiName}` : ""}` : "Climatology"}</h3>
       <span className="sp" style={{ flex: 1 }} />
       <div className="results-tabs" role="tablist" aria-label="Analysis panel sections">
@@ -297,17 +322,17 @@ export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaPr
         <button role="tab" aria-selected={tab === "terrain"} className={tab === "terrain" ? "selected" : ""} disabled={!terrainAnalysis} onClick={() => setTab("terrain")}>Terrain</button>
         <button role="tab" aria-selected={tab === "analysis" && selectedProduct === "vegetation"} className={tab === "analysis" && selectedProduct === "vegetation" ? "selected" : ""} disabled={!a?.result} onClick={() => { selectProduct("vegetation"); setTab("analysis"); }}>Vegetation</button>
         <button role="tab" aria-selected={tab === "analysis" && selectedProduct === "water"} className={tab === "analysis" && selectedProduct === "water" ? "selected" : ""} disabled={!waterAnalysis?.result} onClick={() => { selectProduct("water"); setTab("analysis"); }}>Surface Water</button>
-        <button role="tab" aria-selected={tab === "groundwater"} className={tab === "groundwater" ? "selected" : ""} onClick={() => setTab("groundwater")}>Groundwater</button>
+        <button role="tab" aria-selected={tab === "groundwater"} className={tab === "groundwater" ? "selected" : ""} disabled={!groundwaterEnabled} onClick={() => setTab("groundwater")}>Groundwater</button>
       </div>
     </div>
     {tab === "summary" ? <div className="summary-report"><h4>Summary report</h4><p>A summary report for the selected area and time period will be shown here [Work in Progress].</p></div>
       : tab === "climatology" ? null
-        : tab === "groundwater" ? <GroundwaterPanel geometry={geometry} startYear={startYear} endYear={endYear} onMapDataChange={onGroundwaterMapDataChange} />
+        : tab === "groundwater" ? groundwaterEnabled ? <GroundwaterPanel geometry={geometry} startYear={startYear} endYear={endYear} refresh={groundwaterRefresh} onMapDataChange={onGroundwaterMapDataChange} /> : null
         : tab === "area_profile" ? areaProfileAnalysis?.result ? <AreaProfilePanel result={areaProfileAnalysis.result}
           year={areaProfileYear ?? areaProfileAnalysis.result.years[areaProfileAnalysis.result.years.length - 1]}
           selectedClass={selectedAreaProfileClass ?? null}
           onSelectClass={code => onAreaProfileClassChange?.(code)}
-          onVectorProfileChange={onAreaProfileVectorChange} /> : null
+          /> : null
         : tab === "terrain" ? terrainAnalysis ? <TerrainResults analysis={terrainAnalysis}
           slopeLegend={slopeLegend}
           elevationLegend={elevationLegend}
@@ -331,11 +356,13 @@ export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaPr
       </div>
       <div className="muted" style={{ fontSize: 11 }}>Bars show the full analysed area in km².</div></ExpandableChart>
     <ExpandableChart className="chartbox" title="Monthly | Area under Vegetation (km²)"><h4>Monthly | Area under Vegetation (km²)</h4>
-      <div className="chart-expandable-plot" style={{ height: 200 }}><ResponsiveContainer><BarChart data={monthly}>{grid}<XAxis dataKey="month" tick={{ fontSize: 10, fill: "#69756f" }} minTickGap={18} height={45} label={chartXAxisLabel("Year-Month")} /><YAxis tick={tick} width={85} tickFormatter={value => chartTickNumber(Number(value))} label={chartYAxisLabel("Vegetation area (km²)")} />
+      <div className="chart-expandable-plot" style={{ height: 200 }}><ResponsiveContainer><ComposedChart data={monthly}>{grid}<XAxis dataKey="month" tick={{ fontSize: 10, fill: "#69756f" }} minTickGap={18} height={45} label={chartXAxisLabel("Year-Month")} /><YAxis tick={tick} width={85} tickFormatter={value => chartTickNumber(Number(value))} label={chartYAxisLabel("Vegetation area (km²)")} />
         <Tooltip content={<MonthlyVegetationTooltip />} />
-        <Bar dataKey="chart_vegetation_km2" name="Vegetation km²" shape={<MissingDataBarShape />}>{monthly.map((m: any) => <Cell key={m.month} fill={monthlyCoverageStatus(m.observed_pct).color} />)}</Bar>
-      </BarChart></ResponsiveContainer></div>
+        <Bar dataKey="chart_vegetation_km2" name="Vegetation km²" shape={<MissingDataBarShape />}>{monthly.map(m => <Cell key={m.month} fill={monthlyCoverageStatus(m.observed_pct).color} />)}</Bar>
+        <MovingAverageLine />
+      </ComposedChart></ResponsiveContainer></div>
       <div className="muted" style={{ fontSize: 11,textAlign: "center" }}>{Object.values(MONTHLY_COVERAGE).map(s => <span key={s.label} style={{ marginRight: 10, whiteSpace: "nowrap" }}><span aria-hidden="true" style={{ display: "inline-block", width: 9, height: 9, borderRadius: "50%", background: s.color, marginRight: 4 }} />{s.label}</span>)}</div>
+      <MovingAverageLegend />
       </ExpandableChart>
     <div className="climate-method vegetation-method"><b>Source</b><p><a href="https://developers.google.com/earth-engine/datasets/catalog/COPERNICUS_S2_SR_HARMONIZED" target="_blank" rel="noreferrer">Sentinel-2 Level-2A</a> surface-reflectance imagery (red/B4 and near-infrared/B8 bands), accessed through Google Earth Engine. <br /><br />Monthly NDVI is cloud-masked using the Sentinel-2 Scene Classification Layer and classified using the configured vegetation thresholds. This is a rule-based vegetation indicator, not a validated land-cover map.</p></div>
     </> : <div className="climate-placeholder"><h4>Analysis results</h4><p>Run the vegetation analysis to view its charts. Climatology can be used independently.</p></div>}

@@ -3,12 +3,16 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
-import io
+import http.client
 import json
+import logging
 import math
 import sqlite3
+import ssl
+import time
 from collections import defaultdict
-from pathlib import Path
+from contextlib import closing
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -16,12 +20,14 @@ import numpy as np
 import pyogrio
 from pyproj import CRS, Transformer
 import rasterio
-from PIL import Image
 from shapely import transform as shapely_transform
 from shapely.geometry import Point, shape
+from .dates import month_bounds, months_between
 from .terrain_source import Gem15Catalog, TerrainCellStore, GEM15_VERTICAL_DATUM
 
 API_URL = "https://indiawris.gov.in/Dataset/Ground%20Water%20Level"
+API_PAGE_SIZE = 1000
+API_FALLBACK_PAGE_SIZE = 250
 AGENCIES = {
     "andhra pradesh": ["APWRIMS", "Andhra Pradesh GW"], "bihar": ["Bihar GW"],
     "chhattisgarh": ["Chhattisgarh GW"], "delhi": ["Delhi SW GW"], "goa": ["Goa"],
@@ -33,6 +39,57 @@ AGENCIES = {
     "tamil nadu": ["Tamil Nadu SW GW"], "telangana": ["Telangana GW"], "tripura": ["Tripura"],
     "uttar pradesh": ["UPGW"], "uttarakhand": ["Uttarakhand"], "west bengal": ["DWRID, Govt. of West Bengal"],
 }
+
+GROUNDWATER_PROCESSING_VERSION = "groundwater-amsl-paired-v1"
+GROUNDWATER_SEASONS = ((1, 2), (3, 4, 5), (6, 7, 8, 9), (10, 11, 12))
+log = logging.getLogger(__name__)
+
+
+def _idw_rows(rows):
+    primary = [row for row in rows if row["distance_km"] <= 5]
+    chosen = primary if len(primary) >= 3 else rows
+    radius = 5 if len(primary) >= 3 else 10 if chosen else None
+    exact = [row for row in chosen if row["distance_km"] < 1e-6]
+    return exact[:1] if exact else chosen, radius
+
+
+def _idw_value(rows, field):
+    if not rows:
+        return None
+    distances = np.array([row["distance_km"] for row in rows], dtype=float)
+    values = np.array([row[field] for row in rows], dtype=float)
+    exact = np.where(distances < 1e-6)[0]
+    return float(values[exact[0]]) if len(exact) else float(np.average(values, weights=1 / np.maximum(distances, .001)**2))
+
+
+def _groundwater_change(monthly):
+    year_seasons = defaultdict(lambda: defaultdict(list))
+    for row in monthly:
+        value = row["groundwater_elevation_idw"]
+        if value is None or not math.isfinite(value):
+            continue
+        year, month = (int(value) for value in row["month"].split("-"))
+        for index, season in enumerate(GROUNDWATER_SEASONS):
+            if month in season:
+                year_seasons[year][index].append(value)
+    years = sorted(year_seasons)
+    complete = [year for year in years if len(year_seasons[year]) == len(GROUNDWATER_SEASONS)]
+    if not years or not complete or complete[-1] <= years[0]:
+        return None
+    baseline, current = years[0], complete[-1]
+    common = sorted(year_seasons[baseline].keys() & year_seasons[current].keys())
+    base = float(np.mean([np.mean(year_seasons[baseline][index]) for index in common]))
+    recent = float(np.mean([np.mean(year_seasons[current][index]) for index in common]))
+    return {"baseline_year": baseline, "current_year": current, "baseline_m": base,
+            "current_m": recent, "change_m": recent - base, "matched_seasons": len(common)}
+
+
+class WrisPageOverlapError(ValueError):
+    pass
+
+
+class GroundwaterCancelled(Exception):
+    pass
 
 
 def load_wris_mappings(mapping_path):
@@ -63,28 +120,29 @@ def load_wris_mappings(mapping_path):
     return state_aliases, district_aliases
 
 
-def _idw_value(x, y, station_x, station_y, values):
-    distances = np.hypot(np.asarray(station_x) - x, np.asarray(station_y) - y)
-    within10 = np.flatnonzero(distances <= 10000)
-    within5 = within10[distances[within10] <= 5000]
-    selected = within5 if len(within5) >= 3 else within10
-    if not len(selected):
-        return None
-    chosen_distances = distances[selected]
-    exact = np.flatnonzero(chosen_distances < 1e-6)
-    station_values = np.asarray(values)
-    if len(exact):
-        return float(station_values[selected[exact[0]]])
-    return float(np.average(station_values[selected], weights=1 / np.maximum(chosen_distances, 1.0) ** 2))
-
-
-def _depth_surface(dem, groundwater_elevation):
-    dem = np.asarray(dem, dtype=np.float32)
-    groundwater_elevation = np.asarray(groundwater_elevation, dtype=np.float32)
-    if dem.shape != groundwater_elevation.shape:
-        raise ValueError("DEM and groundwater elevation grids must have the same shape")
-    valid = np.isfinite(dem) & np.isfinite(groundwater_elevation)
-    return np.where(valid, dem - groundwater_elevation, np.nan).astype(np.float32)
+def _uncovered_ranges(db, state, district, agency, start, end):
+    cursor = dt.date.fromisoformat(start)
+    last_day = dt.date.fromisoformat(end)
+    if cursor > last_day:
+        return []
+    covered = db.execute(
+        """SELECT start_date, end_date FROM groundwater_coverage
+           WHERE state=? AND district=? AND agency=? AND status='complete'
+             AND start_date<=? AND end_date>=? ORDER BY start_date, end_date""",
+        (state, district, agency, end, start),
+    )
+    missing = []
+    for row in covered:
+        covered_start = dt.date.fromisoformat(row["start_date"])
+        covered_end = dt.date.fromisoformat(row["end_date"])
+        if covered_start > cursor:
+            missing.append((cursor.isoformat(), (covered_start - dt.timedelta(days=1)).isoformat()))
+        cursor = max(cursor, covered_end + dt.timedelta(days=1))
+        if cursor > last_day:
+            break
+    if cursor <= last_day:
+        missing.append((cursor.isoformat(), last_day.isoformat()))
+    return missing
 
 
 class GroundwaterService:
@@ -114,6 +172,8 @@ class GroundwaterService:
                 id INTEGER PRIMARY KEY AUTOINCREMENT, station_id TEXT NOT NULL, event_start TEXT,
                 event_end TEXT, rule TEXT NOT NULL, category TEXT NOT NULL, affected_count INTEGER NOT NULL,
                 value REAL, action TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL);
+              CREATE TABLE IF NOT EXISTS groundwater_metadata (
+                key TEXT PRIMARY KEY, value TEXT NOT NULL);
             """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(groundwater_stations)")}
             for name, kind in (("dem_source", "TEXT"), ("dem_resolution_m", "REAL"), ("dem_vertical_datum", "TEXT"),
@@ -127,12 +187,24 @@ class GroundwaterService:
             for name, kind in (("station_status", "TEXT NOT NULL DEFAULT 'active'"), ("exclusion_reason", "TEXT")):
                 if name not in station_columns:
                     db.execute(f"ALTER TABLE groundwater_stations ADD COLUMN {name} {kind}")
+            version = db.execute("SELECT value FROM groundwater_metadata WHERE key='processing_version'").fetchone()
+            if version is None and all(db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is None for table in (
+                "groundwater_stations", "groundwater_monthly", "groundwater_coverage",
+                "groundwater_qc_profiles", "groundwater_qc_audit",
+            )):
+                db.execute("INSERT INTO groundwater_metadata VALUES('processing_version', ?)", (GROUNDWATER_PROCESSING_VERSION,))
 
     def connect(self):
         db = sqlite3.connect(self.db_path, timeout=30)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         return db
+
+    def _require_processing_version(self):
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT value FROM groundwater_metadata WHERE key='processing_version'").fetchone()
+        if row is None or row["value"] != GROUNDWATER_PROCESSING_VERSION:
+            raise RuntimeError("Groundwater cache is incompatible with the current processing version; back up and clear the groundwater cache before running analysis.")
 
     def _districts(self, geom):
         aoi = shape(geom)
@@ -155,23 +227,124 @@ class GroundwaterService:
             api_units.extend((api_state, api_district, state, district) for api_district in api_districts)
         return sorted(set(api_units))
 
+    def coverage_districts(self, bounds):
+        """Return district geometries and months completely fetched for all WRIS groups."""
+        with closing(self.connect()) as db:
+            rows = db.execute(
+                "SELECT state, district, agency, start_date, end_date FROM groundwater_coverage "
+                "WHERE status='complete' ORDER BY start_date, end_date"
+            ).fetchall()
+        if not rows:
+            return []
+        self._require_processing_version()
+        intervals = defaultdict(list)
+        for row in rows:
+            key = tuple(str(row[name]).strip().casefold() for name in ("state", "district", "agency"))
+            start, end = dt.date.fromisoformat(row["start_date"]), dt.date.fromisoformat(row["end_date"])
+            group = intervals[key]
+            if group and start <= group[-1][1] + dt.timedelta(days=1):
+                group[-1] = (group[-1][0], max(end, group[-1][1]))
+            else:
+                group.append((start, end))
+        covered = {}
+        for key, ranges in intervals.items():
+            covered[key] = {
+                month for start, end in ranges
+                for month in months_between(start.strftime("%Y-%m"), end.strftime("%Y-%m"))
+                if start <= month_bounds(month)[0] and month_bounds(month)[1] <= end
+            }
+        state_aliases, district_aliases = load_wris_mappings(self.mapping_path)
+        frame = pyogrio.read_dataframe(self.boundary_path, columns=["state_name", "district"], bbox=bounds)
+        result = []
+        for _, row in frame.iterrows():
+            state, district = str(row["state_name"]).strip(), str(row["district"]).strip()
+            api_state = state_aliases.get(state.casefold(), state).casefold()
+            districts = district_aliases.get((state.casefold(), district.casefold()), [district])
+            agencies = ["CGWB", *AGENCIES.get(state.casefold(), [])]
+            groups = [covered.get((api_state, name.casefold(), agency.casefold()), set())
+                      for name in districts for agency in agencies]
+            months = set.intersection(*groups) if groups else set()
+            if months and row.geometry is not None and not row.geometry.is_empty:
+                result.append((row.geometry, months))
+        return result
+
     @staticmethod
-    def _api_rows(state, district, agency, start, end):
+    def _api_rows(state, district, agency, start, end, check_cancelled=None, page_completed=None):
+        try:
+            args = (state, district, agency, start, end)
+            rows = list(GroundwaterService._api_rows_window(*args, check_cancelled, page_completed) if page_completed
+                        else GroundwaterService._api_rows_window(*args, check_cancelled) if check_cancelled
+                        else GroundwaterService._api_rows_window(*args))
+        except WrisPageOverlapError:
+            start_day, end_day = dt.date.fromisoformat(start), dt.date.fromisoformat(end)
+            if start_day >= end_day:
+                raise
+            midpoint = start_day + (end_day - start_day) // 2
+            yield from GroundwaterService._api_rows(state, district, agency, start, midpoint.isoformat(), check_cancelled, page_completed)
+            yield from GroundwaterService._api_rows(
+                state, district, agency, (midpoint + dt.timedelta(days=1)).isoformat(), end, check_cancelled, page_completed
+            )
+        else:
+            yield from rows
+
+    @staticmethod
+    def _api_rows_window(state, district, agency, start, end, check_cancelled=None, page_completed=None):
         page = 0
+        page_size = API_PAGE_SIZE
+        seen = set()
         while True:
+            if check_cancelled:
+                check_cancelled()
             query = urlencode({"stateName": state, "districtName": district, "agencyName": agency,
-                               "startdate": start, "enddate": end, "download": "true", "page": page, "size": 1000})
+                               "startdate": start, "enddate": end, "download": "true", "page": page, "size": page_size})
             request = Request(f"{API_URL}?{query}", data=b"", headers={"accept": "application/json"}, method="POST")
-            with urlopen(request, timeout=90) as response:
-                batch = json.loads(response.read())
-            if not isinstance(batch, list) or not batch:
-                return
+            use_smaller_pages = False
+            for attempt in range(3):
+                if check_cancelled:
+                    check_cancelled()
+                try:
+                    with urlopen(request, timeout=90) as response:
+                        batch = json.loads(response.read())
+                    if page_completed:
+                        page_completed()
+                    if check_cancelled:
+                        check_cancelled()
+                    if (isinstance(batch, dict) and batch.get("statusCode") == 500
+                            and batch.get("message") == "No data found for the given criteria."
+                            and batch.get("data") == []):
+                        return
+                    if not isinstance(batch, list) or any(not isinstance(row, dict) for row in batch):
+                        raise ValueError(f"Unexpected India-WRIS response on page {page}: expected a list of records")
+                    fingerprints = {hashlib.sha256(json.dumps(row, sort_keys=True).encode("utf-8")).digest() for row in batch}
+                    if seen.intersection(fingerprints):
+                        if attempt == 2:
+                            raise WrisPageOverlapError(f"India-WRIS page {page} overlaps earlier pages; response may be incomplete")
+                        time.sleep(attempt + 1)
+                        continue
+                    break
+                except HTTPError:
+                    raise
+                except (URLError, ssl.SSLError, TimeoutError, ConnectionError, http.client.IncompleteRead):
+                    if page_size == API_PAGE_SIZE:
+                        page = page * API_PAGE_SIZE // API_FALLBACK_PAGE_SIZE
+                        page_size = API_FALLBACK_PAGE_SIZE
+                        use_smaller_pages = True
+                        break
+                    if attempt == 2:
+                        raise
+                    time.sleep(attempt + 1)
+            if use_smaller_pages:
+                continue
+            seen.update(fingerprints)
             yield from batch
-            if len(batch) < 1000:
+            if len(batch) < page_size:
                 return
             page += 1
 
-    def refresh(self, geometry, start_year, end_year):
+    def refresh(self, geometry, start_year, end_year, check_cancelled=None, progress=None):
+        self._require_processing_version()
+        if check_cancelled:
+            check_cancelled()
         districts = self._districts(geometry)
         start = f"{start_year}-01-01"
         last_complete_day = dt.date.today().replace(day=1) - dt.timedelta(days=1)
@@ -179,15 +352,41 @@ class GroundwaterService:
         end = end_day.isoformat()
         processed = 0
         failures = 0
+        total_groups = sum(1 + len(AGENCIES.get(boundary_state.casefold(), []))
+                           for _, _, boundary_state, _ in districts)
+        done_groups = 0
+        pages = 0
+        def report():
+            if progress:
+                progress(done_groups, total_groups, pages)
+        def page_completed():
+            nonlocal pages
+            pages += 1
+            report()
+        report()
         with self.connect() as db:
             for state, district, boundary_state, boundary_district in districts:
                 for agency in ["CGWB", *AGENCIES.get(boundary_state.casefold(), [])]:
-                    covered = db.execute("SELECT status FROM groundwater_coverage WHERE state=? AND district=? AND agency=? AND start_date=? AND end_date=?",
-                                         (state, district, agency, start, end)).fetchone()
-                    if covered and covered[0] == "complete":
+                    if check_cancelled:
+                        check_cancelled()
+                    missing = _uncovered_ranges(db, state, district, agency, start, end)
+                    if not missing:
+                        done_groups += 1
+                        report()
                         continue
+                    savepoint_open = False
+                    processed_before = processed
                     try:
-                        batch = list(self._api_rows(state, district, agency, start, end))
+                        batch = []
+                        for window_start, window_end in missing:
+                            args = (state, district, agency, window_start, window_end)
+                            batch.extend(self._api_rows(*args, check_cancelled, page_completed) if progress
+                                         else self._api_rows(*args, check_cancelled) if check_cancelled
+                                         else self._api_rows(*args))
+                        if check_cancelled:
+                            check_cancelled()
+                        db.execute("SAVEPOINT groundwater_refresh")
+                        savepoint_open = True
                         station_readings = defaultdict(list)
                         for row in batch:
                             code = str(row.get("datatypeCode", "")).strip().upper()
@@ -204,13 +403,23 @@ class GroundwaterService:
                                     date = dt.date.fromisoformat(str(stamp)[:10])
                             except (TypeError, ValueError, KeyError):
                                 continue
+                            if not any(window_start <= date.isoformat() <= window_end for window_start, window_end in missing):
+                                raise ValueError(f"India-WRIS returned an observation outside the requested date ranges: {date}")
+                            if not (math.isfinite(lat) and math.isfinite(lon) and 6 <= lat <= 38 and 67 <= lon <= 98):
+                                continue
                             station_code = str(row.get("stationCode") or "").strip()
                             if not station_code:
                                 continue
                             station_id = hashlib.sha1(f"{agency.strip().casefold()}|{station_code}".encode("utf-8")).hexdigest()[:20]
+                            previous = db.execute("SELECT latitude,longitude FROM groundwater_stations WHERE station_id=?", (station_id,)).fetchone()
+                            if previous is not None and (previous["latitude"] != lat or previous["longitude"] != lon):
+                                db.execute("UPDATE groundwater_monthly SET groundwater_elevation_m=NULL WHERE station_id=?", (station_id,))
                             db.execute("""INSERT INTO groundwater_stations(station_id,station_code,station_name,agency,state,district,latitude,longitude)
                               VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(station_id) DO UPDATE SET station_name=excluded.station_name,
-                              agency=excluded.agency,state=excluded.state,district=excluded.district,latitude=excluded.latitude,longitude=excluded.longitude""",
+                              agency=excluded.agency,state=excluded.state,district=excluded.district,
+                              dem_elevation_m=CASE WHEN latitude IS NOT excluded.latitude OR longitude IS NOT excluded.longitude THEN NULL ELSE dem_elevation_m END,
+                              elevation_status=CASE WHEN latitude IS NOT excluded.latitude OR longitude IS NOT excluded.longitude THEN 'not_sampled' ELSE elevation_status END,
+                              latitude=excluded.latitude,longitude=excluded.longitude""",
                               (station_id, station_code, row.get("stationName"), agency, state, district, lat, lon))
                             # Preserve datatype convention; contradictory signs are excluded.
                             valid_sign = (code == "GGZ" and signed < 0) or (code == "HGZ" and signed > 0)
@@ -219,8 +428,6 @@ class GroundwaterService:
                                     db.execute("INSERT INTO groundwater_qc_audit(station_id,event_start,event_end,rule,category,affected_count,value,action,reason,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
                                       (station_id,str(date),str(date),"DATATYPE_SIGN_MISMATCH","sign_convention_mismatch",1,signed,"excluded","GGZ must be negative before conversion; HGZ must be positive.",dt.datetime.now(dt.timezone.utc).isoformat()))
                                 continue
-                            if not (6 <= lat <= 38 and 67 <= lon <= 98):
-                                continue
                             value = -signed if code == "GGZ" else signed
                             station_readings[station_id].append((date, value, code, well_depth))
                             processed += 1
@@ -228,20 +435,38 @@ class GroundwaterService:
                         for station_id, readings in station_readings.items():
                             readings.sort(key=lambda record: record[0])
                             values = np.asarray([record[1] for record in readings], dtype=float)
+                            station_status = db.execute(
+                                "SELECT station_status FROM groundwater_stations WHERE station_id=?", (station_id,)
+                            ).fetchone()[0]
+                            if station_status == "excluded":
+                                invalid[station_id].update(range(len(readings)))
+                                continue
                             finite_depths = [record[3] for record in readings if record[3] is not None and math.isfinite(record[3])]
                             if finite_depths and math.isclose(float(np.median(finite_depths)), 1.0, abs_tol=1e-6):
                                 invalid[station_id].update(range(len(readings)))
                                 db.execute("UPDATE groundwater_stations SET station_status='excluded',exclusion_reason='wellDepth=1 project rule' WHERE station_id=?", (station_id,))
+                                db.execute("UPDATE groundwater_monthly SET groundwater_elevation_m=NULL WHERE station_id=?", (station_id,))
                                 db.execute("INSERT INTO groundwater_qc_audit(station_id,event_start,event_end,rule,category,affected_count,action,reason,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
                                            (station_id,str(readings[0][0]),str(readings[-1][0]),"WELL_DEPTH_1","station_exclusion",len(readings),"excluded","Project-specific wellDepth=1 rule",dt.datetime.now(dt.timezone.utc).isoformat()))
                                 continue
                             db.execute("UPDATE groundwater_stations SET station_status='active',exclusion_reason=NULL WHERE station_id=?", (station_id,))
-                            mean = float(values.mean())
-                            std = float(values.std(ddof=1)) if len(values) > 1 else 0.0
-                            if len(values) >= 10:
+                            profile = db.execute(
+                                "SELECT std_value,lower_3sigma,upper_3sigma FROM groundwater_qc_profiles WHERE station_id=?",
+                                (station_id,),
+                            ).fetchone()
+                            if profile is not None:
+                                std, lower, upper = profile["std_value"], profile["lower_3sigma"], profile["upper_3sigma"]
+                                if std is None or lower is None or upper is None:
+                                    raise ValueError(f"Incomplete groundwater QC profile for station {station_id}")
+                            elif len(values) >= 10:
+                                mean = float(values.mean())
+                                std = float(values.std(ddof=1))
                                 lower, upper = mean-3*std, mean+3*std
                                 db.execute("INSERT OR REPLACE INTO groundwater_qc_profiles VALUES(?,?,?,?,?,?,?,?)",
                                            (station_id,len(values),mean,std,lower,upper,"station historical observations",dt.datetime.now(dt.timezone.utc).isoformat()))
+                            else:
+                                std = lower = upper = None
+                            if lower is not None and upper is not None:
                                 for index, value in enumerate(values):
                                     if value < lower or value > upper:
                                         invalid[station_id].add(index)
@@ -256,7 +481,7 @@ class GroundwaterService:
                                                    (station_id,str(readings[run_start][0]),str(readings[index][0]),"REPEATED_VALUE_RUN","plateau_review",8,float(value),"flagged","Repeated readings are flagged for review and retained",dt.datetime.now(dt.timezone.utc).isoformat()))
                                 else:
                                     run_value = float(value)
-                            scale = max(float(np.std(values)),1e-9)
+                            scale = max(float(std) if profile is not None else float(np.std(values)),1e-9)
                             for index in range(1,len(values)-1):
                                 before,current,after=values[index-1:index+2]
                                 if abs(current-before)>3*scale and abs(after-current)>3*scale and abs(after-before)<=scale:
@@ -279,19 +504,40 @@ class GroundwaterService:
                             mean = float(np.mean([value for value, _ in values]))
                             codes = ",".join(sorted({code for _, code in values}))
                             confidence = "low" if len(values)==1 else "moderate"
-                            db.execute("""INSERT INTO groundwater_monthly(station_id,month,groundwater_mbgl,valid_observation_count,qc_status,confidence,datatype_code)
-                              VALUES(?,?,?,?,?,?,?) ON CONFLICT(station_id,month) DO UPDATE SET groundwater_mbgl=excluded.groundwater_mbgl,
+                            db.execute("""INSERT INTO groundwater_monthly(station_id,month,groundwater_mbgl,groundwater_elevation_m,valid_observation_count,qc_status,confidence,datatype_code)
+                              VALUES(?,?,?,(SELECT CASE WHEN station_status='active' AND elevation_status='valid'
+                                AND dem_vertical_datum IN (?, ?) THEN dem_elevation_m - ? ELSE NULL END
+                                FROM groundwater_stations WHERE station_id=?),?,?,?,?)
+                              ON CONFLICT(station_id,month) DO UPDATE SET groundwater_mbgl=excluded.groundwater_mbgl,
+                              groundwater_elevation_m=excluded.groundwater_elevation_m,
                               valid_observation_count=excluded.valid_observation_count,qc_status=excluded.qc_status,confidence=excluded.confidence,datatype_code=excluded.datatype_code""",
-                              (station_id, month, mean, len(values), "qc_approved", confidence, codes))
-                        db.execute("INSERT OR REPLACE INTO groundwater_coverage VALUES(?,?,?,?,?,?,?)",
-                                   (state,district,agency,start,end,"complete",dt.datetime.now(dt.timezone.utc).isoformat()))
+                              (station_id, month, mean, GEM15_VERTICAL_DATUM, "EGM96", mean, station_id, len(values), "qc_approved", confidence, codes))
+                        for window_start, window_end in missing:
+                            db.execute("INSERT OR REPLACE INTO groundwater_coverage VALUES(?,?,?,?,?,?,?)",
+                                       (state,district,agency,window_start,window_end,"complete",dt.datetime.now(dt.timezone.utc).isoformat()))
+                        db.execute("RELEASE groundwater_refresh")
+                        savepoint_open = False
+                    except GroundwaterCancelled:
+                        if savepoint_open:
+                            db.execute("ROLLBACK TO groundwater_refresh")
+                            db.execute("RELEASE groundwater_refresh")
+                        raise
                     except Exception as exc:
+                        if savepoint_open:
+                            db.execute("ROLLBACK TO groundwater_refresh")
+                            db.execute("RELEASE groundwater_refresh")
+                        processed = processed_before
                         failures += 1
                         db.execute("INSERT OR REPLACE INTO groundwater_coverage VALUES(?,?,?,?,?,?,?)",
                                    (state,district,agency,start,end,"failed: "+str(exc)[:400],dt.datetime.now(dt.timezone.utc).isoformat()))
+                    done_groups += 1
+                    report()
         return {"districts": len(districts), "observations_updated": processed, "failed_requests": failures}
 
-    def sample_dem(self, geometry=None):
+    def sample_dem(self, geometry=None, check_cancelled=None):
+        self._require_processing_version()
+        if check_cancelled:
+            check_cancelled()
         with self.connect() as db:
             stations = [dict(row) for row in db.execute("SELECT * FROM groundwater_stations WHERE dem_elevation_m IS NULL")]
         if geometry is not None:
@@ -310,12 +556,11 @@ class GroundwaterService:
         west, east = min(s["longitude"] for s in stations), max(s["longitude"] for s in stations)
         south, north = min(s["latitude"] for s in stations), max(s["latitude"] for s in stations)
         bounds = (max(67.0, west - .01), max(6.0, south - .01), min(98.0, east + .01), min(38.0, north + .01))
-        try:
-            items = Gem15Catalog().items_for_bounds(bounds)
-        except Exception:
-            items = []
+        items = Gem15Catalog().items_for_bounds(bounds)
         sampled = missing = 0
         for station in stations:
+            if check_cancelled:
+                check_cancelled()
             item = next((candidate for candidate in items if candidate.bounds[0] <= station["longitude"] <= candidate.bounds[2]
                          and candidate.bounds[1] <= station["latitude"] <= candidate.bounds[3]), None)
             try:
@@ -335,7 +580,8 @@ class GroundwaterService:
                 if elevation is None:
                     raise ValueError("GEM-15 NoData at station")
                 status = "valid"
-            except Exception:
+            except Exception as exc:
+                log.warning("Could not sample elevation for groundwater station %s: %s", station["station_id"], exc)
                 elevation, status = None, "unavailable"
             with self.connect() as db:
                 db.execute("""UPDATE groundwater_stations SET dem_elevation_m=?,elevation_status=?,dem_source=?,
@@ -343,21 +589,24 @@ class GroundwaterService:
                   (elevation,status,"GEM-15 v1 DTM",15.0,GEM15_VERTICAL_DATUM,"3x3 pixel median",
                    dt.datetime.now(dt.timezone.utc).isoformat(),station["station_id"]))
                 if elevation is not None:
-                    db.execute("UPDATE groundwater_monthly SET groundwater_elevation_m=?-groundwater_mbgl WHERE station_id=?",
+                    db.execute("UPDATE groundwater_monthly SET groundwater_elevation_m=CASE WHEN qc_status='qc_approved' THEN ?-groundwater_mbgl ELSE NULL END WHERE station_id=?",
                                (elevation,station["station_id"]))
+                else:
+                    db.execute("UPDATE groundwater_monthly SET groundwater_elevation_m=NULL WHERE station_id=?", (station["station_id"],))
             sampled += elevation is not None
             missing += elevation is None
         return {"sampled": sampled, "missing": missing}
 
-    def result(self, geometry, start_year=None, end_year=None):
+    def result(self, geometry, start_year=None, end_year=None, include_audit=False):
+        self._require_processing_version()
         aoi = shape(geometry).centroid
         lat0, lon0 = aoi.y, aoi.x
         lat_pad = 10 / 111.32
         lon_pad = min(180.0, 10 / max(111.32 * math.cos(math.radians(lat0)), 1e-6))
         rows = self.connect()
         try:
-            query = """SELECT s.*,m.month,m.groundwater_mbgl,m.groundwater_elevation_m,
-                m.valid_observation_count,m.qc_status,m.confidence
+            query = """SELECT s.*,m.month,m.groundwater_mbgl,
+                m.valid_observation_count,m.qc_status,m.confidence,m.datatype_code
                 FROM groundwater_stations s JOIN groundwater_monthly m USING(station_id)
                 WHERE s.latitude BETWEEN ? AND ? AND s.longitude BETWEEN ? AND ?"""
             params = (lat0 - lat_pad, lat0 + lat_pad, lon0 - lon_pad, lon0 + lon_pad)
@@ -372,154 +621,50 @@ class GroundwaterService:
             lat, lon = math.radians(r["latitude"]), math.radians(r["longitude"])
             a, b = math.radians(lat0), math.radians(lon0)
             r["distance_km"] = 6371 * 2 * math.asin(math.sqrt(math.sin((lat-a)/2)**2 + math.cos(a)*math.cos(lat)*math.sin((lon-b)/2)**2))
+            elevation, depth = r["dem_elevation_m"], r["groundwater_mbgl"]
+            if r["station_status"] != "active":
+                status = "station_excluded"
+            elif r["qc_status"] != "qc_approved" or depth is None or not math.isfinite(depth):
+                status = "invalid_observation"
+            elif r["elevation_status"] != "valid" or elevation is None or not math.isfinite(elevation):
+                status = "missing_elevation"
+            elif r["dem_vertical_datum"] not in (GEM15_VERTICAL_DATUM, "EGM96"):
+                status = "invalid_datum"
+            else:
+                status = "valid"
+            valid = status == "valid"
+            r["groundwater_elevation_m"] = elevation - depth if valid else None
+            r["conversion_status"] = status
         data = [row for row in data if row["distance_km"] <= 10]
         annual_station_values = []
         for station_id in {r["station_id"] for r in data if r["distance_km"] <= 10}:
             station_rows = [r for r in data if r["station_id"] == station_id and r["distance_km"] <= 10]
             for year in sorted({int(r["month"][:4]) for r in station_rows}):
                 year_rows = [r for r in station_rows if int(r["month"][:4]) == year]
-                depths = [r["groundwater_mbgl"] for r in year_rows if r["groundwater_mbgl"] is not None and r["qc_status"] == "qc_approved"]
                 elevations = [r["groundwater_elevation_m"] for r in year_rows if r["groundwater_elevation_m"] is not None and r["qc_status"] == "qc_approved"]
-                if len(depths) >= 9 or len(elevations) >= 9:
+                if len(elevations) >= 9:
                     first = year_rows[0]
                     annual_station_values.append({"station_id":station_id,"station_code":first["station_code"],
                       "station_name":first["station_name"],"agency":first["agency"],"latitude":first["latitude"],
                       "longitude":first["longitude"],"year":year,
-                      "groundwater_mbgl":float(np.mean(depths)) if len(depths)>=9 else None,
                       "groundwater_elevation_m":float(np.mean(elevations)) if len(elevations)>=9 else None,
-                      "valid_depth_months":len(depths),"valid_elevation_months":len(elevations),
+                      "valid_elevation_months":len(elevations),
                       "dem_elevation_m":first["dem_elevation_m"],"dem_vertical_datum":first["dem_vertical_datum"]})
         monthly = []
         for month in sorted({r["month"] for r in data}):
-            candidates = [r for r in data if r["month"] == month and r["distance_km"] <= 10]
-            primary = [r for r in candidates if r["distance_km"] <= 5]
-            chosen = primary if len(primary) >= 3 else candidates
-            elevation_candidates = [r for r in candidates if r["groundwater_elevation_m"] is not None]
-            primary_elevations = [r for r in elevation_candidates if r["distance_km"] <= 5]
-            chosen_elevations = primary_elevations if len(primary_elevations) >= 3 else elevation_candidates
+            candidates = [r for r in data if r["month"] == month and r["groundwater_elevation_m"] is not None]
+            chosen, radius = _idw_rows(candidates)
             for r in chosen:
-                r["selection_radius_km"] = 5 if len(primary) >= 3 else 10
-            value = None
-            if chosen:
-                distances = np.array([r["distance_km"] for r in chosen], dtype=float)
-                values = np.array([r["groundwater_mbgl"] for r in chosen], dtype=float)
-                exact = np.where(distances < 1e-6)[0]
-                value = float(values[exact[0]]) if len(exact) else float(np.average(values, weights=1/np.maximum(distances, .001)**2))
-            elevation_rows = chosen_elevations
-            elevation = None
-            if elevation_rows:
-                distances = np.array([r["distance_km"] for r in elevation_rows], dtype=float)
-                values = np.array([r["groundwater_elevation_m"] for r in elevation_rows], dtype=float)
-                exact = np.where(distances < 1e-6)[0]
-                elevation = float(values[exact[0]]) if len(exact) else float(np.average(values, weights=1/np.maximum(distances, .001)**2))
-            monthly.append({"month": month, "groundwater_mbgl_idw": value, "groundwater_elevation_idw": elevation,
-                            "stations_used": len(chosen), "stations_used_elevation":len(chosen_elevations),
-                            "selection_radius_km": 5 if len(primary) >= 3 else 10 if chosen else None,
-                            "elevation_selection_radius_km":5 if len(primary_elevations)>=3 else 10 if chosen_elevations else None,
+                r["selection_radius_km"] = radius
+            monthly.append({"month": month, "groundwater_elevation_idw": _idw_value(chosen, "groundwater_elevation_m"),
+                            "stations_used": len(chosen), "selection_radius_km": radius,
                             "confidence": "No Data" if not chosen else "Low" if len(chosen)==1 else "Moderate" if len(chosen)<3 else "High"})
+        change = _groundwater_change(monthly)
+        if not include_audit:
+            for row in data:
+                row.pop("groundwater_mbgl")
         return {"monthly": monthly, "stations": data, "annual_station_values": annual_station_values,
+                "change": change, "processing_version": GROUNDWATER_PROCESSING_VERSION,
                 "aoi_reference": {"latitude":lat0,"longitude":lon0},
                 "source": {"name":"India-WRIS Ground Water Level", "url":API_URL,
                            "method":"HGZ retained; GGZ sign converted; datatype-specific contradictory signs excluded."}}
-
-    def annual_map(self, geometry, year, unit):
-        """Render annual IDW groundwater surface, deriving m bgl from cached GEM-15 DTM."""
-        if unit not in ("mbgl", "amsl"):
-            raise ValueError("Groundwater map unit must be mbgl or amsl")
-        from .terrain import assemble_dtm, build_processing_grid
-
-        aoi = shape(geometry)
-        centroid = aoi.centroid
-        with self.connect() as db:
-            latest = db.execute("SELECT MAX(updated_at) FROM groundwater_coverage").fetchone()[0] or "no-coverage"
-        cache_key = hashlib.sha256(json.dumps({"version":"annual_idw_v1", "centroid":[round(centroid.x,6),round(centroid.y,6)],
-          "year":int(year),"unit":unit,"coverage":latest},sort_keys=True).encode()).hexdigest()
-        cache_dir = Path(self.terrain_cells.root).parent.parent / "groundwater" / "maps"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        png_path, metadata_path = cache_dir / f"{cache_key}.png", cache_dir / f"{cache_key}.json"
-        if png_path.exists() and metadata_path.exists():
-            return png_path.read_bytes(), json.loads(metadata_path.read_text(encoding="utf-8"))
-
-        annual_data = self.result(geometry, year, year)["annual_station_values"]
-        stations = [row for row in annual_data if row["year"] == int(year) and row["groundwater_elevation_m"] is not None]
-        if not stations:
-            raise ValueError(f"No stations have at least 9 valid monthly groundwater elevation values in {year}")
-
-        local_crs = CRS.from_proj4(f"+proj=aeqd +lat_0={centroid.y} +lon_0={centroid.x} +datum=WGS84 +units=m +no_defs")
-        to_local = Transformer.from_crs("EPSG:4326", local_crs, always_xy=True)
-        to_wgs84 = Transformer.from_crs(local_crs, "EPSG:4326", always_xy=True)
-        local_circle = Point(0, 0).buffer(10000, quad_segs=48)
-        circle = shapely_transform(local_circle, lambda coordinates: np.column_stack(
-            to_wgs84.transform(coordinates[:,0],coordinates[:,1])
-        ))
-        surface_grid = build_processing_grid(circle, resolution=250, context_m=0)
-        height, width = surface_grid.aoi_mask.shape
-        x = surface_grid.transform.c + (np.arange(width, dtype=float) + .5) * surface_grid.transform.a
-        y = surface_grid.transform.f + (np.arange(height, dtype=float) + .5) * surface_grid.transform.e
-        xx, yy = np.meshgrid(x, y)
-        to_local_grid = Transformer.from_crs(surface_grid.crs, local_crs, always_xy=True)
-        local_x, local_y = to_local_grid.transform(xx, yy)
-        station_x, station_y = to_local.transform([row["longitude"] for row in stations], [row["latitude"] for row in stations])
-        elevation_values = np.asarray([row["groundwater_elevation_m"] for row in stations], dtype=np.float32)
-        surface = np.full((height,width), np.nan, dtype=np.float32)
-        for row_index in range(height):
-            for col_index in range(width):
-                if not surface_grid.aoi_mask[row_index,col_index]:
-                    continue
-                value = _idw_value(local_x[row_index,col_index],local_y[row_index,col_index],station_x,station_y,elevation_values)
-                if value is not None:
-                    surface[row_index,col_index] = value
-
-        projected_bounds = (surface_grid.transform.c,
-          surface_grid.transform.f + surface_grid.transform.e * surface_grid.height,
-          surface_grid.transform.c + surface_grid.transform.a * surface_grid.width,
-          surface_grid.transform.f)
-        dem_valid = np.ones((height,width), dtype=bool)
-        if unit == "mbgl":
-            grid_transformer = Transformer.from_crs(surface_grid.crs, self.grid.crs, always_xy=True)
-            national_bounds = grid_transformer.transform_bounds(*projected_bounds, densify_pts=21)
-            origin_x, origin_y = map(float,self.grid.origin_m)
-            cell_size = float(self.grid.cell_size_m)
-            x0,x1=math.floor((national_bounds[0]-origin_x)/cell_size),math.floor((national_bounds[2]-origin_x)/cell_size)
-            y0,y1=math.floor((national_bounds[1]-origin_y)/cell_size),math.floor((national_bounds[3]-origin_y)/cell_size)
-            cells=[self.grid.cell_id(ix,iy) for iy in range(y0,y1+1) for ix in range(x0,x1+1)]
-            geographic_bounds = Transformer.from_crs(surface_grid.crs,4326,always_xy=True).transform_bounds(*projected_bounds,densify_pts=21)
-            items = Gem15Catalog().items_for_bounds(geographic_bounds)
-            cell_to_geo = Transformer.from_crs(self.grid.crs,4326,always_xy=True)
-            windows=[]
-            for cell_id in cells:
-                _, ix_text, iy_text = cell_id.rsplit("_",2)
-                ix,iy=int(ix_text),int(iy_text)
-                left,bottom=origin_x+ix*cell_size,origin_y+iy*cell_size
-                geo=cell_to_geo.transform_bounds(left,bottom,left+cell_size,bottom+cell_size,densify_pts=21)
-                for item in items:
-                    if item.bounds[0] <= geo[2] and item.bounds[2] >= geo[0] and item.bounds[1] <= geo[3] and item.bounds[3] >= geo[1]:
-                        windows.append(self.terrain_cells.read_cell(item,cell_id))
-            if not windows:
-                raise ValueError("The existing GEM-15 cache has no DTM coverage for the annual groundwater map")
-            dem, dem_valid = assemble_dtm(windows,surface_grid)
-        else:
-            dem = np.zeros((height,width),dtype=np.float32)
-        valid = np.isfinite(surface) & surface_grid.aoi_mask
-        raster = surface if unit == "amsl" else _depth_surface(dem,surface)
-        valid &= np.isfinite(raster) & (dem_valid if unit == "mbgl" else True)
-        raster = np.where(valid,raster,np.nan)
-        if not valid.any():
-            raise ValueError("No groundwater surface is supported by valid stations and DEM coverage")
-        minimum,maximum=float(np.nanmin(raster)),float(np.nanmax(raster))
-        palette=[(0.0,(43,131,186)),(.25,(171,221,164)),(.5,(255,255,191)),(.75,(253,174,97)),(1.0,(215,25,28))]
-        norm=np.zeros(raster.shape,dtype=np.float32) if maximum==minimum else np.clip((raster-minimum)/(maximum-minimum),0,1)
-        rgba=np.zeros((*raster.shape,4),dtype=np.uint8)
-        for channel in range(3):
-            rgba[...,channel]=np.interp(norm,[p[0] for p in palette],[p[1][channel] for p in palette]).astype(np.uint8)
-        rgba[...,3]=np.where(valid,190,0).astype(np.uint8)
-        output=io.BytesIO(); Image.fromarray(rgba,"RGBA").save(output,"PNG",optimize=True); png=output.getvalue()
-        bounds_geo=Transformer.from_crs(surface_grid.crs,4326,always_xy=True).transform_bounds(*projected_bounds,densify_pts=21)
-        legend={"title":f"Annual groundwater {'depth' if unit=='mbgl' else 'elevation'} · {year}","type":"ramp",
-          "min":minimum,"max":maximum,"unit":"m bgl" if unit=="mbgl" else "m EGM96",
-          "stops":[[v,f"#{r:02x}{g:02x}{b:02x}"] for v,(r,g,b) in palette],
-          "note":f"IDW power 2 from annual station means (≥9 valid months); 5 km primary / 10 km fallback. {'Depth is GEM-15 DTM minus interpolated groundwater elevation.' if unit=='mbgl' else 'GEM-15 EGM96 vertical reference.'} Outside station support and DEM coverage is transparent."}
-        bounds=[[bounds_geo[1],bounds_geo[0]],[bounds_geo[3],bounds_geo[2]]]
-        metadata={"bounds":bounds,"legend":legend}
-        png_path.write_bytes(png); metadata_path.write_text(json.dumps(metadata),encoding="utf-8")
-        return png,metadata

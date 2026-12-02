@@ -230,7 +230,8 @@ def twi_classes(values: np.ndarray, thresholds: list[float]) -> np.ndarray:
 def slope_classes(values: np.ndarray) -> np.ndarray:
     output = np.full(values.shape, -1, dtype=np.int8)
     valid = np.isfinite(values)
-    output[valid] = np.digitize(values[valid], [2, 5, 10, 20], right=False)
+    thresholds = np.degrees(np.arctan(np.array([1, 3, 8, 15, 30]) / 100))
+    output[valid] = np.digitize(values[valid], thresholds[:-1], right=False) + (values[valid] > thresholds[-1])
     return output
 
 

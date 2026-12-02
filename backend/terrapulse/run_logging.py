@@ -438,6 +438,28 @@ class RunLogger:
                                     note="Earth Engine requests were made; Cloud Monitoring has not yet been queried.")
         self._mutate(run_id, append)
 
+    def record_groundwater_refresh(self, run_id: str, timing: dict, result: dict | None = None,
+                                   error: str | None = None, cancelled: bool = False) -> None:
+        def append(data):
+            failed_requests = result["failed_requests"] if result is not None else 0
+            message = error or (f"{failed_requests} WRIS request group(s) failed." if failed_requests else None)
+            status = "Cancelled" if cancelled else "Failed" if error else "Completed with errors" if failed_requests else "Completed"
+            data["stages"].append({
+                "id": uuid.uuid4().hex, "process": "Groundwater refresh", "type": timing["type"],
+                "module": "groundwater", "dataset": "India-WRIS / GEM-15", "parent_id": None,
+                "started_at": timing["started_at"], "ended_at": timing["ended_at"],
+                "duration_seconds": timing["duration_seconds"], "status": status, "error": message,
+            })
+            data["groundwater"] = {
+                "status": status, "districts": result["districts"] if result is not None else None,
+                "observations_updated": result["observations_updated"] if result is not None else None,
+                "failed_requests": failed_requests if result is not None else None,
+                "elevation_sampling": result["elevation_sampling"] if result is not None else None,
+            }
+            if message:
+                data["errors"].append({"timestamp": timing["ended_at"], "category": "Groundwater", "message": message})
+        self._mutate(run_id, append)
+
     def record_gee_profiles(self, run_id: str, module: str, dataset: str, profiles: list[dict]) -> None:
         def append(data):
             records = data.setdefault("gee_profiles", [])
@@ -760,6 +782,7 @@ class RunLogger:
             ("runoff", "Runoff processing", "Runoff"),
             ("vegetation", "Vegetation processing", "Vegetation"),
             ("water", "Water processing", "Surface Water"),
+            ("groundwater", "Groundwater refresh", "Groundwater"),
         ):
             stages = [stage for stage in data["stages"]
                       if stage["module"] == module and stage["process"] == process]
@@ -773,6 +796,16 @@ class RunLogger:
             "| Module | Process | Operations | Wall-clock time |",
             "|---|---|---:|---|",
         ]
+        groundwater = data.get("groundwater") or {}
+        elevations = groundwater.get("elevation_sampling") or {}
+        groundwater_summary = self._table([
+            ("Status", groundwater.get("status", "Not recorded")),
+            ("Nearby districts", str(groundwater.get("districts") if groundwater.get("districts") is not None else "Unavailable")),
+            ("Observations processed", str(groundwater.get("observations_updated") if groundwater.get("observations_updated") is not None else "Unavailable")),
+            ("WRIS request groups failed", str(groundwater.get("failed_requests") if groundwater.get("failed_requests") is not None else "Unavailable")),
+            ("Station elevations sampled", str(elevations.get("sampled", "Unavailable"))),
+            ("Station elevations unavailable", str(elevations.get("missing", "Unavailable"))),
+        ])
         breakdown_names = {"Raster download", "Cache write", "Climatology query"}
         groups = sorted({
             (stage["module"], stage["process"])
@@ -878,7 +911,9 @@ class RunLogger:
             f"{performance}\n\n### Analysis processing summary\n\n"
             + "\n".join(module_summary)
             + "\n\nProcessing times are inclusive and sum recorded attempts. "
-            "LULC request counts include attempts; cell-month cache totals cover vegetation and water only.\n\n"
+            "LULC request counts include attempts; cell-month cache totals cover vegetation and water only. "
+            "Groundwater runs independently; the run status and backend total describe the worker batch.\n\n"
+            f"### Groundwater refresh\n\n{groundwater_summary}\n\n"
             "### Download, cache-write, and climatology timings\n\n"
             + "\n".join(breakdown_rows)
             + "\n\nThese wall-clock timings may overlap other stages and must not be added to inclusive totals. "

@@ -28,6 +28,20 @@ def region_bounds_lonlat(region: dict):
     return (lon - dlon, lat - dlat, lon + dlon, lat + dlat)
 
 class Settings:
+    paths: SimpleNamespace
+    cache: SimpleNamespace
+    region: SimpleNamespace
+    data_source: SimpleNamespace
+    grid: SimpleNamespace
+    ndvi: SimpleNamespace
+    classification: SimpleNamespace
+    processing: SimpleNamespace
+    limits: SimpleNamespace
+    export: SimpleNamespace
+    server: SimpleNamespace
+    water: SimpleNamespace
+    map: SimpleNamespace
+
     def __init__(self, raw: dict, root: Path = ROOT):
         self.raw, self.root = raw, root
         for k, v in raw.items(): setattr(self, k, _ns(v) if isinstance(v, dict) else v)
@@ -36,7 +50,7 @@ class Settings:
         self.bounds_lonlat = region_bounds_lonlat(raw["region"])
         self.processing_bounds_lonlat = self.bounds_lonlat
         self.india_geometry = None
-        self.india_bounds_lonlat = None
+        self.india_bounds_lonlat: tuple[float, float, float, float] | None = None
         self._validate()
 
     def _validate(self):
@@ -92,7 +106,8 @@ class Settings:
         if self.india_geometry is None:
             from .boundaries import load_india_geometry
             self.india_geometry = load_india_geometry(self.boundary_path)
-            self.india_bounds_lonlat = tuple(self.india_geometry.bounds)
+            west, south, east, north = self.india_geometry.bounds
+            self.india_bounds_lonlat = (west, south, east, north)
         return self.india_geometry
     @property
     def analyses_dir(self): return self.data_dir / "analyses"
@@ -151,6 +166,8 @@ class Settings:
         from .boundaries import load_india_display_geometry
         from shapely.geometry import mapping
         display_boundary = load_india_display_geometry(self.data_dir, self.boundary_path)
+        if self.india_bounds_lonlat is None:
+            raise RuntimeError("India boundary bounds were not initialized")
         w, s, e, n = self.india_bounds_lonlat; pf = self.region.map_padding_fraction; dx, dy = (e - w) * pf, (n - s) * pf
         return {"crs": self.grid.crs, "pixel_size": self.grid.pixel_size, "grid_version": self.grid.version, "grid_origin_m": list(self.grid.origin_m), "region_bounds": [w, s, e, n],
                 "india_boundary": mapping(display_boundary.simplify(0.01, preserve_topology=True)),

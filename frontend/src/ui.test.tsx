@@ -1,14 +1,16 @@
 import { describe, it, expect } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import * as L from "leaflet";
 import StatusChip from "./components/StatusChip";
 import WorkspaceStatusBar from "./components/WorkspaceStatusBar";
 import ResultsPanel, { AnnualTooltip, AnnualWaterTooltip, MonthlyVegetationTooltip, MonthlyWaterTooltip, SeasonalVegetationTooltip, SeasonalWaterTooltip, formatTooltipValue, monthlyCoverageStatus } from "./components/ResultsPanel";
-import { comparisonImageClipPercent, comparisonPositionFromClientX } from "./components/MapView";
+import MapView, { comparisonImageClipPercent, comparisonPositionFromClientX } from "./components/MapView";
+import { initial } from "./lib/drawing";
 import { comparisonLeftCandidates, findAvailablePeriod, previousYearPeriod } from "./lib/comparison";
 import { fmtKm2, storeChip } from "./lib/format";
 import { get, searchPlaces, preview, ApiError } from "./api";
 import { vi } from "vitest";
-import { batchProgress } from "./App";
+import { batchProgress, fiveStageProgress } from "./App";
 
 describe("combined analysis progress", () => {
   it("advances across products and accounts for cache and monthly processing", () => {
@@ -24,6 +26,27 @@ describe("combined analysis progress", () => {
     const analysis = { status: "running", stage: "lulc_cells", progress: { done: 2, total: 4 } };
     expect(batchProgress({ status: "running", step: 0, sequence_version: 2 }, analysis)).toBe(4);
     expect(batchProgress({ status: "running", step: 4, sequence_version: 1 }, analysis)).toBe(84);
+  });
+  it("counts parallel groundwater only when its refresh finishes", () => {
+    expect(fiveStageProgress({ status: "completed", step: 5, sequence_version: 2 }, null, { status: "loading" })).toEqual({ percent: 80, completed: 4 });
+    expect(fiveStageProgress({ status: "running", step: 2, sequence_version: 2 }, null, { status: "error", error: "failed" })).toEqual({ percent: 50, completed: 2 });
+    expect(fiveStageProgress({ status: "running", step: 1, sequence_version: 1 }, null, { status: "loading" })).toEqual({ percent: 10, completed: 0 });
+    expect(fiveStageProgress({ status: "running", step: 5, sequence_version: 2 }, null, { status: "error", error: "failed" }).percent).toBe(99);
+  });
+  it("advances groundwater by completed groups while reserving time for final processing", () => {
+    const batch = { status: "completed" as const, step: 5, sequence_version: 2 };
+    expect(fiveStageProgress(batch, null, { status: "loading", progress: { done: 1, total: 2, pages: 4 } }, ["groundwater"]))
+      .toEqual({ percent: 47, completed: 0 });
+    expect(fiveStageProgress(batch, null, { status: "loading", progress: { done: 2, total: 2, pages: 4 } }, ["groundwater"]))
+      .toEqual({ percent: 95, completed: 0 });
+  });
+  it("counts only selected analyses", () => {
+    expect(fiveStageProgress({ status: "completed", step: 5, sequence_version: 2 }, null, { status: "loading" }, ["groundwater"]))
+      .toEqual({ percent: 0, completed: 0 });
+    expect(fiveStageProgress({ status: "running", step: 3, sequence_version: 2 }, null, null, ["terrain", "water"]))
+      .toEqual({ percent: 50, completed: 1 });
+    expect(fiveStageProgress({ status: "completed", step: 5, sequence_version: 2 }, null, null, ["vegetation"]))
+      .toEqual({ percent: 100, completed: 1 });
   });
 });
 
@@ -55,9 +78,9 @@ describe("workspace dataset status", () => {
     const onChange = vi.fn();
     const view = render(<WorkspaceStatusBar lastUpdated={null} view={null} coverageVisible onCoverageVisibleChange={onChange} />);
     expect(screen.getByRole("switch", { name: "Data coverage" })).toBeTruthy();
-    expect(screen.getByText("1 year")).toBeTruthy();
-    expect(screen.getByText("2–3")).toBeTruthy();
-    expect(screen.getByText("4–6")).toBeTruthy();
+    expect(screen.getByText("<2 years")).toBeTruthy();
+    expect(screen.getByText("2–<4")).toBeTruthy();
+    expect(screen.getByText("4–<7")).toBeTruthy();
     expect(screen.getByText("7+")).toBeTruthy();
     fireEvent.click(screen.getByRole("switch", { name: "Data coverage" }));
     expect(onChange).toHaveBeenCalledWith(false);
@@ -93,6 +116,16 @@ describe("workspace dataset status", () => {
   });
 });
 describe("analysis results charts", () => {
+  it("disables unselected results while keeping climatology available", () => {
+    const view = render(<ResultsPanel a={null} groundwaterEnabled={false} />);
+    for (const name of ["Site Profile", "Terrain", "Vegetation", "Surface Water", "Groundwater"]) {
+      expect((screen.getByRole("tab", { name }) as HTMLButtonElement).disabled).toBe(true);
+    }
+    expect((screen.getByRole("tab", { name: "Climatology" }) as HTMLButtonElement).disabled).toBe(false);
+    view.rerender(<ResultsPanel a={null} groundwaterEnabled />);
+    expect((screen.getByRole("tab", { name: "Groundwater" }) as HTMLButtonElement).disabled).toBe(false);
+    view.unmount();
+  });
   it("opens Summary first and shows the vegetation charts when selected", () => {
     const analysis = {
       id: "test",
@@ -315,6 +348,32 @@ describe("analysis results charts", () => {
 describe("formatters", () => {
   it("km2", () => { expect(fmtKm2(null)).toBe("–"); expect(fmtKm2(2494.9)).toBe("2495"); expect(fmtKm2(12.345)).toBe("12.3"); expect(fmtKm2(0.5)).toBe("0.50"); });
 });
+describe("coordinate map navigation", () => {
+  it("flies to the exact outside coordinate without navigation bounds restricting it", async () => {
+    const svgDescriptor = Object.getOwnPropertyDescriptor(L.Browser, "svg")!;
+    Object.defineProperty(L.Browser, "svg", { ...svgDescriptor, value: true });
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const flyTo = vi.spyOn(L.Map.prototype, "flyTo").mockImplementation(function (this: L.Map) { return this; });
+    let map: L.Map | undefined;
+    try {
+      const props = { nav: [73, 25, 77, 29] as [number, number, number, number],
+        region: [74, 26, 76, 28] as [number, number, number, number],
+        basemap: { id: "blank", url: "", subdomains: "", max_zoom: 18, attribution: "" },
+        aoi: null, vegetationOverlay: null, waterOverlay: null, draw: initial, dispatch: vi.fn(),
+        onMap: (value: L.Map) => { map = value; } };
+      const view = render(<MapView {...props} />);
+      view.rerender(<MapView {...props} searchLocation={{ lat: -10.25, lon: 70.125, name: "-10.25, 70.125", inside_region: false, exactCoordinate: true }} />);
+      await waitFor(() => expect(flyTo).toHaveBeenCalledWith([-10.25, 70.125], 13, { duration: 0.8 }));
+      expect(map?.options.maxBounds).toBeFalsy();
+      view.unmount();
+    } finally {
+      flyTo.mockRestore();
+      vi.unstubAllGlobals();
+      Object.defineProperty(L.Browser, "svg", svgDescriptor);
+    }
+  });
+});
+
 describe("api client", () => {
   it("searches place names through the backend geocoder", async () => {
     const results = [{ name: "Sample place", lat: 25, lon: 75, inside_region: true }];

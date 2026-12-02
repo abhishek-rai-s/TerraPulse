@@ -41,7 +41,7 @@ CLASS_COLORS = {
 UNCLASSIFIED = 255
 UNCLASSIFIED_COLOR = "#a1a1aa"
 SOURCE_COLLECTION = GEE_COLLECTION
-PROCESSING_VERSION = "lulc-area-profile-v4"
+PROCESSING_VERSION = "lulc-area-profile-v5"
 TRANSITION_VERSION = "classified-either-endpoint-v1"
 
 
@@ -272,17 +272,21 @@ def compute_area_profile(S, grid, db, cell_store, provider: LULCProvider, geomet
     from .boundaries import intersecting_admin_names
     with timed_operation("Administrative boundary lookup", "Local"):
         admin_names, admin_warnings = intersecting_admin_names(S.data_dir, aoi)
-    from .soil_aquifer import analyze_aquifer, analyze_soil
+    from .soil_aquifer import analyze_aquifer, analyze_soil, analyze_soil_type, load_classification
+    land_cover_interpretations = load_classification()["land_cover_interpretations"]
     with timed_operation("Soil texture analysis", "Local"):
         soil_profile = analyze_soil(aoi)
     with timed_operation("Aquifer analysis", "Local"):
         aquifer_profile = analyze_aquifer(aoi)
+    with timed_operation("Soil type analysis", "Local"):
+        soil_type_profile = analyze_soil_type(aoi)
     return {
         "product": "area_profile",
         "aoi": {"area_km2": float(ctx.area_km2), "pixels": int(ctx.mask.sum()), "clipped_to_region": ctx.clipped},
         "requested_years": [int(start_year), int(end_year)],
         "years": years,
-        "classes": [{"code": code, "name": CLASS_NAMES[code], "color": CLASS_COLORS[code]} for code in CLASS_NAMES],
+        "classes": [{"code": code, "name": CLASS_NAMES[code], "color": CLASS_COLORS[code],
+                     "interpretation": land_cover_interpretations.get(str(code), "")} for code in CLASS_NAMES],
         "annual": annual,
         "cache_keys": cache_keys,
         "administrative_areas": admin_names,
@@ -308,6 +312,7 @@ def compute_area_profile(S, grid, db, cell_store, provider: LULCProvider, geomet
         },
         "soil_profile": soil_profile,
         "aquifer_profile": aquifer_profile,
+        "soil_type_profile": soil_type_profile,
         "software": {"terrapulse": __version__, "processing_version": PROCESSING_VERSION,
                      "transition_version": TRANSITION_VERSION},
     }

@@ -1,8 +1,9 @@
-import { useId, useMemo, useState } from "react";
+import { useId, useState } from "react";
 import {
   Bar, BarChart, CartesianGrid, Cell, Rectangle, ReferenceDot, ReferenceLine, ResponsiveContainer,
-  Tooltip, XAxis, YAxis, useXAxisScale,
+  XAxis, YAxis, useXAxisScale,
 } from "recharts";
+import Tooltip from "./ChartTooltip";
 import type { BarShapeProps } from "recharts";
 import { post } from "../api";
 import { chartDecimalPlaces, chartNumber, chartTickNumber, chartXAxisLabel, chartYAxisLabel, fmtKm2, formatMeasurement } from "../lib/format";
@@ -11,8 +12,16 @@ import ExpandableChart from "./ExpandableChart";
 import type { RunoffNetwork } from "./MapView";
 
 const TWI_THRESHOLD_COLORS = ["#6baed6", "#2171b5", "#08306b"];
+const percentDegrees = (value: number) => Math.atan(value / 100) * 180 / Math.PI;
 const SLOPE_CLASS_BOUNDS: Record<string, [number, number | null]> = {
   "0-2°": [0, 2], "2-5°": [2, 5], "5-10°": [5, 10], "10-20°": [10, 20], ">20°": [20, null],
+  "0-1%": [0, percentDegrees(1)], "1-3%": [percentDegrees(1), percentDegrees(3)],
+  "3-8%": [percentDegrees(3), percentDegrees(8)], "8-15%": [percentDegrees(8), percentDegrees(15)],
+  "15-30%": [percentDegrees(15), percentDegrees(30)], ">30%": [percentDegrees(30), null],
+};
+const SLOPE_CLASS_NAMES: Record<string, string> = {
+  "0-1%": "Nearly level", "1-3%": "Very gently sloping", "3-8%": "Gently sloping",
+  "8-15%": "Moderately sloping", "15-30%": "Moderately steep", ">30%": "Steeply sloping",
 };
 
 export interface SlopeLegend {
@@ -59,10 +68,10 @@ function wetnessBinStops(
 }
 
 function slopeColor(className: string, maximum: number | undefined, legend: SlopeLegend | null | undefined) {
-  const midpoints: Record<string, number> = { "0-2°": 1, "2-5°": 3.5, "5-10°": 7.5, "10-20°": 15 };
-  const midpoint = className === ">20°"
-    ? typeof maximum === "number" && Number.isFinite(maximum) && maximum >= 20 ? (20 + maximum) / 2 : undefined
-    : midpoints[className];
+  const bounds = SLOPE_CLASS_BOUNDS[className];
+  const upper = bounds?.[1] ?? maximum;
+  const midpoint = bounds && typeof upper === "number" && Number.isFinite(upper) && upper >= bounds[0]
+    ? (bounds[0] + upper) / 2 : undefined;
   if (midpoint == null || !legend || legend.type !== "ramp" ||
       !Number.isFinite(legend.min) || !Number.isFinite(legend.max) || legend.max < legend.min ||
       !Array.isArray(legend.stops) || legend.stops.length < 2 ||
@@ -393,6 +402,9 @@ export default function TerrainResults({
     item && typeof item.area_km2 === "number" && Number.isFinite(item.area_km2) && item.area_km2 >= 0)
     ? gentleClasses.reduce((sum: number, item: any) => sum + item.area_km2, 0) : null;
   const gentlePercentage = areaPercentage(gentleArea, totalAoiArea);
+  const percentSlopeClasses = slopes.length === 6 && slopes.every((item: any) => item.class in SLOPE_CLASS_NAMES);
+  const dominantSlope = percentSlopeClasses && validSlopeArea > 0
+    ? slopes.reduce((best: any, item: any) => item.area_km2 > best.area_km2 ? item : best) : null;
   const slopeNoData = noDataPercentage(slope?.area_km2, totalAoiArea);
   const twiNoData = noDataPercentage(twi?.area_km2, totalAoiArea);
   const veryHighArea = wetness.find((item: any) => item.class === "Very high")?.area_km2;
@@ -462,8 +474,10 @@ export default function TerrainResults({
   return <div className="terrain-results">
     <div className="kpis terrain-kpis" aria-label="Terrain summary">
       <Stat label="Terrain relief" value={relief == null ? "—" : `${metric(relief)} m`} detail="elevation difference" />
-      <Stat label="Gentle terrain" value={gentleArea == null ? "—" : `${fmtKm2(gentleArea)} km² (${percentageLabel(gentlePercentage)})`}
-        detail="slope below 5° · % of total AOI" />
+      {percentSlopeClasses ? <Stat label="Predominant slope" value={dominantSlope ? `${SLOPE_CLASS_NAMES[dominantSlope.class]} (${dominantSlope.class})` : "—"}
+        detail={dominantSlope ? `${fmtKm2(dominantSlope.area_km2)} km² (${percentageLabel(areaPercentage(dominantSlope.area_km2, totalAoiArea))} of total AOI)` : "No valid slope area"} />
+        : <Stat label="Gentle terrain" value={gentleArea == null ? "—" : `${fmtKm2(gentleArea)} km² (${percentageLabel(gentlePercentage)})`}
+          detail="slope below 5° · legacy classification" />}
       <Stat label="Very high potential accumulation" value={typeof veryHighArea === "number" && Number.isFinite(veryHighArea) && veryHighArea >= 0
         ? `${metric(veryHighArea)} km² (${percentageLabel(veryHighPercentage)})` : "—"} detail="% of total AOI" />
       <Stat label="Longest potential runoff corridor" value={validCorridor ? `${metric(corridor.aoi_length_km)} km` : "—"}
@@ -489,7 +503,7 @@ export default function TerrainResults({
           <ResponsiveContainer>
             <BarChart data={slopeChartData} margin={{ top: 28, right: 12, bottom: 8, left: 0 }}>
               <CartesianGrid stroke="#dfe6e0" strokeDasharray="3 3" vertical={false} />
-              <XAxis xAxisId="class" dataKey="class" height={45} label={chartXAxisLabel("Slope class (°)")} tick={{ fontSize: 10, fill: "#69756f" }} />
+              <XAxis xAxisId="class" dataKey="class" height={45} label={chartXAxisLabel(`Slope class (${percentSlopeClasses ? "%" : "°"})`)} tick={{ fontSize: 10, fill: "#69756f" }} />
               <XAxis xAxisId="position" dataKey="position" type="number" scale="linear" domain={[0, slopes.length]} allowDataOverflow hide />
               <YAxis tick={{ fontSize: 10, fill: "#69756f" }} width={85} label={chartYAxisLabel("AOI area (km²)")}
                 domain={[0, slopeMaxArea || 1]} ticks={slopeMaxArea > 0
@@ -522,10 +536,10 @@ export default function TerrainResults({
         
         <div className="terrain-class-legend" aria-label="Slope classes">{slopes.map((item: any, index: number) =>
           <span key={item.class}><i style={{ backgroundColor: slopeColors[index] ?? "#b8b8b8" }} />
-            {item.class} · {chartPercentageLabel(areaPercentage(item.area_km2, totalAoiArea))}</span>)}
+            {SLOPE_CLASS_NAMES[item.class] ? `${SLOPE_CLASS_NAMES[item.class]} (${item.class})` : item.class} · {chartPercentageLabel(areaPercentage(item.area_km2, totalAoiArea))}</span>)}
           <span><i className="terrain-no-data" />No data · {chartPercentageLabel(slopeNoData)}</span>
         </div><br />
-        <div className="terrain-chart-axis-note">Slope class (degrees) · bar height is area within the AOI (km²) · percentages of total AOI</div>
+        <div className="terrain-chart-axis-note">Slope class ({percentSlopeClasses ? "percent gradient" : "degrees"}) · bar height is area within the AOI (km²) · percentages of total AOI</div>
        
       </div> : <p className="terrain-chart-empty">Slope class summaries are unavailable for this AOI.</p>}
     </ExpandableChart>

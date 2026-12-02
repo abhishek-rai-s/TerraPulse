@@ -80,6 +80,16 @@ ALTER TABLE analysis_batches ADD COLUMN area_profile_id TEXT;
 """
 ALTER TABLE analysis_batches ADD COLUMN sequence_version INTEGER NOT NULL DEFAULT 1;
 """,
+"""
+ALTER TABLE processing_jobs ADD COLUMN stage TEXT;
+UPDATE processing_jobs SET stage=(SELECT product FROM analyses WHERE analyses.id=processing_jobs.id)
+  WHERE kind='analysis';
+UPDATE processing_jobs SET stage='runoff' WHERE kind='runoff';
+UPDATE processing_jobs SET stage='export' WHERE kind='export';
+""",
+"""
+ALTER TABLE analysis_batches ADD COLUMN selected_analyses TEXT NOT NULL DEFAULT '["area_profile","terrain","vegetation","water","groundwater"]';
+""",
 ]
 
 def now() -> str: return dt.datetime.now(dt.timezone.utc).isoformat(timespec="microseconds")
@@ -130,8 +140,8 @@ class DB:
             if existing: return existing["id"]
             c.execute("INSERT INTO analyses(id,hash,geometry,bbox,start_year,end_year,status,stage,created,signature,product) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                       (aid, h, json.dumps(geometry), json.dumps(bbox), y0, y1, "queued", "queued", now(), signature, product))
-            c.execute("INSERT INTO processing_jobs(id,kind,status,available_at,created,updated) VALUES(?,'analysis','queued',?,?,?)",
-                      (aid, now(), now(), now()))
+            c.execute("INSERT INTO processing_jobs(id,kind,status,available_at,created,updated,stage) VALUES(?,'analysis','queued',?,?,?,?)",
+                      (aid, now(), now(), now(), product))
             return aid
     def get_analysis(self, aid):
         r = self.q("SELECT * FROM analyses WHERE id=?", (aid,)); return r[0] if r else None
@@ -151,9 +161,10 @@ class DB:
     def enqueue_job(self, job_id, kind, max_attempts=4):
         stamp = now()
         with self.tx() as c:
-            c.execute("INSERT INTO processing_jobs(id,kind,status,max_attempts,available_at,created,updated) VALUES(?,?,'queued',?,?,?,?) "
-                      "ON CONFLICT(id) DO UPDATE SET status='queued',attempts=0,max_attempts=excluded.max_attempts,available_at=excluded.available_at,locked_at=NULL,worker_id=NULL,last_error=NULL,updated=excluded.updated "
-                      "WHERE processing_jobs.status!='running'", (job_id, kind, max_attempts, stamp, stamp, stamp))
+            c.execute("INSERT INTO processing_jobs(id,kind,status,max_attempts,available_at,created,updated,stage) "
+                      "VALUES(?,?,'queued',?,?,?,?,CASE WHEN ?='analysis' THEN (SELECT product FROM analyses WHERE id=?) ELSE ? END) "
+                      "ON CONFLICT(id) DO UPDATE SET status='queued',attempts=0,max_attempts=excluded.max_attempts,available_at=excluded.available_at,locked_at=NULL,worker_id=NULL,last_error=NULL,updated=excluded.updated,stage=excluded.stage "
+                      "WHERE processing_jobs.status!='running'", (job_id, kind, max_attempts, stamp, stamp, stamp, kind, job_id, kind))
 
     def enqueue_runoff(self, job_id, analysis_id, threshold_km2, result_exists):
         stamp = now()
@@ -163,8 +174,8 @@ class DB:
                         (row["status"] == "completed" and result_exists)):
                 return
             c.execute(
-                "INSERT INTO processing_jobs(id,kind,status,available_at,created,updated) "
-                "VALUES(?,'runoff','queued',?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                "INSERT INTO processing_jobs(id,kind,status,available_at,created,updated,stage) "
+                "VALUES(?,'runoff','queued',?,?,?,'runoff') ON CONFLICT(id) DO UPDATE SET "
                 "status='queued',attempts=0,available_at=excluded.available_at,locked_at=NULL,"
                 "worker_id=NULL,last_error=NULL,cancel_requested=0,updated=excluded.updated",
                 (job_id, stamp, stamp, stamp),
@@ -175,13 +186,14 @@ class DB:
                 (job_id, analysis_id, threshold_km2),
             )
 
-    def create_analysis_batch(self, batch_id, geometry, y0, y1, run_id=None):
+    def create_analysis_batch(self, batch_id, geometry, y0, y1, run_id=None, selected_analyses=None):
         stamp = now()
         with self.tx() as c:
             c.execute("INSERT INTO processing_jobs(id,kind,status,available_at,created,updated) VALUES(?,'batch','queued',?,?,?)",
                       (batch_id, stamp, stamp, stamp))
-            c.execute("INSERT INTO analysis_batches(id,geometry,start_year,end_year,run_id,sequence_version) VALUES(?,?,?,?,?,2)",
-                      (batch_id, json.dumps(geometry), y0, y1, run_id))
+            c.execute("INSERT INTO analysis_batches(id,geometry,start_year,end_year,run_id,sequence_version,selected_analyses) VALUES(?,?,?,?,?,3,?)",
+                      (batch_id, json.dumps(geometry), y0, y1, run_id, json.dumps(selected_analyses if selected_analyses is not None
+                       else ["area_profile", "terrain", "vegetation", "water", "groundwater"])))
 
     def analysis_batch(self, batch_id):
         rows = self.q(
@@ -196,6 +208,11 @@ class DB:
         with self.tx() as c:
             c.execute(f"UPDATE analysis_batches SET {','.join(k+'=?' for k in values)} WHERE id=?",
                       (*values.values(), batch_id))
+
+    def update_job_stage(self, job_id, stage):
+        with self.tx() as c:
+            c.execute("UPDATE processing_jobs SET stage=?,updated=? WHERE id=?",
+                      (stage, now(), job_id))
 
     def runoff_job(self, job_id):
         rows = self.q(
@@ -246,7 +263,7 @@ class DB:
         rows = self.q("SELECT * FROM processing_jobs WHERE id=?", (job_id,)); return rows[0] if rows else None
 
     def list_jobs(self, statuses=None):
-        sql = "SELECT id,kind,status,attempts,max_attempts,created,updated,last_error,cancel_requested FROM processing_jobs"
+        sql = "SELECT id,kind,stage,status,attempts,max_attempts,created,updated,last_error,cancel_requested FROM processing_jobs"
         args = ()
         if statuses:
             sql += " WHERE status IN (" + ",".join("?" for _ in statuses) + ")"
@@ -299,6 +316,19 @@ class DB:
     def cancellation_requested(self, job_id):
         rows = self.q("SELECT cancel_requested FROM processing_jobs WHERE id=?", (job_id,))
         return bool(rows and rows[0]["cancel_requested"])
+
+    def cancel_groundwater(self, run_id):
+        with self.tx() as c:
+            cursor = c.execute(
+                "UPDATE processing_jobs SET cancel_requested=1 WHERE id IN "
+                "(SELECT id FROM analysis_batches WHERE run_id=?)", (run_id,))
+            return cursor.rowcount > 0
+
+    def groundwater_cancelled(self, run_id):
+        rows = self.q(
+            "SELECT j.cancel_requested, j.status FROM processing_jobs j "
+            "JOIN analysis_batches b ON b.id=j.id WHERE b.run_id=?", (run_id,))
+        return bool(rows and (rows[0]["cancel_requested"] or rows[0]["status"] == "cancelled"))
 
     def get_cell_product(self, grid_version, cell_id, month, product_hash):
         rows = self.q("SELECT * FROM cell_products WHERE grid_version=? AND cell_id=? AND month=? AND product_hash=?",

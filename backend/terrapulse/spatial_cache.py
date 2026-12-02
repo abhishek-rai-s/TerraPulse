@@ -1,7 +1,6 @@
 """On-demand, pixel-coverage-aware 1 km cell-month vegetation cache."""
 from __future__ import annotations
 
-import datetime as dt
 import json
 import math
 import threading
@@ -11,15 +10,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
-import shapely
 import zarr
 from numcodecs import Blosc
 from rasterio.features import geometry_mask
-from rasterio.transform import Affine
 from shapely.geometry import box, mapping, shape
-from shapely.ops import unary_union
 
-from .core import NODATA_I16
 from .dates import month_bounds, retry_no_imagery
 from .grid import RegionGrid, build_cell_grid
 from .products import VARS as VEGETATION_VARS

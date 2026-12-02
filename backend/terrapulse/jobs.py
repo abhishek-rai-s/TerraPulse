@@ -24,11 +24,11 @@ def main(argv=None):
         if not jobs:
             print("No jobs found.")
             return 0
-        print(f"{'JOB ID':<18} {'TYPE':<10} {'STATUS':<12} {'ATTEMPTS':<10} CREATED")
+        print(f"{'JOB ID':<18} {'TYPE':<10} {'STAGE':<14} {'STATUS':<12} {'ATTEMPTS':<10} CREATED")
         for job in jobs:
             attempts = f"{job['attempts']}/{job['max_attempts']}"
             status = "cancelling" if job["status"] == "running" and job["cancel_requested"] else job["status"]
-            print(f"{job['id']:<18} {job['kind']:<10} {status:<12} {attempts:<10} {job['created']}")
+            print(f"{job['id']:<18} {job['kind']:<10} {job['stage'] or '-':<14} {status:<12} {attempts:<10} {job['created']}")
         return 0
 
     if args.command == "cancel":

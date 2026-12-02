@@ -1,8 +1,9 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useEffect } from "react";
 import { describe, expect, it, vi } from "vitest";
 import App from "./App";
-import type { CatchmentFeature, Overlay, RunoffFeature, TerrainOverlay } from "./components/MapView";
+import { parseCoordinateSearch } from "./lib/coordinates";
+import type { CatchmentFeature, Overlay, ProfileVector, RunoffFeature, TerrainOverlay } from "./components/MapView";
 
 const mocks = vi.hoisted(() => ({
   phase: 0,
@@ -16,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   catchmentCalls: 0,
   post: vi.fn(),
   get: vi.fn(),
+  searchPlaces: vi.fn(),
   preview: vi.fn(),
   areaProfilePreview: vi.fn(),
   terrainPreview: vi.fn(),
@@ -32,20 +34,24 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("./api", () => ({
   get: mocks.get, post: mocks.post, upload: mocks.upload, preview: mocks.preview,
-  terrainPreview: mocks.terrainPreview, areaProfilePreview: mocks.areaProfilePreview, searchPlaces: vi.fn(), ApiError: mocks.ApiError,
+  terrainPreview: mocks.terrainPreview, areaProfilePreview: mocks.areaProfilePreview, searchPlaces: mocks.searchPlaces, ApiError: mocks.ApiError,
 }));
 vi.mock("./components/MapView", () => ({
-  default: ({ vegetationOverlay, waterOverlay, areaProfileOverlay, comparison, terrainOverlays, catchment, runoffVisible, onSelectRunoff, onClearRunoff, onAreaProfileClick, onMap }: {
+  default: ({ vegetationOverlay, waterOverlay, areaProfileOverlay, profileVectors, comparison, terrainOverlays, catchment, runoffVisible, onSelectRunoff, onClearRunoff, onAreaProfileClick, onMap, searchLocation }: {
     vegetationOverlay: Overlay | null; waterOverlay: Overlay | null; terrainOverlays: TerrainOverlay[];
     areaProfileOverlay?: Overlay | null; comparison?: { layers: Array<{ id: string; left: Overlay | null; right: Overlay | null }> } | null;
+    profileVectors?: { id: string; data: ProfileVector; opacity: number }[];
     catchment?: CatchmentFeature | null; runoffVisible?: boolean; onSelectRunoff?: (feature: RunoffFeature) => void; onClearRunoff?: () => void;
     onAreaProfileClick?: (point: { lat: number; lng: number }) => void;
     onMap: (map: typeof mocks.map) => void;
+    searchLocation?: { lat: number; lon: number; inside_region: boolean } | null;
   }) => {
     useEffect(() => { onMap(mocks.map); }, []);
     return <div data-testid="map-layers" data-vegetation={!!vegetationOverlay} data-water={!!waterOverlay}
       data-terrain={terrainOverlays.some(layer => layer.id === "elevation_m")}
       data-profile={!!areaProfileOverlay}
+      data-vectors={JSON.stringify(profileVectors?.map(layer => ({ id: layer.id, colors: layer.data.features.map(feature => feature.properties.color) })) ?? [])}
+      data-search-lat={searchLocation?.lat} data-search-lon={searchLocation?.lon} data-search-inside={searchLocation?.inside_region}
       data-profile-compare={comparison?.layers.some(layer => layer.id === "area_profile" && !!layer.left && !!layer.right) ?? false}
       data-wetness={terrainOverlays.some(layer => layer.id === "twi_class" && layer.visible)}
       data-catchment={runoffVisible ? catchment?.properties.feature_id ?? "none" : "none"}
@@ -62,12 +68,13 @@ vi.mock("./components/MapView", () => ({
     </div>;
   },
 }));
-vi.mock("./components/ResultsPanel", () => ({ default: ({ wetnessLegend, runoff, runId, selectedAreaProfileClass }: {
+vi.mock("./components/ResultsPanel", () => ({ default: ({ wetnessLegend, runoff, runId, selectedAreaProfileClass, groundwaterEnabled }: {
   wetnessLegend?: { items: Array<{ label: string; color: string | null }> } | null;
   runoff?: { longest_corridor?: { aoi_length_km: number } | null } | null;
   runId?: string;
   selectedAreaProfileClass?: number | null;
-}) => <section className="results" data-testid="results-panel" data-run-id={runId}><div data-testid="wetness-chart-legend">{wetnessLegend?.items[0]?.color ?? "missing"}</div>
+  groundwaterEnabled?: boolean;
+}) => <section className="results" data-testid="results-panel" data-run-id={runId} data-groundwater-enabled={groundwaterEnabled}><div data-testid="wetness-chart-legend">{wetnessLegend?.items[0]?.color ?? "missing"}</div>
   <div data-testid="runoff-summary">{runoff?.longest_corridor?.aoi_length_km ?? "missing"}</div>
   <div data-testid="profile-selection">{selectedAreaProfileClass ?? "none"}</div></section> }));
 vi.mock("./components/WorkspaceStatusBar", () => ({ default: ({ coverageVisible, onCoverageVisibleChange }: {
@@ -75,7 +82,281 @@ vi.mock("./components/WorkspaceStatusBar", () => ({ default: ({ coverageVisible,
 }) => <label><input type="checkbox" role="switch" checked={coverageVisible}
   onChange={event => onCoverageVisibleChange(event.target.checked)} />Data coverage</label> }));
 
+describe("coordinate search formats", () => {
+  it.each([
+    ["27°23'22.9\"N 76°42'40.3\"E", 27 + 23 / 60 + 22.9 / 3600, 76 + 42 / 60 + 40.3 / 3600],
+    ["27°23′22.9″N, 76°42′40.3″E", 27 + 23 / 60 + 22.9 / 3600, 76 + 42 / 60 + 40.3 / 3600],
+    ["S 27°23.5' W 76°42.5'", -(27 + 23.5 / 60), -(76 + 42.5 / 60)],
+    ["27.5S, 76.5W", -27.5, -76.5],
+    ["N27.5 E76.5", 27.5, 76.5],
+    ["-27.5, +76.5", -27.5, 76.5],
+    ["27.5 76.5", 27.5, 76.5],
+    ["-0°30'S, 0°30'W", -0.5, -0.5],
+  ])("converts %s to exact latitude and longitude", (query, lat, lon) => {
+    const result = parseCoordinateSearch(query);
+    expect(result).not.toBeNull();
+    expect(result).not.toHaveProperty("error");
+    if (result && "lat" in result) {
+      expect(result.lat).toBeCloseTo(lat, 10);
+      expect(result.lon).toBeCloseTo(lon, 10);
+    }
+  });
+
+  it.each([
+    "27°60'0\"N 76°42'40\"E", "27°23'60\"N 76°42'40\"E",
+    "27.5°23'N 76°42'E", "27°23.5'10\"N 76°42'E",
+    "-27°N 76°E", "+27°S 76°E", "27°E 76°N",
+    "85°4'N 76°E", "27°N 180°0'1\"E", "27.5, 75.5, 1",
+  ])("rejects invalid coordinates %s without geocoding", query => {
+    expect(parseCoordinateSearch(query)).toHaveProperty("error");
+  });
+
+  it("keeps ordinary addresses and place names as geocoder searches", () => {
+    expect(parseCoordinateSearch("27 Main Street, Jaipur")).toBeNull();
+    expect(parseCoordinateSearch("New Delhi")).toBeNull();
+  });
+});
+
 describe("ordered analysis batch", () => {
+  it.each([false, true])("cancels groundwater when clearing the area (batch submission pending: %s)", async pending => {
+    const geometry = { type: "Polygon", coordinates: [[[75, 27], [75.01, 27], [75.01, 27.01], [75, 27]]] };
+    let releaseBatch!: (value: unknown) => void;
+    let releaseGroundwater!: (value: unknown) => void;
+    mocks.post.mockReset();
+    mocks.get.mockReset();
+    mocks.upload.mockResolvedValue({ geometry, bbox: [75, 27, 75.01, 27.01], area_km2: 1 });
+    mocks.get.mockImplementation(async (path: string) => {
+      if (path === "/api/config") return { basemaps: [{ id: "blank" }], default_basemap: "blank",
+        start_year: 2020, water_start_year: 2020, region_bounds: [74, 26, 76, 28],
+        nav_bounds: [74, 26, 76, 28], store: { ready: true }, selective_analysis: true };
+      if (path.startsWith("/api/coverage")) return { type: "FeatureCollection", features: [] };
+      throw new Error(`Unexpected GET ${path}`);
+    });
+    mocks.post.mockImplementation(async (path: string) => {
+      if (path === "/api/analysis-batches") return pending
+        ? new Promise(resolve => { releaseBatch = resolve; })
+        : { id: "batch-clear", run_id: "RUN_20261124_001" };
+      if (path === "/api/groundwater/refresh") return new Promise(resolve => { releaseGroundwater = resolve; });
+      if (path === "/api/jobs/cancel-all" || path === "/api/analysis-batches/batch-clear/cancel" || path.startsWith("/api/run-logs/")) return {};
+      throw new Error(`Unexpected POST ${path}`);
+    });
+    const view = render(<App />);
+    await screen.findByRole("button", { name: "Run analysis" });
+    fireEvent.change(screen.getByLabelText("Upload GeoJSON, KML or zipped shapefile"),
+      { target: { files: [new File(["{}"], "aoi.json")] } });
+    await waitFor(() => expect((screen.getByRole("button", { name: "Run analysis" }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "Run analysis" }));
+    await waitFor(() => expect(mocks.post).toHaveBeenCalledWith("/api/analysis-batches", expect.anything()));
+    if (!pending) {
+      await waitFor(() => expect(mocks.post).toHaveBeenCalledWith("/api/groundwater/refresh", expect.anything()));
+      expect(screen.getByTestId("results-panel").getAttribute("data-groundwater-enabled")).toBe("false");
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Clear area" }));
+    if (pending) await act(async () => { releaseBatch({ id: "batch-clear", run_id: "RUN_20261124_001" }); });
+    await waitFor(() => expect(mocks.post).toHaveBeenCalledWith("/api/analysis-batches/batch-clear/cancel", {}));
+    if (!pending) await act(async () => { releaseGroundwater({ result: {}, failed_requests: 0 }); });
+    expect(screen.queryByTestId("results-panel")).toBeNull();
+    if (pending) expect(mocks.post.mock.calls.some(([path]) => path === "/api/groundwater/refresh")).toBe(false);
+    view.unmount();
+  });
+
+  it("toggles soil and major-aquifer maps with chart-matching colors", async () => {
+    const geometry = { type: "Polygon", coordinates: [[[75, 27], [75.01, 27], [75.01, 27.01], [75, 27]]] };
+    const feature = (name: string, color: string, principal_name?: string, major_name?: string) => ({
+      type: "Feature", geometry, properties: { name, color, principal_name, major_name },
+    });
+    mocks.post.mockReset();
+    mocks.upload.mockResolvedValue({ geometry, bbox: [75, 27, 75.01, 27.01], area_km2: 1 });
+    mocks.areaProfilePreview.mockResolvedValue({ url: "blob:test", bounds: [[27, 75], [27.01, 75.01]], legend: null });
+    mocks.post.mockImplementation(async (path: string) => path === "/api/analysis-batches"
+      ? { id: "vector-batch", run_id: "RUN_VECTORS" } : {});
+    mocks.get.mockImplementation(async (path: string) => {
+      if (path === "/api/config") return { basemaps: [{ id: "blank" }], default_basemap: "blank",
+        start_year: 2020, water_start_year: 2020, region_bounds: [74, 26, 76, 28],
+        nav_bounds: [74, 26, 76, 28], store: { ready: true }, selective_analysis: true };
+      if (path === "/api/analysis-batches/vector-batch") return { id: "vector-batch", run_id: "RUN_VECTORS",
+        status: "completed", step: 5, sequence_version: 3, terrain_id: null, runoff_id: null, vegetation_id: null,
+        water_id: null, area_profile_id: "p", errors: [], last_error: null };
+      if (path === "/api/area-profiles/p") return { id: "p", status: "completed", result: { years: [2020],
+        aquifer_profile: { principal_aquifers: [{ name: "Alluvium", major_aquifers: [{ name: "Older", shade: "#123456" }] }] } } };
+      if (path.includes("/vector-profile/soil")) return { type: "FeatureCollection", features: [feature("Fine Texture", "#8c4a32")] };
+      if (path.includes("/vector-profile/aquifer")) return { type: "FeatureCollection", features: [feature("Older", "#abcdef", "Alluvium", "Older")] };
+      if (path.startsWith("/api/coverage")) return { type: "FeatureCollection", features: [] };
+      throw new Error(`Unexpected GET ${path}`);
+    });
+    const view = render(<App />);
+    await screen.findByRole("button", { name: "Run analysis" });
+    fireEvent.change(screen.getByLabelText("Upload GeoJSON, KML or zipped shapefile"),
+      { target: { files: [new File(["{}"], "aoi.json")] } });
+    await waitFor(() => expect((screen.getByRole("button", { name: "Run analysis" }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "Select analyses" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select all" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Site Profile" }));
+    fireEvent.click(screen.getByRole("button", { name: "Run analysis" }));
+    const soil = await screen.findByRole("checkbox", { name: "Soil texture" }, { timeout: 5000 });
+    const aquifer = screen.getByRole("checkbox", { name: "Major aquifers" });
+    fireEvent.click(soil);
+    fireEvent.click(aquifer);
+    await screen.findByText("Fine Texture");
+    await screen.findByText("Alluvium — Older");
+    expect(screen.getByTestId("map-layers").getAttribute("data-vectors")).toContain("#123456");
+    expect(screen.getByTestId("map-layers").getAttribute("data-vectors")).toContain("#8c4a32");
+    fireEvent.click(soil);
+    expect(screen.getByTestId("map-layers").getAttribute("data-vectors")).not.toContain("#8c4a32");
+    view.unmount();
+  }, 10000);
+
+  it("prevents analysis submission when the backend does not support selections", async () => {
+    const geometry = { type: "Polygon", coordinates: [[[75, 27], [75.01, 27], [75.01, 27.01], [75, 27]]] };
+    mocks.post.mockReset();
+    mocks.upload.mockResolvedValue({ geometry, bbox: [75, 27, 75.01, 27.01], area_km2: 1 });
+    mocks.get.mockImplementation(async (path: string) => {
+      if (path === "/api/config") return { basemaps: [{ id: "blank" }], default_basemap: "blank",
+        start_year: 2020, water_start_year: 2020, region_bounds: [74, 26, 76, 28],
+        nav_bounds: [74, 26, 76, 28], store: { ready: true } };
+      if (path.startsWith("/api/coverage")) return { type: "FeatureCollection", features: [] };
+      throw new Error(`Unexpected GET ${path}`);
+    });
+    const view = render(<App />);
+    await screen.findByText("Restart the backend and worker to enable analysis selection.");
+    fireEvent.change(screen.getByLabelText("Upload GeoJSON, KML or zipped shapefile"),
+      { target: { files: [new File(["{}"], "aoi.json")] } });
+    await waitFor(() => expect(mocks.upload).toHaveBeenCalled());
+    expect((screen.getByRole("button", { name: "Run analysis" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(mocks.post.mock.calls.some(([path]) => path === "/api/analysis-batches")).toBe(false);
+    view.unmount();
+  });
+
+  it("runs only selected analyses, requires a selection, and retains choices between runs", async () => {
+    const geometry = { type: "Polygon", coordinates: [[[75, 27], [75.01, 27], [75.01, 27.01], [75, 27]]] };
+    mocks.post.mockReset();
+    mocks.get.mockReset();
+    mocks.upload.mockResolvedValue({ geometry, bbox: [75, 27, 75.01, 27.01], area_km2: 1 });
+    let runs = 0;
+    mocks.post.mockImplementation(async (path: string) => {
+      if (path === "/api/analysis-batches") return { id: `batch-${++runs}`, run_id: `RUN_20261124_00${runs}` };
+      if (path === "/api/groundwater/refresh") return { districts: 0, observations_updated: 0, failed_requests: 0,
+        elevation_sampling: { sampled: 0, missing: 0 }, result: { monthly: [], stations: [] } };
+      if (path.startsWith("/api/run-logs/")) return {};
+      throw new Error(`Unexpected POST ${path}`);
+    });
+    mocks.get.mockImplementation(async (path: string) => {
+      if (path === "/api/config") return { basemaps: [{ id: "blank" }], default_basemap: "blank",
+        start_year: 2020, water_start_year: 2020, region_bounds: [74, 26, 76, 28],
+        nav_bounds: [74, 26, 76, 28], store: { ready: true }, selective_analysis: true };
+      if (path.startsWith("/api/analysis-batches/")) return {
+        id: `batch-${runs}`, run_id: `RUN_20261124_00${runs}`, status: "completed", step: 5, sequence_version: 2,
+        terrain_id: null, runoff_id: null, vegetation_id: null, water_id: null, area_profile_id: null,
+        errors: [], last_error: null,
+      };
+      if (path.startsWith("/api/coverage")) return { type: "FeatureCollection", features: [] };
+      throw new Error(`Unexpected GET ${path}`);
+    });
+    const view = render(<App />);
+    await screen.findByRole("button", { name: "Run analysis" });
+    fireEvent.change(screen.getByLabelText("Upload GeoJSON, KML or zipped shapefile"),
+      { target: { files: [new File(["{}"], "aoi.json")] } });
+    await waitFor(() => expect((screen.getByRole("button", { name: "Run analysis" }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "Select analyses" }));
+    const choices = screen.getByRole("group", { name: "Analyses to run" });
+    const selectAll = within(choices).getByRole("checkbox", { name: "Select all" }) as HTMLInputElement;
+    expect(within(choices).getAllByRole("checkbox").every(checkbox => (checkbox as HTMLInputElement).checked)).toBe(true);
+    fireEvent.click(selectAll);
+    expect(within(choices).getAllByRole("checkbox").every(checkbox => !(checkbox as HTMLInputElement).checked)).toBe(true);
+    expect((screen.getByRole("button", { name: "Run analysis" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(within(choices).getByRole("checkbox", { name: "Groundwater" }));
+    expect(selectAll.indeterminate).toBe(true);
+    fireEvent.click(selectAll);
+    expect(selectAll.checked).toBe(true);
+    expect(within(choices).getAllByRole("checkbox").every(checkbox => (checkbox as HTMLInputElement).checked)).toBe(true);
+    fireEvent.click(selectAll);
+    fireEvent.click(within(choices).getByRole("checkbox", { name: "Groundwater" }));
+    fireEvent.click(screen.getByRole("button", { name: "Run analysis" }));
+    await waitFor(() => expect(mocks.post).toHaveBeenCalledWith("/api/analysis-batches", expect.objectContaining({ selected_analyses: ["groundwater"] })));
+    await waitFor(() => expect(mocks.post).toHaveBeenCalledWith("/api/groundwater/refresh", expect.objectContaining({ prepare_aoi_dem: true })));
+    expect(screen.getByTestId("results-panel").getAttribute("data-groundwater-enabled")).toBe("true");
+    await waitFor(() => expect((screen.getByRole("button", { name: "Run analysis" }) as HTMLButtonElement).disabled).toBe(false), { timeout: 5000 });
+    fireEvent.click(screen.getByRole("button", { name: "Select analyses" }));
+    expect((screen.getByRole("checkbox", { name: "Groundwater" }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole("checkbox", { name: "Terrain" }) as HTMLInputElement).checked).toBe(false);
+    fireEvent.click(screen.getByRole("checkbox", { name: "Groundwater" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Vegetation" }));
+    mocks.post.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Run analysis" }));
+    await waitFor(() => expect(mocks.post).toHaveBeenCalledWith("/api/analysis-batches", expect.objectContaining({ selected_analyses: ["vegetation"] })));
+    expect(mocks.post.mock.calls.some(([path]) => path === "/api/groundwater/refresh")).toBe(false);
+    expect(screen.getByTestId("results-panel").getAttribute("data-groundwater-enabled")).toBe("false");
+    view.unmount();
+  });
+
+  it("navigates to exact coordinates without geocoding and preserves place searches", async () => {
+    mocks.searchPlaces.mockReset();
+    mocks.get.mockImplementation(async (path: string) => {
+      if (path === "/api/config") return { basemaps: [{ id: "blank" }], default_basemap: "blank",
+        start_year: 2020, water_start_year: 2020, region_bounds: [74, 26, 76, 28],
+        nav_bounds: [73, 25, 77, 29], store: { ready: true }, selective_analysis: true };
+      throw new Error(`Unexpected GET ${path}`);
+    });
+    const view = render(<App />);
+    const input = await screen.findByRole("textbox", { name: "Search places, addresses or latitude, longitude" });
+    const submit = screen.getByRole("button", { name: "Search locations" });
+    const map = screen.getByTestId("map-layers");
+    fireEvent.change(input, { target: { value: " 27.1234567, 75.9876543 " } });
+    fireEvent.click(submit);
+    expect(map.getAttribute("data-search-lat")).toBe("27.1234567");
+    expect(map.getAttribute("data-search-lon")).toBe("75.9876543");
+    expect(map.getAttribute("data-search-inside")).toBe("true");
+    expect(mocks.searchPlaces).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: "27°23'22.9\"N 76°42'40.3\"E" } });
+    fireEvent.click(submit);
+    expect(Number(map.getAttribute("data-search-lat"))).toBeCloseTo(27 + 23 / 60 + 22.9 / 3600, 10);
+    expect(Number(map.getAttribute("data-search-lon"))).toBeCloseTo(76 + 42 / 60 + 40.3 / 3600, 10);
+    expect(mocks.searchPlaces).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: "27°60'N 76°42'E" } });
+    fireEvent.click(submit);
+    expect(screen.getByRole("alert").textContent).toContain("latitude, longitude");
+    expect(Number(map.getAttribute("data-search-lat"))).toBeCloseTo(27 + 23 / 60 + 22.9 / 3600, 10);
+    expect(mocks.searchPlaces).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: "-10.25, 70.125" } });
+    fireEvent.click(submit);
+    expect(map.getAttribute("data-search-lat")).toBe("-10.25");
+    expect(map.getAttribute("data-search-lon")).toBe("70.125");
+    expect(screen.getByText(/Outside available data boundary/)).toBeTruthy();
+
+    fireEvent.change(input, { target: { value: "91, 70" } });
+    fireEvent.click(submit);
+    expect(screen.getByRole("alert").textContent).toContain("latitude between");
+    expect(map.getAttribute("data-search-lat")).toBe("-10.25");
+    expect(mocks.searchPlaces).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: "27.5, 75.5, 1" } });
+    fireEvent.click(submit);
+    expect(screen.getByRole("alert").textContent).toContain("latitude, longitude");
+    expect(mocks.searchPlaces).not.toHaveBeenCalled();
+
+    let resolveSearch!: (result: { results: Array<{ name: string; lat: number; lon: number; inside_region: boolean }> }) => void;
+    mocks.searchPlaces.mockImplementationOnce(() => new Promise(resolve => { resolveSearch = resolve; }));
+    fireEvent.change(input, { target: { value: "Jaipur" } });
+    fireEvent.click(submit);
+    expect(mocks.searchPlaces).toHaveBeenCalledWith("Jaipur");
+    fireEvent.change(input, { target: { value: "27.5, 75.5" } });
+    fireEvent.click(submit);
+    await act(async () => { resolveSearch({ results: [{ name: "Old result", lat: 1, lon: 2, inside_region: false }] }); });
+    expect(map.getAttribute("data-search-lat")).toBe("27.5");
+    expect(screen.queryByText("Old result")).toBeNull();
+
+    mocks.searchPlaces.mockResolvedValueOnce({ results: [{ name: "Jaipur", lat: 26.9, lon: 75.8, inside_region: true }] });
+    fireEvent.change(input, { target: { value: "Jaipur" } });
+    fireEvent.click(submit);
+    fireEvent.click(await screen.findByRole("option", { name: /Jaipur/ }));
+    expect(map.getAttribute("data-search-lat")).toBe("26.9");
+    expect(map.getAttribute("data-search-lon")).toBe("75.8");
+    view.unmount();
+  });
+
   it("shows each completed product without waiting for another preview", async () => {
     const geometry = { type: "Polygon", coordinates: [[[75, 27], [75.01, 27], [75.01, 27.01], [75, 27]]] };
     const legend = { type: "ramp", unit: "m", min: 0, max: 1, stops: [[0, "#000000"], [1, "#ffffff"]] };
@@ -86,9 +367,11 @@ describe("ordered analysis batch", () => {
     mocks.map.fitBounds.mockClear();
     mocks.map.invalidateSize.mockClear();
     mocks.releaseCatchment = null;
+    let releaseGroundwater!: (value: unknown) => void;
     mocks.upload.mockResolvedValue({ geometry, bbox: [75, 27, 75.01, 27.01], area_km2: 1 });
     mocks.post.mockImplementation(async (path: string) => {
       if (path === "/api/analysis-batches") return { id: "batch-1", run_id: "RUN_20261124_001" };
+      if (path === "/api/groundwater/refresh") return new Promise(resolve => { releaseGroundwater = resolve; });
       if (path === "/api/run-logs/RUN_20261124_001/response-received") return { response_recorded: true };
       if (path === "/api/run-logs/RUN_20261124_001/displayed") return { display_recorded: true };
       if (path === "/api/terrain/analyses/t/runoff") return { job_id: "r-new" };
@@ -106,13 +389,14 @@ describe("ordered analysis batch", () => {
     mocks.get.mockImplementation(async (path: string) => {
       if (path === "/api/config") return { basemaps: [{ id: "blank" }], default_basemap: "blank",
         start_year: 2020, water_start_year: 2020, region_bounds: [74, 26, 76, 28],
-        nav_bounds: [74, 26, 76, 28], store: { ready: true } };
+        nav_bounds: [74, 26, 76, 28], store: { ready: true }, selective_analysis: true };
       if (path === "/api/analysis-batches/batch-1") return {
         id: "batch-1", run_id: "RUN_20261124_001", status: mocks.finished ? "completed" : "running",
         step: mocks.finished ? 5 : mocks.phase ? 4 : 2, sequence_version: 2, terrain_id: "t",
         runoff_id: "r", vegetation_id: "v", water_id: mocks.phase ? "w" : null,
         area_profile_id: "p", errors: [], last_error: null,
       };
+      if (path === "/api/groundwater/refresh/RUN_20261124_001/progress") return { done: 1, total: 2, pages: 3 };
       if (path === "/api/terrain/analyses/t") return { id: "t", product: "terrain", status: "completed", result: { summary: {} } };
       if (path === "/api/terrain/analyses/t/layers") return { layers: [
         { id: "elevation_m", label: "Elevation" }, { id: "twi", label: "TWI" },
@@ -174,9 +458,15 @@ describe("ordered analysis batch", () => {
     const coverage = screen.getByRole("switch", { name: "Data coverage" }) as HTMLInputElement;
     expect(coverage.checked).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "Run analysis" }));
+    await waitFor(() => expect(mocks.post).toHaveBeenCalledWith("/api/groundwater/refresh", {
+      geometry, start_year: 2020, end_year: new Date().getFullYear(), run_id: "RUN_20261124_001",
+    }));
     expect(coverage.checked).toBe(false);
     expect(mocks.map.fitBounds).not.toHaveBeenCalled();
     await screen.findByRole("progressbar", { name: "Analysis progress (estimated by step)" });
+    await screen.findByText(/Ongoing process: .*Groundwater/, {}, { timeout: 5000 });
+    await screen.findByText(/Groundwater groups 1\/2, API pages 3/, {}, { timeout: 5000 });
+    expect(screen.getByTestId("results-panel").getAttribute("data-groundwater-enabled")).toBe("false");
     await screen.findByRole("checkbox", { name: "Elevation (m)" }, { timeout: 5000 });
     const landCover = await screen.findByRole("checkbox", { name: "Annual Land cover" }, { timeout: 5000 });
     await waitFor(() => expect(mocks.areaProfilePreview).toHaveBeenCalledWith("p", 2025, null));
@@ -184,7 +474,8 @@ describe("ordered analysis batch", () => {
     expect(mocks.map.fitBounds).toHaveBeenCalledWith([[27, 75], [27.01, 75.01]], { padding: [40, 40] });
     expect(screen.getByTestId("results-panel").getAttribute("data-run-id")).toBe("RUN_20261124_001");
     expect(screen.getByRole("region", { name: "Administrative boundaries" })).toBeTruthy();
-    expect(screen.getByText(/Terrain · 1\/4 steps finished · Next: Vegetation, Surface Water/)).toBeTruthy();
+    expect(screen.getByText("1/5 finished · Ongoing process: Runoff, Groundwater · Groundwater groups 1/2, API pages 3 · Queued: Vegetation, Surface Water")).toBeTruthy();
+    expect(screen.getByText("AOI area: 1.00 km²")).toBeTruthy();
     expect(screen.queryByText("Terrain (GEM-15)")).toBeNull();
     expect(screen.getByTestId("map-layers").getAttribute("data-terrain")).toBe("true");
     const hillshade = screen.getByRole("checkbox", { name: "Hillshade" });
@@ -238,7 +529,7 @@ describe("ordered analysis batch", () => {
     expect((screen.getByRole("combobox", { name: "Month, season, or year" }) as HTMLSelectElement).value).toBe("annual");
     expect((screen.getByRole("combobox", { name: "Period" }) as HTMLSelectElement).value).toBe("2025");
     expect(mocks.map.fitBounds).toHaveBeenCalledTimes(1);
-    expect(screen.getByText(/Surface Water · 3\/4 steps finished/)).toBeTruthy();
+    await screen.findByText("3/5 finished · Ongoing process: Surface Water, Groundwater · Groundwater groups 1/2, API pages 3 · Queued: None", {}, { timeout: 5000 });
     expect(screen.getByTestId("map-layers").getAttribute("data-vegetation")).toBe("false");
     fireEvent.click(screen.getByRole("button", { name: "Analysis layer opacity" }));
     fireEvent.change(screen.getByRole("slider", { name: /Layer opacity/ }), { target: { value: "0.5" } });
@@ -301,11 +592,16 @@ describe("ordered analysis batch", () => {
         frontend_render_seconds: expect.any(Number),
       }),
     ), { timeout: 3000 });
+    expect(screen.getByRole("progressbar", { name: "Analysis progress (estimated by step)" }).getAttribute("aria-valuenow")).toBe("89");
+    expect(screen.getByText("4/5 finished · Ongoing process: Groundwater · Groundwater groups 1/2, API pages 3 · Queued: None")).toBeTruthy();
+    await act(async () => { releaseGroundwater({ result: {}, observations_updated: 0, districts: 1, failed_requests: 0, elevation_sampling: { sampled: 0, missing: 0 } }); });
+    expect(screen.getByTestId("results-panel").getAttribute("data-groundwater-enabled")).toBe("true");
+    await waitFor(() => expect(screen.queryByRole("progressbar", { name: "Analysis progress (estimated by step)" })).toBeNull());
     expect(mocks.map.fitBounds).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole("button", { name: "Zoom to area" }));
     expect(mocks.map.fitBounds).toHaveBeenCalledTimes(2);
     expect(mocks.post.mock.calls.map(call => call[0])).toEqual(["/api/analysis-batches",
-      "/api/run-logs/RUN_20261124_001/response-received", "/api/terrain/analyses/t/runoff",
+      "/api/run-logs/RUN_20261124_001/response-received", "/api/groundwater/refresh", "/api/terrain/analyses/t/runoff",
       "/api/terrain/analyses/t/runoff/r-new/catchment", "/api/terrain/analyses/t/runoff/r-new/catchment",
       "/api/terrain/analyses/t/runoff/r-new/catchment",
       "/api/terrain/analyses/t/runoff/r-new/catchment",
@@ -321,13 +617,14 @@ describe("ordered analysis batch", () => {
     mocks.upload.mockResolvedValue({ geometry, bbox: [75, 27, 75.01, 27.01], area_km2: 1 });
     mocks.post.mockImplementation(async (path: string) => {
       if (path === "/api/analysis-batches") return { id: "fallback", run_id: "RUN_FALLBACK" };
+      if (path === "/api/groundwater/refresh") throw new Error("WRIS unavailable");
       if (path.startsWith("/api/run-logs/")) return {};
       throw new Error(`Unexpected POST ${path}`);
     });
     mocks.get.mockImplementation(async (path: string) => {
       if (path === "/api/config") return { basemaps: [{ id: "blank" }], default_basemap: "blank",
         start_year: 2020, water_start_year: 2020, region_bounds: [74, 26, 76, 28],
-        nav_bounds: [74, 26, 76, 28], store: { ready: true } };
+        nav_bounds: [74, 26, 76, 28], store: { ready: true }, selective_analysis: true };
       if (path === "/api/analysis-batches/fallback") return {
         id: "fallback", run_id: "RUN_FALLBACK", status: "completed", step: 5, sequence_version: 2,
         terrain_id: null, runoff_id: null, vegetation_id: "v", water_id: null, area_profile_id: "p",
@@ -346,9 +643,10 @@ describe("ordered analysis batch", () => {
       { target: { files: [new File(["{}"], "aoi.json")] } });
     await waitFor(() => expect((screen.getByRole("button", { name: "Run analysis" }) as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(screen.getByRole("button", { name: "Run analysis" }));
+    await screen.findByText("Groundwater refresh failed: WRIS unavailable");
     await screen.findByRole("checkbox", { name: "Annual Land cover" }, { timeout: 5000 });
     await waitFor(() => expect((screen.getByRole("combobox", { name: "Period" }) as HTMLSelectElement).value).toBe("2021"));
-    expect(mocks.areaProfilePreview).toHaveBeenCalledWith("p", 2021, null);
+    await waitFor(() => expect(mocks.areaProfilePreview).toHaveBeenCalledWith("p", 2021, null));
     view.unmount();
   }, 10000);
 });

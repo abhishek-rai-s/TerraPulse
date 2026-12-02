@@ -1,9 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Bar, BarChart, CartesianGrid, ComposedChart, Line, ResponsiveContainer, Scatter, Tooltip, XAxis, YAxis } from "recharts";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { Bar, CartesianGrid, ComposedChart, Line, ResponsiveContainer, Scatter, XAxis, YAxis } from "recharts";
+import Tooltip from "./ChartTooltip";
 import { analyzeClimate } from "../api";
 import { CLIMATE_PARAMETERS } from "../climatology/parameters";
 import { chartDecimalPlaces, chartNumber, chartTickNumber, chartXAxisLabel, chartYAxisLabel, formatMeasurement } from "../lib/format";
 import ExpandableChart, { useExpandedChart } from "./ExpandableChart";
+import { MovingAverageLegend, MovingAverageLine, withThreeMonthAverage } from "./MovingAverage";
 
 const rawMeasurement = (value: number) => value !== 0 && Math.abs(value) < 0.01 ? formatMeasurement(value) : value;
 
@@ -45,15 +49,49 @@ type BoxPlotDatum = { month: string; mean: number; min: number; q1: number; medi
 type TukeyWhiskers = { low: number; high: number; outliers: number[] };
 const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
+function MissingDataHint({ label, reason, children, disabled = false }: { label: string; reason: string; children: ReactNode; disabled?: boolean }) {
+  const [anchor, setAnchor] = useState<SVGGElement | null>(null);
+  const box = useRef<HTMLDivElement>(null);
+  const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
+  useLayoutEffect(() => {
+    if (!anchor) return;
+    const update = () => {
+      const bounds = anchor.getBoundingClientRect();
+      const tip = box.current?.getBoundingClientRect();
+      if (!tip) return;
+      const left = Math.max(8, Math.min(bounds.left + bounds.width / 2 - tip.width / 2, window.innerWidth - tip.width - 8));
+      const top = Math.max(8, Math.min(bounds.top - tip.height - 8, window.innerHeight - tip.height - 8));
+      setPosition({ left, top });
+    };
+    update();
+    window.addEventListener("scroll", update, true);
+    window.addEventListener("resize", update);
+    return () => {
+      window.removeEventListener("scroll", update, true);
+      window.removeEventListener("resize", update);
+    };
+  }, [anchor]);
+  return <g className={disabled ? undefined : "missing-data-marker"}
+    role={disabled ? undefined : "img"}
+    aria-label={disabled ? undefined : `${label}: ${reason}`}
+    tabIndex={disabled ? undefined : 0}
+    onMouseEnter={event => { if (!disabled) setAnchor(event.currentTarget); }}
+    onMouseLeave={() => setAnchor(null)}
+    onFocus={event => { if (!disabled) setAnchor(event.currentTarget); }}
+    onBlur={() => setAnchor(null)}>
+    {children}
+    {anchor && createPortal(<div ref={box} className="floating-chart-tooltip missing-data-tooltip" role="tooltip"
+      style={{ left: position?.left ?? 0, top: position?.top ?? 0, visibility: position ? "visible" : "hidden" }}>
+      <b>{label}</b><div>{reason}</div>
+    </div>, document.body)}
+  </g>;
+}
+
 function MissingDataMarker({ x, y, label, reason }: { x: number; y: number; label: string; reason: string }) {
-  const popupY = Math.max(0, y - 44);
-  return <g className="missing-data-marker" role="img" aria-label={`${label}: ${reason}`}>
+  return <MissingDataHint label={label} reason={reason}>
     <circle cx={x} cy={y} r="5" fill="#fff" stroke="#7b8780" strokeWidth="1.5" />
     <path d={`M${x - 2.5},${y}h5 M${x},${y - 2.5}v5`} stroke="#7b8780" strokeWidth="1" />
-    <foreignObject className="missing-data-marker-popup" x={x - 90} y={popupY} width="180" height="42">
-      <div className="missing-data-tooltip"><b>{label}</b><div>{reason}</div></div>
-    </foreignObject>
-  </g>;
+  </MissingDataHint>;
 }
 
 function climateMissingReason(parameter: string) {
@@ -102,6 +140,7 @@ export function ClimateChartTooltip({ active, label, payload = [], parameter }: 
   return <div className="missing-data-tooltip">
     <b>{title}</b>
     <div>{value == null ? climateMissingReason(parameter) : `${chartNumber(value)}${unit}`}</div>
+    {parameter === "precipitation" && month.moving_average != null && <div>3-month moving average: {chartNumber(month.moving_average)} mm</div>}
   </div>;
 }
 
@@ -289,20 +328,15 @@ function SoilProfileChart({ data, seasons, layers }: {
             const validValue = typeof value === "number" && Number.isFinite(value) ? value : null;
             const cellGap = Math.min(2, columnWidth * .08);
             const x = left + index * columnWidth + cellGap, cellWidth = columnWidth - cellGap * 2;
-            return <g key={`${row.year}-${row.season}-${layer.key}`}
-              className={validValue == null ? "missing-data-marker" : undefined}
-              aria-label={validValue == null ? `${row.year} ${row.season} · ${layer.label}: No data.` : undefined}>
-              {validValue == null
-                ? <foreignObject className="missing-data-marker-popup" x={x - 85} y={Math.max(0, layer.y - 44)} width="170" height="42">
-                  <div className="missing-data-tooltip"><b>{row.year} {row.season} · {layer.label}</b><div>No data.</div></div>
-                </foreignObject>
-                : <title>{`${row.year} ${row.season} · ${layer.label}: ${formatMeasurement(validValue, 3)} m³/m³`}</title>}
+            return <MissingDataHint key={`${row.year}-${row.season}-${layer.key}`}
+              label={`${row.year} ${row.season} · ${layer.label}`} reason="No data." disabled={validValue != null}>
+              {validValue != null && <title>{`${row.year} ${row.season} · ${layer.label}: ${formatMeasurement(validValue, 3)} m³/m³`}</title>}
               <rect className="soil-heatmap-cell" data-year={row.year} data-season={row.season} data-layer={layer.key}
                 data-value={validValue ?? ""} x={x} y={layer.y} width={cellWidth} height={layer.height}
                 fill={validValue == null ? "#e4e9e6" : colorForValue(validValue)} stroke="#fff" strokeWidth="1" />
               {validValue == null && cellWidth >= 8 && layer.height >= 8 && <path d={`M${x + 2},${layer.y + 2}l${cellWidth - 4},${layer.height - 4} M${x + cellWidth - 2},${layer.y + 2}l-${cellWidth - 4},${layer.height - 4}`}
                 stroke="#8a9690" strokeWidth="1" pointerEvents="none" />}
-            </g>;
+            </MissingDataHint>;
           })}
         </g>;
       })}
@@ -344,11 +378,11 @@ export default function ClimatologyPanel({ geometry, startYear, endYear, runId }
   const rainfall = parameter === "precipitation";
   const climateSource = rainfall ? result?.sources.precipitation : result?.sources.temperature;
   const allMonthly = completeMonthlyTimeline(result?.monthly ?? [], result?.start_date, result?.end_date);
-  const rainfallMonthly = allMonthly.map(row => ({
+  const rainfallMonthly = withThreeMonthAverage(allMonthly.map(row => ({
     ...row,
     chart_precipitation_mm: row.precipitation_mm ?? 0,
     chart_missing_precipitation: row.precipitation_mm == null ? 0 : null,
-  }));
+  })), row => row.precipitation_mm);
   const temperatureMonthly = allMonthly.map(row => {
     const hasTemperature = row.temperature_c != null || row.temperature_max_c != null || row.temperature_min_c != null;
     return {
@@ -471,10 +505,12 @@ export default function ClimatologyPanel({ geometry, startYear, endYear, runId }
           <div className="chart-expandable-plot" style={{ height: 280 }}><ResponsiveContainer><ComposedChart data={rainfallMonthly}><CartesianGrid stroke="#dfe6e0" strokeDasharray="3 3" vertical={false} /><XAxis dataKey="month" tick={{ fontSize: 10, fill: "#69756f" }} minTickGap={18} height={45} label={chartXAxisLabel("Year-Month")} /><YAxis width={85} label={chartYAxisLabel("Precipitation (mm/month)")} tickFormatter={value => chartTickNumber(Number(value))} tick={{ fontSize: 11, fill: "#69756f" }} /><Tooltip shared={false} content={<ClimateChartTooltip parameter="precipitation" />} />
             <YAxis yAxisId="missing" hide domain={[0, 1]} />
             <Bar dataKey="precipitation_mm" name="Rainfall" fill={selected.chart.color} isAnimationActive={false} />
+            <MovingAverageLine />
             <Scatter yAxisId="missing" dataKey="chart_missing_precipitation" name="No data" shape={<MissingClimatePoint parameter="precipitation" />} fill="#7b8780" />
           </ComposedChart></ResponsiveContainer></div>
           
-          <small className="muted">Partial months are shown only for their available days.</small>
+          <MovingAverageLegend />
+          <small className="muted">Partial months are shown only for their available days and are included in the moving average.</small>
         </ExpandableChart>
         <ExpandableChart className="chartbox climate-chart" title="Monthly | Precipitation Distribution (mm/month)"><h4>Monthly | Precipitation Distribution (mm/month)</h4>
           <MonthlyBoxPlot data={rainfallClimatology.map(row => ({ month: row.month, mean: row.rainfall_mm, min: row.min_mm, q1: row.q1_mm, median: row.median_mm, q3: row.q3_mm, max: row.max_mm, samples: row.samples, observations: row.observations, status_reason: row.status_reason }))} color={selected.chart.color} unit="mm/month" />
