@@ -273,6 +273,135 @@ def test_terrain_only_batch_runs_runoff_and_no_other_products(tmp_path, monkeypa
     assert batch["vegetation_id"] is None and batch["water_id"] is None and batch["area_profile_id"] is None
 
 
+def test_report_endpoint_assembles_and_caches_batch_report(tmp_path, monkeypatch):
+    settings = make_settings(tmp_path)
+    app = create_app(settings, today=TODAY)
+    geometry = region_geom(settings)
+    app.state.db.create_analysis_batch("report-api", geometry, 2020, 2020, selected_analyses=[])
+    monkeypatch.setattr(app.state.climatology, "query", lambda *_args: {
+        "monthly": [], "annual": [], "soil_moisture": {}, "summary": {}, "sources": {},
+    })
+    client = TestClient(app)
+
+    response = client.post("/api/reports", json={"batch_id": "report-api"})
+
+    assert response.status_code == 200, response.text
+    report = response.json()
+    assert report["batch"]["id"] == "report-api"
+    assert report["batch"]["selected_modules"] == []
+    assert report["modules"]["terrain"]["status"] == "not_selected"
+    assert report["modules"]["climate"]["status"] == "not_assessed"
+    assert report["cache"]["key"]
+
+    cached_response = client.post("/api/reports", json={"batch_id": "report-api"})
+    assert cached_response.status_code == 200
+    assert cached_response.json()["cache"]["hit"] is True
+
+
+def test_report_endpoint_returns_not_found_for_unknown_batch(tmp_path):
+    client = TestClient(create_app(make_settings(tmp_path), today=TODAY))
+    response = client.post("/api/reports", json={"batch_id": "missing-report"})
+    assert response.status_code == 404
+    assert response.json()["detail"]["code"] == "report_batch_not_found"
+
+
+def test_pdf_endpoint_uses_local_chromium_without_environment_configuration(tmp_path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from pathlib import Path
+    from threading import Thread
+    from playwright.sync_api import sync_playwright
+    from pypdf import PdfReader
+    from terrapulse.report import local_playwright_chromium
+
+    monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+    with sync_playwright() as playwright:
+        default = playwright.chromium.executable_path
+        if not local_playwright_chromium(default) and not Path(default).is_file():
+            pytest.skip("Playwright Chromium is not installed")
+
+    requests = []
+    entries = [("executive", "EXECUTIVE SUMMARY"), *[(f"ch-{n}", f"CHAPTER {n}") for n in range(1, 9)], ("annex", "ANNEXES")]
+    chapters = "".join(
+        f'<section style="break-before:page"><p>{marker}</p><h2>Variable heading</h2></section>'
+        for _, marker in entries
+    )
+    contents = "".join(f'<div>{key}: <span data-toc-page="{key}"></span></div>' for key, _ in entries)
+    html = f"<html><body>{contents}{chapters}<script>window.__TERRAPULSE_REPORT_READY__=true</script></body></html>".encode()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setenv("TERRAPULSE_PRINT_FRONTEND_URL", f"http://127.0.0.1:{server.server_port}")
+        settings = make_settings(tmp_path)
+        app = create_app(settings, today=TODAY)
+        app.state.db.create_analysis_batch("report-api", region_geom(settings), 2020, 2020, selected_analyses=[])
+        monkeypatch.setattr(app.state.climatology, "query", lambda *_args: {
+            "monthly": [], "annual": [], "soil_moisture": {}, "summary": {}, "sources": {},
+        })
+        client = TestClient(app)
+        payload = {"batch_id": "report-api", "chart_width": 480, "site_name": "River & Hills"}
+        response = client.post("/api/reports/pdf", json=payload)
+        assert response.status_code == 200, response.text
+        assert response.content.startswith(b"%PDF-")
+        assert "/report/print?batch_id=report-api&chart_width=480&site_name=River+%26+Hills" in requests
+        pdf = PdfReader(io.BytesIO(response.content))
+        assert len(pdf.pages) == len(entries) + 1
+        contents_text = pdf.pages[0].extract_text()
+        for page_number, (key, _) in enumerate(entries, start=2):
+            assert f"{key}: {page_number}" in contents_text
+        assert client.post("/api/reports/pdf", json=payload).status_code == 200
+        assert requests.count("/report/print?batch_id=report-api&chart_width=480&site_name=River+%26+Hills") == 1
+        assert client.post("/api/reports/pdf", json={**payload, "site_name": "Other site"}).status_code == 200
+        assert "/report/print?batch_id=report-api&chart_width=480&site_name=Other+site" in requests
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_pdf_endpoint_reports_missing_browser_with_install_guidance(tmp_path, monkeypatch):
+    from playwright.async_api import Error as PlaywrightError
+
+    class Chromium:
+        executable_path = str(tmp_path / "missing" / "chrome.exe")
+
+        async def launch(self, **_kwargs):
+            raise PlaywrightError("Executable doesn't exist at the configured location")
+
+    class Playwright:
+        chromium = Chromium()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+    monkeypatch.setattr("playwright.async_api.async_playwright", lambda: Playwright())
+    settings = make_settings(tmp_path)
+    app = create_app(settings, today=TODAY)
+    app.state.db.create_analysis_batch("report-api", region_geom(settings), 2020, 2020, selected_analyses=[])
+    monkeypatch.setattr(app.state.climatology, "query", lambda *_args: {
+        "monthly": [], "annual": [], "soil_moisture": {}, "summary": {}, "sources": {},
+    })
+    response = TestClient(app).post("/api/reports/pdf", json={"batch_id": "report-api"})
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "pdf_browser_unavailable"
+    assert "playwright install chromium" in response.json()["detail"]["message"]
+
+
 @pytest.mark.parametrize("selection", [[], ["unknown"], ["water", "water"]])
 def test_batch_rejects_invalid_selections(tmp_path, selection):
     settings = make_settings(tmp_path)
@@ -736,7 +865,7 @@ def test_active_run_progress_visible_to_ui(world):
 def test_spatial_cache_error_is_returned_without_retry(world, monkeypatch):
     message = "The AOI intersects too many grid cells for one request"
 
-    def fail_request(*_args):
+    def fail_request(*_args, **_kwargs):
         raise SpatialCacheError(message)
 
     monkeypatch.setattr(world["store"], "ensure_request", fail_request)

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Bar, BarChart, Cell, CartesianGrid, ComposedChart, ResponsiveContainer, XAxis, YAxis } from "recharts";
 import Tooltip from "./ChartTooltip";
-import { chartDecimalPlaces, chartNumber, chartTickNumber, chartXAxisLabel, chartYAxisLabel, fmtKm2, formatMeasurement } from "../lib/format";
+import { chartNumber, chartTickNumber, chartXAxisLabel, chartYAxisLabel, fmtKm2, formatMeasurement, intensityAxisProps } from "../lib/format";
 import ClimatologyPanel from "./ClimatologyPanel";
 import TerrainResults from "./TerrainResults";
 import AreaProfilePanel from "./AreaProfilePanel";
@@ -11,13 +11,9 @@ import { MovingAverageLegend, MovingAverageLine, withThreeMonthAverage } from ".
 import type { GroundwaterMapData, GroundwaterRefresh } from "./GroundwaterPanel";
 import type { ElevationLegend, SlopeLegend, WetnessLegend } from "./TerrainResults";
 import type { RunoffNetwork } from "./MapView";
+import { SEASON_PALETTES, VEGETATION_INTENSITY, WATER_INTENSITY, VEGETATION_MONTHLY_COVERAGE, WATER_MONTHLY_COVERAGE } from "../lib/report-palette";
 
 const tick = { fontSize: 11, fill: "#69756f" }; const grid = <CartesianGrid stroke="#dfe6e0" strokeDasharray="3 3" vertical={false} />;
-const MONTHLY_COVERAGE = {
-  high: { label: ">90% AOI coverage", color: "#245c45" },
-  partial: { label: "Some coverage (<90%)", color: "#d9c99d" },
-  none: { label: "No valid observations", color: "#aeb7b1" },
-};
 const STATUS_REASON: Record<string, string> = {
   valid: "No vegetation detected.",
   partial: "No valid observations.",
@@ -26,41 +22,8 @@ const STATUS_REASON: Record<string, string> = {
   failed: "Processing failed.",
   not_downloaded: "Not processed.",
 };
-const SEASON_COL: Record<string, string> = { WN: "#245c45", SM: "#27a69a", MO: "#6f9f72", PM: "#9ab78b" };
-const ANNUAL_CATEGORIES = [
-  { key: "no_season_km2", label: "No season", color: "#d9c99d" },
-  { key: "single_season_km2", label: "Single season", color: "#c7dfa3" },
-  { key: "double_seasons_km2", label: "Double seasons", color: "#8fbd68" },
-  { key: "triple_seasons_km2", label: "Triple seasons", color: "#4b965e" },
-  { key: "all_year_km2", label: "All year", color: "#185c3a" },
-  { key: "no_data_km2", label: "No data", color: "#d5dad7" },
-];
-const WATER_INTENSITY = [
-
-  { key: "intensity_0_km2", label: "No seasons", color: "#d9c99d" },
-  { key: "intensity_1_km2", label: "Single season", color: "#c6dbef" },
-  { key: "intensity_2_km2", label: "Double seasons", color: "#6baed6" },
-  { key: "intensity_3_km2", label: "Triple seasons", color: "#2171b5" },
-  { key: "intensity_4_km2", label: "All Year", color: "#08306b" },
-  { key: "no_data_km2", label: "No data", color: "#d5dad7" },
-];
-const WATER_MONTHLY_COVERAGE = {
-  high: { label: ">90% AOI coverage", color: "#075985" },
-  partial: { label: "Some coverage (<90%)", color: "#38bdf8" },
-  none: { label: "No valid observations", color: "#cbd5e1" },
-};
-const WATER_SEASON_COL: Record<string, string> = { WN: "#075985", SM: "#0284c7", MO: "#38bdf8", PM: "#7dd3fc" };
-function intensityAxisProps(area: unknown) {
-  if (typeof area !== "number" || !Number.isFinite(area) || area <= 0) return {};
-  const ticks = [0, area / 4, area / 2, area * 3 / 4, area];
-  const digits = chartDecimalPlaces(ticks);
-  return {
-    domain: [0, area] as [number, number],
-    ticks,
-    tickFormatter: (value: number) => chartNumber(value, digits),
-  };
-}
-
+const SEASON_COL: Record<string, string> = SEASON_PALETTES.vegetation;
+const WATER_SEASON_COL: Record<string, string> = SEASON_PALETTES.water;
 type AnnualTooltipProps = {
   active?: boolean;
   label?: string | number;
@@ -72,8 +35,8 @@ export function formatTooltipValue(value: number | null | undefined) {
 }
 
 export function monthlyCoverageStatus(observedPct: number | null | undefined) {
-  if (observedPct == null || !Number.isFinite(observedPct) || observedPct <= 0) return MONTHLY_COVERAGE.none;
-  return observedPct >= 90 ? MONTHLY_COVERAGE.high : MONTHLY_COVERAGE.partial;
+  if (observedPct == null || !Number.isFinite(observedPct) || observedPct <= 0) return VEGETATION_MONTHLY_COVERAGE.none;
+  return observedPct >= 90 ? VEGETATION_MONTHLY_COVERAGE.high : VEGETATION_MONTHLY_COVERAGE.partial;
 }
 
 function waterCoverageStatus(observedPct: number | null | undefined) {
@@ -81,7 +44,7 @@ function waterCoverageStatus(observedPct: number | null | undefined) {
   return observedPct >= 90 ? WATER_MONTHLY_COVERAGE.high : WATER_MONTHLY_COVERAGE.partial;
 }
 
-function IntensityTooltip({ active, label, payload = [], categories }: AnnualTooltipProps & { categories: typeof ANNUAL_CATEGORIES }) {
+function IntensityTooltip({ active, label, payload = [], categories }: AnnualTooltipProps & { categories: ReadonlyArray<{ key: string; label: string; color: string }> }) {
   if (!active || !payload.length) return null;
   const reason = payload.find(entry => entry.payload?.status_reason)?.payload?.status_reason;
   return (
@@ -101,7 +64,7 @@ function IntensityTooltip({ active, label, payload = [], categories }: AnnualToo
 }
 
 export function AnnualTooltip(props: AnnualTooltipProps) {
-  return <IntensityTooltip {...props} categories={ANNUAL_CATEGORIES} />;
+  return <IntensityTooltip {...props} categories={VEGETATION_INTENSITY} />;
 }
 
 export function AnnualWaterTooltip(props: AnnualTooltipProps) {
@@ -258,7 +221,7 @@ function WaterResults({ result }: { result: any }) {
   </div>;
 }
 
-export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaProfileAnalysis, areaProfileYear, selectedAreaProfileClass, onAreaProfileClassChange, slopeLegend, elevationLegend, wetnessLegend, runoff, runoffStatus, onTerrainAnalysisChange, onTerrainThresholdsChanged, onGroundwaterMapDataChange, groundwaterRefresh, groundwaterEnabled = true, activeProduct = "vegetation", onProductChange, aoiName, geometry = null, startYear = "", endYear = "", runId }: {
+export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaProfileAnalysis, areaProfileYear, selectedAreaProfileClass, onAreaProfileClassChange, slopeLegend, elevationLegend, wetnessLegend, runoff, runoffStatus, onTerrainAnalysisChange, onTerrainThresholdsChanged, onGroundwaterMapDataChange, groundwaterRefresh, groundwaterEnabled = true, activeProduct = "vegetation", onProductChange, aoiName, geometry = null, startYear = "", endYear = "", runId, reportReady = false }: {
   a: any;
   waterAnalysis?: any;
   terrainAnalysis?: any;
@@ -283,6 +246,7 @@ export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaPr
   startYear?: number | "";
   endYear?: number | "";
   runId?: string;
+  reportReady?: boolean;
 }) {
   const [tab, setTab] = useState<"summary" | "analysis" | "climatology" | "terrain" | "area_profile" | "groundwater">("summary");
   const headerRef = useRef<HTMLDivElement>(null);
@@ -325,7 +289,7 @@ export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaPr
         <button role="tab" aria-selected={tab === "groundwater"} className={tab === "groundwater" ? "selected" : ""} disabled={!groundwaterEnabled} onClick={() => setTab("groundwater")}>Groundwater</button>
       </div>
     </div>
-    {tab === "summary" ? <div className="summary-report"><h4>Summary report</h4><p>A summary report for the selected area and time period will be shown here [Work in Progress].</p></div>
+    {tab === "summary" ? <div className="report-pending" role="status" aria-live="polite"><p className="report-kicker">Landscape assessment</p><h2>Full report</h2><p>{reportReady ? "Open the full-page report with the button beside Download." : "The full report will be available after the selected analyses finish."}</p></div>
       : tab === "climatology" ? null
         : tab === "groundwater" ? groundwaterEnabled ? <GroundwaterPanel geometry={geometry} startYear={startYear} endYear={endYear} refresh={groundwaterRefresh} onMapDataChange={onGroundwaterMapDataChange} /> : null
         : tab === "area_profile" ? areaProfileAnalysis?.result ? <AreaProfilePanel result={areaProfileAnalysis.result}
@@ -349,10 +313,10 @@ export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaPr
       <div className="muted" style={{ fontSize: 11 }}>Seasonal Definitions: Winter (WN: Jan–Feb), Summer (SM: Mar–May), Monsoon (MO: Jun–Sep), and Post-Monsoon (PM: Oct–Dec)</div></ExpandableChart>
     <ExpandableChart className="chartbox" title="Annual | vegetation Intensity Area (km²)"><h4>Annual | vegetation Intensity Area (km²)</h4>
       <div className="chart-expandable-plot" style={{ height: 260 }}><ResponsiveContainer><BarChart data={r.annual} reverseStackOrder={false}>{grid}<XAxis dataKey="year" tick={tick} height={45} label={chartXAxisLabel("Year")} /><YAxis tick={tick} width={85} tickFormatter={value => chartNumber(Number(value))} label={chartYAxisLabel("Area (km²)")} {...intensityAxisProps(r.aoi?.area_km2)} /><Tooltip content={<AnnualTooltip />} />
-        {ANNUAL_CATEGORIES.map(category => <Bar key={category.key} dataKey={category.key} name={category.label} fill={category.color} stackId="seasons" />)}
+        {VEGETATION_INTENSITY.map(category => <Bar key={category.key} dataKey={category.key} name={category.label} fill={category.color} stackId="seasons" />)}
       </BarChart></ResponsiveContainer></div>
       <div className="annual-legend" aria-label="Annual category order" style ={{ display: "flex", justifyContent: "center", gap: 10, flexWrap: "wrap", fontSize: 11, marginBottom: 4}}>
-        {ANNUAL_CATEGORIES.map(category => <span key={category.key}><i style={{ background: category.color }} />{category.label}</span>)}
+        {VEGETATION_INTENSITY.map(category => <span key={category.key}><i style={{ background: category.color }} />{category.label}</span>)}
       </div>
       <div className="muted" style={{ fontSize: 11 }}>Bars show the full analysed area in km².</div></ExpandableChart>
     <ExpandableChart className="chartbox" title="Monthly | Area under Vegetation (km²)"><h4>Monthly | Area under Vegetation (km²)</h4>
@@ -361,7 +325,7 @@ export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaPr
         <Bar dataKey="chart_vegetation_km2" name="Vegetation km²" shape={<MissingDataBarShape />}>{monthly.map(m => <Cell key={m.month} fill={monthlyCoverageStatus(m.observed_pct).color} />)}</Bar>
         <MovingAverageLine />
       </ComposedChart></ResponsiveContainer></div>
-      <div className="muted" style={{ fontSize: 11,textAlign: "center" }}>{Object.values(MONTHLY_COVERAGE).map(s => <span key={s.label} style={{ marginRight: 10, whiteSpace: "nowrap" }}><span aria-hidden="true" style={{ display: "inline-block", width: 9, height: 9, borderRadius: "50%", background: s.color, marginRight: 4 }} />{s.label}</span>)}</div>
+      <div className="muted" style={{ fontSize: 11,textAlign: "center" }}>{Object.values(VEGETATION_MONTHLY_COVERAGE).map(s => <span key={s.label} style={{ marginRight: 10, whiteSpace: "nowrap" }}><span aria-hidden="true" style={{ display: "inline-block", width: 9, height: 9, borderRadius: "50%", background: s.color, marginRight: 4 }} />{s.label}</span>)}</div>
       <MovingAverageLegend />
       </ExpandableChart>
     <div className="climate-method vegetation-method"><b>Source</b><p><a href="https://developers.google.com/earth-engine/datasets/catalog/COPERNICUS_S2_SR_HARMONIZED" target="_blank" rel="noreferrer">Sentinel-2 Level-2A</a> surface-reflectance imagery (red/B4 and near-infrared/B8 bands), accessed through Google Earth Engine. <br /><br />Monthly NDVI is cloud-masked using the Sentinel-2 Scene Classification Layer and classified using the configured vegetation thresholds. This is a rule-based vegetation indicator, not a validated land-cover map.</p></div>

@@ -9,7 +9,8 @@ from rasterio.features import rasterize
 from shapely import transform as transform_geometry
 from shapely.geometry import box, mapping, shape
 
-from terrapulse.catchment import cached_catchment, contributing_cells, corridor_cells, delineate_catchment
+from terrapulse.catchment import (cached_catchment, contributing_cell_counts, contributing_cells,
+                                 corridor_cells, delineate_catchment, largest_catchment)
 
 
 def test_hierarchical_contributing_cells_exclude_unjoined_and_shared_junctions():
@@ -34,6 +35,9 @@ def test_hierarchical_contributing_cells_exclude_unjoined_and_shared_junctions()
     assert np.all(~tributary | larger) and np.all(~larger | main)
     assert int(main.sum()) == len(set(np.flatnonzero(main)))
     np.testing.assert_array_equal(corridor_cells(downstream, valid, 8, 24), [8, 16, 24])
+    counts = contributing_cell_counts(downstream, valid)
+    for cell in np.flatnonzero(valid):
+        assert counts.flat[cell] == int(selected([cell]).sum())
 
 
 def test_traversal_rejects_bad_targets_and_cycles():
@@ -41,6 +45,8 @@ def test_traversal_rejects_bad_targets_and_cycles():
     valid = np.ones_like(downstream, dtype=bool)
     with pytest.raises(ValueError, match="cycle"):
         contributing_cells(downstream, valid, np.array([0]))
+    with pytest.raises(ValueError, match="cycle"):
+        contributing_cell_counts(downstream, valid)
     with pytest.raises(ValueError, match="valid"):
         contributing_cells(downstream, valid, np.array([3]))
     with pytest.raises(ValueError, match="non-adjacent"):
@@ -86,6 +92,9 @@ def test_corridor_catchments_raster_edges_stats_and_cache(tmp_path):
     small = delineate_catchment(tmp_path, "8-24", network, aoi)
     other_small = delineate_catchment(tmp_path, "26-38", network, aoi)
     main = delineate_catchment(tmp_path, "10-52", network, aoi)
+    largest = largest_catchment(tmp_path, network, aoi)
+    assert largest["properties"]["feature_id"] == "10-52"
+    assert largest["properties"]["area_km2"] == main["properties"]["area_km2"]
     assert small["properties"]["area_km2"] == pytest.approx(2 * 0.000225)
     assert other_small["properties"]["area_km2"] == pytest.approx(2 * 0.000225)
     assert small["properties"]["raster_edge_clipped"] is False
@@ -144,3 +153,7 @@ def test_corridor_catchments_raster_edges_stats_and_cache(tmp_path):
     terminal_main = delineate_catchment(tmp_path, "10-38", terminal_network, aoi)
     assert terminal_small["properties"]["area_km2"] == pytest.approx(2 * 0.000225)
     assert terminal_main["properties"]["area_km2"] == pytest.approx(9 * 0.000225)
+    terminal_network["features"].reverse()
+    largest_terminal = largest_catchment(tmp_path, terminal_network, aoi)
+    assert largest_terminal["properties"]["feature_id"] == "10-38"
+    assert largest_terminal["properties"]["area_km2"] == terminal_main["properties"]["area_km2"]

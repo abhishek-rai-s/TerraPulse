@@ -10,8 +10,8 @@ import { chartDecimalPlaces, chartNumber, chartTickNumber, chartXAxisLabel, char
 import { RUNOFF_HIGH_COLOR, RUNOFF_LOW_COLOR, runoffAreaColor } from "../lib/runoff";
 import ExpandableChart from "./ExpandableChart";
 import type { RunoffNetwork } from "./MapView";
+import { TWI_THRESHOLD_COLORS } from "../lib/report-palette";
 
-const TWI_THRESHOLD_COLORS = ["#6baed6", "#2171b5", "#08306b"];
 const percentDegrees = (value: number) => Math.atan(value / 100) * 180 / Math.PI;
 const SLOPE_CLASS_BOUNDS: Record<string, [number, number | null]> = {
   "0-2°": [0, 2], "2-5°": [2, 5], "5-10°": [5, 10], "10-20°": [10, 20], ">20°": [20, null],
@@ -45,7 +45,7 @@ function wetnessClassIndex(value: number, thresholds: number[]) {
   return value < thresholds[0] ? 0 : value < thresholds[1] ? 1 : value <= thresholds[2] ? 2 : 3;
 }
 
-function wetnessBinStops(
+export function wetnessBinStops(
   bin: { start?: number; end?: number; area_km2?: number }, thresholds: number[], colors: (string | null)[],
   uniformValue?: number,
 ): ColorStop[] | null {
@@ -67,7 +67,7 @@ function wetnessBinStops(
   });
 }
 
-function slopeColor(className: string, maximum: number | undefined, legend: SlopeLegend | null | undefined) {
+export function slopeColor(className: string, maximum: number | undefined, legend: SlopeLegend | null | undefined) {
   const bounds = SLOPE_CLASS_BOUNDS[className];
   const upper = bounds?.[1] ?? maximum;
   const midpoint = bounds && typeof upper === "number" && Number.isFinite(upper) && upper >= bounds[0]
@@ -144,7 +144,7 @@ function noDataPercentage(validArea: unknown, total: number | null) {
   return validPercentage == null ? null : 100 - validPercentage;
 }
 
-function statisticMarkers(statistics: { min?: number; mean?: number; median?: number; max?: number } | null | undefined) {
+export function statisticMarkers(statistics: { min?: number; mean?: number; median?: number; max?: number } | null | undefined) {
   return [
     { value: statistics?.min, label: "Min", color: "#355c3a" },
     { value: statistics?.mean, label: "Mean", color: "#fd8d3c" },
@@ -175,7 +175,7 @@ function HistogramAxisNote({ unit }: { unit: string }) {
   return <div className="terrain-chart-axis-note">Value ({unit}) · bar height is area within the AOI (km²)</div>;
 }
 
-function Histogram({
+export function Histogram({
   data,
   unit,
   color,
@@ -264,7 +264,7 @@ function RunoffBar(props: BarShapeProps) {
   return <Rectangle {...props} x={left} width={right - left} />;
 }
 
-function RunoffHistogram({ network, status }: {
+export function RunoffHistogram({ network, status }: {
   network?: RunoffNetwork | null;
   status: "idle" | "starting" | "loading" | "queued" | "ready" | "error";
 }) {

@@ -31,6 +31,34 @@ export interface SymbolViewport {
   maxY: number;
 }
 
+export function flowArrowCandidates(
+  points: Array<{ x: number; y: number }>, corridorId: string, pathIndex: number,
+  value: number, size: number, limits: SymbolViewport,
+): FlowArrowCandidate[] {
+  const candidates: FlowArrowCandidate[] = [];
+  if (points.length < 2) return candidates;
+  const lengths = points.slice(1).map((point, index) => Math.hypot(point.x - points[index].x, point.y - points[index].y));
+  const total = lengths.reduce((sum, length) => sum + length, 0);
+  if (total <= 0) return candidates;
+  const targets: number[] = [];
+  if (total < 60) targets.push(total / 2);
+  else for (let target = 18; target < total; target += 100) targets.push(target);
+  let segment = 0, startDistance = 0;
+  for (const [order, target] of targets.entries()) {
+    while (segment < lengths.length - 1 && startDistance + lengths[segment] <= target)
+      startDistance += lengths[segment++];
+    const length = lengths[segment];
+    if (!length) continue;
+    const from = points[segment], to = points[segment + 1];
+    const fraction = Math.max(0, Math.min(1, (target - startDistance) / length));
+    const x = from.x + (to.x - from.x) * fraction, y = from.y + (to.y - from.y) * fraction;
+    if (x < limits.minX || x > limits.maxX || y < limits.minY || y > limits.maxY) continue;
+    candidates.push({ id: `${corridorId}:${pathIndex}:${order}`, corridorId, x, y, size, value,
+      corridorValue: value, angle: Math.atan2(to.y - from.y, to.x - from.x), order });
+  }
+  return candidates;
+}
+
 const GRID_SIZE = 32;
 const CONFLUENCE_GAP = 5;
 const ARROW_GAP = 4;

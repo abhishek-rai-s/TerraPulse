@@ -9,8 +9,10 @@ import RunoffControls from "./components/RunoffControls";
 import { BOUNDARY_LEVELS, BOUNDARY_STYLES, CSS_LINE_TYPES } from "./boundaryStyles";
 import type { BoundaryTileManifest } from "./components/AdministrativeBoundaryTiles";
 import ResultsPanel from "./components/ResultsPanel";
+import AnalysisPanelBoundary from "./components/AnalysisPanelBoundary";
 import type { GroundwaterMapData, GroundwaterProgress, GroundwaterRefresh, GroundwaterRefreshResponse } from "./components/GroundwaterPanel";
 import DownloadDialog from "./components/DownloadDialog";
+import ReportNameDialog from "./components/ReportNameDialog";
 import WorkspaceStatusBar from "./components/WorkspaceStatusBar";
 import type { MapViewSummary } from "./components/WorkspaceStatusBar";
 import { reduce, initial, Tool } from "./lib/drawing";
@@ -203,6 +205,7 @@ export default function App() {
   const [showBasemaps, setShowBasemaps] = useState(false);
   const [kind, setKind] = useState("class"); const [sel, setSel] = useState(""); const [opacity, setOpacity] = useState(0.85);
   const [mapDisplayMode, setMapDisplayMode] = useState<"timeline" | "compare">("timeline");
+  const [showPeriodControls, setShowPeriodControls] = useState(false);
   const [compareLeftPeriod, setCompareLeftPeriod] = useState(""); const [compareRightPeriod, setCompareRightPeriod] = useState("");
   const [comparePosition, setComparePosition] = useState(50);
   const [compareOverlays, setCompareOverlays] = useState<Record<string, { left: Overlay | null; right: Overlay | null }> | null>(null);
@@ -239,6 +242,8 @@ export default function App() {
   const [mapInstance, setMapInstance] = useState<L.Map | null>(null);
   const map = useRef<L.Map | null>(null); const main = useRef<HTMLElement | null>(null); const searchRequest = useRef(0); const markerTimer = useRef<number | null>(null);
   const [downloadOpen, setDownloadOpen] = useState(false);
+  const [reportNameOpen, setReportNameOpen] = useState(false);
+  const closeReportName = useCallback(() => setReportNameOpen(false), []);
   const [panelWidth, setPanelWidth] = useState(45); const resizing = useRef(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const searchPanel = useRef<HTMLDivElement>(null);
@@ -430,6 +435,7 @@ export default function App() {
   useEffect(() => { if (draw.result) { const g = draw.result; dispatch({ t: "consume" }); accept(g); } }, [draw.result, accept]);
   const tool = (t: Tool) => dispatch({ t: "selectTool", tool: draw.tool === t ? "none" : t });
   const clear = () => {
+    setShowPeriodControls(false);
     runTiming.current = null;
     groundwaterRequestId.current++;
     if (analysisBatch?.run_id && groundwaterRefresh?.status === "loading") {
@@ -465,6 +471,7 @@ export default function App() {
     setSubmitting(true);
     setRunAnalyses(selected);
     setAnalysisChoicesOpen(false);
+    setShowPeriodControls(false);
     setCoverageVisible(false);
     setRunErr(""); setVegetationAnalysis(null); setWaterAnalysis(null); setTerrainAnalysis(null); setAreaProfileAnalysis(null); setAreaProfileYear(null); setAreaProfileClass(null); setAreaProfileOverlay(null); setAreaProfileError(""); setAnalysisBatch(null); setTerrainOverlays([]); setTerrainVisibility({ elevation_m: false }); setTerrainContoursVisible(false); setTerrainError(""); setContourLabelError(""); setAnalysisProduct("vegetation"); setVegetationOverlay(null); setWaterOverlay(null); setVegetationLegend(null); setWaterLegend(null); setLayers(null); setKind("class"); setSel(""); setPlaying(false); setMapDisplayMode("timeline"); setCompareOverlays(null); setCompareLegends(null); setCompareError(""); setVegetationVisible(true); setWaterVisible(true); setAreaProfileVisible(false);
     setClimateSelection({ geometry: geom, startYear: y0, endYear: y1 });
@@ -1076,6 +1083,7 @@ export default function App() {
   const busy = submitting || areaProfileBusy || groundwaterRefresh?.status === "loading" || !!(analysisBatch && ["queued", "running"].includes(analysisBatch.status)) || [vegetationAnalysis, waterAnalysis, terrainAnalysis].some(analysis => analysis && !DONE.includes(analysis.status));
   const canRun = !!geom && y0 !== "" && y1 !== "" && y0 <= y1 && !busy && store?.ready && cfg?.selective_analysis === true && selectedAnalyses.length > 0;
   const hasCompletedAnalysis = [vegetationAnalysis, waterAnalysis, terrainAnalysis, areaProfileAnalysis].some(analysis => analysis?.status === "completed" && !!analysis.result);
+  const reportReady = analysisBatch?.status === "completed" && !busy;
   const showAnalysisPanel = !!analysisBatch || hasCompletedAnalysis;
   useEffect(() => {
     if (hasCompletedAnalysis) zoomAoi();
@@ -1152,7 +1160,7 @@ export default function App() {
   return (<div className="shell">
     <header className="top">
       <div className="brand">
-        <img className="sattva-logo" src="/Sattva_logo.webp" alt="Sattva logo" />
+        <img className="sattva-logo" src="/Sattva_logo.png" alt="Sattva logo" />
         <span className="brand-separator" aria-hidden="true" />
         <Logo size={35} />
         <span className="brand-copy">
@@ -1268,6 +1276,9 @@ export default function App() {
             <button className="download-link" onClick={() => setDownloadOpen(true)}
               disabled={![vegetationAnalysis, waterAnalysis, areaProfileAnalysis].some(item => item?.status === "completed") && !geom}
               title="Choose datasets and formats to download as a ZIP">Download</button>
+            <button className="download-link full-report-link" type="button" disabled={!reportReady || !analysisBatch?.id}
+              onClick={() => setReportNameOpen(true)}
+              title={reportReady ? "Open the full interactive environmental report" : "Available after the selected analyses finish"}>Full report</button>
           </div>
         </section>
     </aside>
@@ -1459,7 +1470,17 @@ export default function App() {
                 {cfg.basemaps.map((b: any) => <button key={b.id} type="button" className={b.id === basemapId ? "selected" : ""} aria-pressed={b.id === basemapId} onClick={() => { setBasemapId(b.id); setShowBasemaps(false); }}>{b.name}</button>)}
               </div>}
             </div>
-            {mapLayers && <div className={`float timeline-controls${mapDisplayMode === "compare" ? " is-slider" : ""}`} aria-label="Map period controls">
+            {mapLayers && <div className="map-period-controls">
+              <button className="float map-period-toggle" type="button" aria-expanded={showPeriodControls} aria-controls="map-period-drawer"
+                aria-label={`${showPeriodControls ? "Hide" : "Show"} timelapse and compare controls`} title="Timelapse / Compare"
+                onClick={() => { if (showPeriodControls) setPlaying(false); setShowPeriodControls(value => !value); }}>
+                <svg aria-hidden="true" viewBox="0 0 24 24">
+                  <path d="M3 11a9 9 0 1 1 2.8 7.5M12 7v5l4 2" />
+                  <path d="m0 9 3 4 3-4Z" fill="currentColor" stroke="none" />
+                </svg>
+              </button>
+              <div id="map-period-drawer" className={`float timeline-controls${showPeriodControls ? " is-open" : ""}${mapDisplayMode === "compare" ? " is-slider" : ""}`}
+                role="region" aria-label="Map period controls" aria-hidden={!showPeriodControls} inert={!showPeriodControls}>
               <div className="map-mode-group"><span className="map-mode-name">{mapDisplayMode === "timeline" ? "Timelaps" : "Slider"}</span><button className={`map-mode-switch${mapDisplayMode === "compare" ? " is-slider" : ""}`} type="button" role="switch" aria-checked={mapDisplayMode === "compare"} aria-label="Switch between Timelaps and Slider" onClick={() => { setPlaying(false); setMapDisplayMode(value => value === "timeline" ? "compare" : "timeline"); }}><i aria-hidden="true" /></button></div>
               {mapDisplayMode === "compare" && <div className="comparison-period-selects">
                 <label><span>Left</span><select value={compareLeftPeriod} onChange={event => setCompareLeftPeriod(event.target.value)} aria-label="Left comparison period">{options.map(option => <option key={option} value={option}>{option}</option>)}</select></label>
@@ -1469,6 +1490,7 @@ export default function App() {
               <select value={sel} onChange={e => { setPlaying(false); setSel(e.target.value); }} aria-label="Period">{options.map(o => <option key={o}>{o}</option>)}</select>
               <button className="timeline-step" onClick={() => step(1)} disabled={options.indexOf(sel) >= options.length - 1} aria-label="Next frame">▶</button>
               <button className="timeline-play" onClick={togglePlayback} disabled={options.length < 2} aria-label={playing ? "Pause timeline" : "Play timeline"} title="Advance one map per second">{playing ? "❚❚ Pause" : "▶ Play"}</button>
+              </div>
             </div>}
           </div>
         </div>
@@ -1478,6 +1500,7 @@ export default function App() {
             onPointerMove={e => { if (resizing.current) resizePanel(e.clientX); }}
             onPointerUp={finishResize} onPointerCancel={finishResize} onLostPointerCapture={finishResize}
             onKeyDown={e => { if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); setPanelWidth(w => Math.max(22, Math.min(65, w + (e.key === "ArrowLeft" ? -2 : 2)))); } }} />
+          <AnalysisPanelBoundary key={analysisBatch?.id ?? "results"}>
           <ResultsPanel a={vegetationAnalysis} waterAnalysis={waterAnalysis} terrainAnalysis={terrainAnalysis}
             areaProfileAnalysis={areaProfileAnalysis} areaProfileYear={areaProfileYear ?? undefined}
             selectedAreaProfileClass={areaProfileClass}
@@ -1496,10 +1519,26 @@ export default function App() {
             groundwaterEnabled={runAnalyses.includes("groundwater") && groundwaterRefresh != null && groundwaterRefresh.status !== "loading"}
             activeProduct={analysisProduct} onProductChange={setAnalysisProduct}
             geometry={climateSelection?.geometry ?? geom} startYear={climateSelection?.startYear ?? y0} endYear={climateSelection?.endYear ?? y1}
-            runId={analysisBatch?.run_id ?? undefined} />
+            runId={analysisBatch?.run_id ?? undefined}
+            reportReady={!!reportReady}
+            />
+          </AnalysisPanelBoundary>
         </>}
       </main>
     </div>
+    {reportNameOpen && <ReportNameDialog geometry={climateSelection?.geometry ?? geom} onClose={closeReportName} onOpen={siteName => {
+      if (!reportReady || !analysisBatch?.id) {
+        setRunErr("The full report is no longer available. Wait for the selected analyses to finish before opening it.");
+        closeReportName();
+        return;
+      }
+      const plotWidth = main.current?.querySelector(".chart-expandable-plot")?.getBoundingClientRect().width
+        || (main.current?.querySelector(".results")?.getBoundingClientRect().width ?? 0) - 32;
+      const widthParam = plotWidth >= 120 ? `&chart_width=${Math.min(3000, Math.round(plotWidth))}` : "";
+      const nameParam = siteName ? `&site_name=${encodeURIComponent(siteName)}` : "";
+      window.open(`/report/view?batch_id=${encodeURIComponent(analysisBatch.id)}${widthParam}${nameParam}`, "_blank", "noopener,noreferrer");
+      closeReportName();
+    }} />}
     {downloadOpen && <DownloadDialog onClose={() => setDownloadOpen(false)} vegetation={vegetationAnalysis} water={waterAnalysis} areaProfile={areaProfileAnalysis}
       groundwaterAvailable={runAnalyses.includes("groundwater") && !!groundwaterRefresh && groundwaterRefresh.status !== "loading"}
       geometry={climateSelection?.geometry ?? geom} startYear={climateSelection?.startYear ?? y0} endYear={climateSelection?.endYear ?? y1}

@@ -169,6 +169,10 @@ def test_terrain_analysis_uses_durable_worker_and_persists_results(tmp_path, mon
     assert catchment["properties"]["mean_elevation_m"] == 125
     assert catchment["properties"]["mean_slope_degrees"] == 3
     assert client.post(catchment_url, json={"feature_id": feature["properties"]["id"]}).json() == catchment
+    largest = client.post(f"{catchment_url}/largest")
+    assert largest.status_code == 200, largest.text
+    assert largest.json()["properties"]["area_km2"] >= catchment["properties"]["area_km2"]
+    assert client.post(f"/api/terrain/analyses/{aid}/runoff/missing/catchment/largest").status_code == 404
     assert shape(catchment["geometry"]).difference(shape(geometry)).area > 0
     assert client.post(catchment_url, json={"feature_id": "not-a-segment"}).status_code == 422
     assert client.post(f"/api/terrain/analyses/{aid}/runoff/missing/catchment",

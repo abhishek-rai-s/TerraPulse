@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { useEffect } from "react";
 import { describe, expect, it, vi } from "vitest";
 import App from "./App";
+import ReportNameDialog from "./components/ReportNameDialog";
 import { parseCoordinateSearch } from "./lib/coordinates";
 import type { CatchmentFeature, Overlay, ProfileVector, RunoffFeature, TerrainOverlay } from "./components/MapView";
 
@@ -68,13 +69,14 @@ vi.mock("./components/MapView", () => ({
     </div>;
   },
 }));
-vi.mock("./components/ResultsPanel", () => ({ default: ({ wetnessLegend, runoff, runId, selectedAreaProfileClass, groundwaterEnabled }: {
+vi.mock("./components/ResultsPanel", () => ({ default: ({ wetnessLegend, runoff, runId, selectedAreaProfileClass, groundwaterEnabled, reportReady }: {
   wetnessLegend?: { items: Array<{ label: string; color: string | null }> } | null;
   runoff?: { longest_corridor?: { aoi_length_km: number } | null } | null;
   runId?: string;
   selectedAreaProfileClass?: number | null;
   groundwaterEnabled?: boolean;
-}) => <section className="results" data-testid="results-panel" data-run-id={runId} data-groundwater-enabled={groundwaterEnabled}><div data-testid="wetness-chart-legend">{wetnessLegend?.items[0]?.color ?? "missing"}</div>
+  reportReady?: boolean;
+}) => <section className="results" data-testid="results-panel" data-run-id={runId} data-groundwater-enabled={groundwaterEnabled} data-report-ready={reportReady}><div data-testid="wetness-chart-legend">{wetnessLegend?.items[0]?.color ?? "missing"}</div>
   <div data-testid="runoff-summary">{runoff?.longest_corridor?.aoi_length_km ?? "missing"}</div>
   <div data-testid="profile-selection">{selectedAreaProfileClass ?? "none"}</div></section> }));
 vi.mock("./components/WorkspaceStatusBar", () => ({ default: ({ coverageVisible, onCoverageVisibleChange }: {
@@ -117,7 +119,190 @@ describe("coordinate search formats", () => {
   });
 });
 
+describe("report site name suggestion", () => {
+  const geometry = { type: "Polygon", coordinates: [[[75, 27], [75.01, 27], [75.01, 27.01], [75, 27]]] };
+
+  it("uses the largest intersecting village as the default and placeholder", async () => {
+    mocks.post.mockReset().mockResolvedValue({ largest_intersecting_village: "Village B", warnings: [] });
+    const onOpen = vi.fn();
+    const view = render(<ReportNameDialog geometry={geometry} onClose={vi.fn()} onOpen={onOpen} />);
+    const input = await screen.findByDisplayValue("Village B") as HTMLInputElement;
+    expect(input.placeholder).toBe("Village B");
+    expect(mocks.post).toHaveBeenCalledWith("/api/reports/site-name", { geometry });
+    fireEvent.click(screen.getByRole("button", { name: "Open report" }));
+    expect(onOpen).toHaveBeenCalledWith("Village B");
+    view.unmount();
+  });
+
+  it("does not overwrite a name typed while the village lookup is pending", async () => {
+    let resolve!: (value: unknown) => void;
+    mocks.post.mockReset().mockImplementation(() => new Promise(done => { resolve = done; }));
+    const onOpen = vi.fn();
+    const view = render(<ReportNameDialog geometry={geometry} onClose={vi.fn()} onOpen={onOpen} />);
+    const input = screen.getByRole("textbox", { name: "Site name" }) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "My site" } });
+    await act(async () => { resolve({ largest_intersecting_village: "Village B", warnings: [] }); });
+    expect(input.value).toBe("My site");
+    expect(input.placeholder).toBe("Village B");
+    fireEvent.click(screen.getByRole("button", { name: "Open report" }));
+    expect(onOpen).toHaveBeenCalledWith("My site");
+    view.unmount();
+  });
+
+  it.each([
+    { result: { largest_intersecting_village: null, warnings: [] }, message: /No named village overlaps/ },
+    { result: { largest_intersecting_village: null, warnings: ["Village boundaries unavailable: missing"] }, message: /Village boundaries unavailable: missing/ },
+  ])("reports an unavailable village suggestion", async ({ result, message }) => {
+    mocks.post.mockReset().mockResolvedValue(result);
+    const view = render(<ReportNameDialog geometry={geometry} onClose={vi.fn()} onOpen={vi.fn()} />);
+    expect(await screen.findByText(message)).toBeTruthy();
+    expect((screen.getByRole("textbox", { name: "Site name" }) as HTMLInputElement).value).toBe("");
+    view.unmount();
+  });
+
+  it("reports lookup errors without preventing a manually entered name", async () => {
+    mocks.post.mockReset().mockRejectedValue(new Error("Service unavailable"));
+    const onOpen = vi.fn();
+    const view = render(<ReportNameDialog geometry={geometry} onClose={vi.fn()} onOpen={onOpen} />);
+    expect(await screen.findByText(/Village name unavailable: Service unavailable/)).toBeTruthy();
+    fireEvent.change(screen.getByRole("textbox", { name: "Site name" }), { target: { value: "Manual site" } });
+    fireEvent.click(screen.getByRole("button", { name: "Open report" }));
+    expect(onOpen).toHaveBeenCalledWith("Manual site");
+    view.unmount();
+  });
+});
+
 describe("ordered analysis batch", () => {
+  it("uses the public PNG for the dashboard logo", async () => {
+    mocks.get.mockResolvedValue({ basemaps: [{ id: "blank" }], default_basemap: "blank",
+      start_year: 2020, water_start_year: 2020, region_bounds: [74, 26, 76, 28],
+      nav_bounds: [74, 26, 76, 28], store: { ready: true }, selective_analysis: true });
+    const view = render(<App />);
+    expect((await screen.findByRole("img", { name: "Sattva logo" })).getAttribute("src")).toBe("/Sattva_logo.png");
+    view.unmount();
+  });
+
+  it("requires a site name before opening the full report", async () => {
+    const geometry = { type: "Polygon", coordinates: [[[75, 27], [75.01, 27], [75.01, 27.01], [75, 27]]] };
+    mocks.post.mockReset();
+    mocks.get.mockReset();
+    mocks.upload.mockResolvedValue({ geometry, bbox: [75, 27, 75.01, 27.01], area_km2: 1 });
+    mocks.areaProfilePreview.mockResolvedValue({ url: "blob:test", bounds: [[27, 75], [27.01, 75.01]], legend: null });
+    mocks.post.mockImplementation(async (path: string) => path === "/api/analysis-batches"
+      ? { id: "site-batch", run_id: "RUN_SITE" } : {});
+    mocks.get.mockImplementation(async (path: string) => {
+      if (path === "/api/config") return { basemaps: [{ id: "blank" }], default_basemap: "blank",
+        start_year: 2020, water_start_year: 2020, region_bounds: [74, 26, 76, 28],
+        nav_bounds: [74, 26, 76, 28], store: { ready: true }, selective_analysis: true };
+      if (path === "/api/analysis-batches/site-batch") return { id: "site-batch", run_id: "RUN_SITE",
+        status: "completed", step: 5, sequence_version: 3, terrain_id: null, runoff_id: null, vegetation_id: null,
+        water_id: null, area_profile_id: "site-profile", errors: [], last_error: null };
+      if (path === "/api/area-profiles/site-profile") return { id: "site-profile", status: "completed", result: { years: [2020] } };
+      if (path.startsWith("/api/coverage")) return { type: "FeatureCollection", features: [] };
+      throw new Error(`Unexpected GET ${path}`);
+    });
+    const view = render(<App />);
+    await screen.findByRole("button", { name: "Run analysis" });
+    fireEvent.change(screen.getByLabelText("Upload GeoJSON, KML or zipped shapefile"),
+      { target: { files: [new File(["{}"], "aoi.json")] } });
+    await waitFor(() => expect((screen.getByRole("button", { name: "Run analysis" }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "Select analyses" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select all" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Site Profile" }));
+    fireEvent.click(screen.getByRole("button", { name: "Run analysis" }));
+    const fullReport = screen.getByRole("button", { name: "Full report" }) as HTMLButtonElement;
+    await waitFor(() => expect(fullReport.disabled).toBe(false), { timeout: 5000 });
+    const openReport = vi.spyOn(window, "open").mockReturnValue(null);
+    fullReport.focus();
+    fireEvent.click(fullReport);
+    expect(screen.getByRole("dialog", { name: "Name your site" })).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Site name" }));
+    expect((screen.getByRole("button", { name: "Open report" }) as HTMLButtonElement).disabled).toBe(true);
+    screen.getByRole("button", { name: "Cancel" }).focus();
+    fireEvent.keyDown(window, { key: "Tab" });
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Close site name window" }));
+    fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(openReport).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(fullReport);
+    fireEvent.click(fullReport);
+    fireEvent.change(screen.getByRole("textbox", { name: "Site name" }), { target: { value: "  " } });
+    fireEvent.click(screen.getByRole("button", { name: "Open report" }));
+    expect(openReport).not.toHaveBeenCalled();
+    expect((screen.getByRole("button", { name: "Open report" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.submit(screen.getByRole("textbox", { name: "Site name" }).closest("form")!);
+    expect(openReport).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByRole("textbox", { name: "Site name" }), { target: { value: "  River & Hills  " } });
+    fireEvent.click(screen.getByRole("button", { name: "Open report" }));
+    expect(openReport).toHaveBeenLastCalledWith("/report/view?batch_id=site-batch&site_name=River%20%26%20Hills", "_blank", "noopener,noreferrer");
+    expect(screen.queryByRole("dialog", { name: "Name your site" })).toBeNull();
+    fireEvent.click(fullReport);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Name your site" })).toBeNull();
+    expect(openReport).toHaveBeenCalledTimes(1);
+    openReport.mockRestore();
+    view.unmount();
+  }, 10000);
+
+  it("toggles the timelapse and compare drawer while retaining periods and pausing hidden playback", async () => {
+    const geometry = { type: "Polygon", coordinates: [[[75, 27], [75.01, 27], [75.01, 27.01], [75, 27]]] };
+    mocks.post.mockReset();
+    mocks.get.mockReset();
+    mocks.upload.mockResolvedValue({ geometry, bbox: [75, 27, 75.01, 27.01], area_km2: 1 });
+    mocks.areaProfilePreview.mockResolvedValue({ url: "blob:test", bounds: [[27, 75], [27.01, 75.01]], legend: null });
+    mocks.post.mockImplementation(async (path: string) => path === "/api/analysis-batches"
+      ? { id: "drawer-batch", run_id: "RUN_DRAWER" } : {});
+    mocks.get.mockImplementation(async (path: string) => {
+      if (path === "/api/config") return { basemaps: [{ id: "blank" }], default_basemap: "blank",
+        start_year: 2020, water_start_year: 2020, region_bounds: [74, 26, 76, 28],
+        nav_bounds: [74, 26, 76, 28], store: { ready: true }, selective_analysis: true };
+      if (path === "/api/analysis-batches/drawer-batch") return { id: "drawer-batch", run_id: "RUN_DRAWER",
+        status: "completed", step: 5, sequence_version: 3, terrain_id: null, runoff_id: null, vegetation_id: null,
+        water_id: null, area_profile_id: "drawer-profile", errors: [], last_error: null };
+      if (path === "/api/area-profiles/drawer-profile") return { id: "drawer-profile", status: "completed", result: { years: [2020, 2021] } };
+      if (path.startsWith("/api/coverage")) return { type: "FeatureCollection", features: [] };
+      throw new Error(`Unexpected GET ${path}`);
+    });
+    const view = render(<App />);
+    await screen.findByRole("button", { name: "Run analysis" });
+    expect(screen.queryByRole("button", { name: "Show timelapse and compare controls" })).toBeNull();
+    fireEvent.change(screen.getByLabelText("Upload GeoJSON, KML or zipped shapefile"),
+      { target: { files: [new File(["{}"], "aoi.json")] } });
+    await waitFor(() => expect((screen.getByRole("button", { name: "Run analysis" }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "Select analyses" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select all" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Site Profile" }));
+    fireEvent.click(screen.getByRole("button", { name: "Run analysis" }));
+
+    const toggle = await screen.findByRole("button", { name: "Show timelapse and compare controls" }, { timeout: 5000 });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("region", { name: "Map period controls" })).toBeNull();
+    const panel = document.getElementById(toggle.getAttribute("aria-controls")!)!;
+    expect(panel.hasAttribute("inert")).toBe(true);
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByRole("region", { name: "Map period controls" }).classList.contains("is-open")).toBe(true);
+    expect(panel.hasAttribute("inert")).toBe(false);
+    fireEvent.change(screen.getByRole("combobox", { name: "Period" }), { target: { value: "2020" } });
+    fireEvent.click(screen.getByRole("button", { name: "Play timeline" }));
+    expect(screen.getByRole("button", { name: "Pause timeline" })).toBeTruthy();
+    fireEvent.click(toggle);
+    expect(screen.queryByRole("button", { name: "Pause timeline" })).toBeNull();
+    fireEvent.click(toggle);
+    expect(screen.getByRole("button", { name: "Play timeline" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("switch", { name: "Switch between Timelaps and Slider" }));
+    fireEvent.change(screen.getByRole("combobox", { name: "Left comparison period" }), { target: { value: "2021" } });
+    fireEvent.change(screen.getByRole("combobox", { name: "Right comparison period" }), { target: { value: "2020" } });
+    fireEvent.click(toggle);
+    expect(panel.classList.contains("is-open")).toBe(false);
+    fireEvent.click(toggle);
+    expect(screen.getByRole("switch", { name: "Switch between Timelaps and Slider" }).getAttribute("aria-checked")).toBe("true");
+    expect((screen.getByRole("combobox", { name: "Left comparison period" }) as HTMLSelectElement).value).toBe("2021");
+    expect((screen.getByRole("combobox", { name: "Right comparison period" }) as HTMLSelectElement).value).toBe("2020");
+    view.unmount();
+  }, 10000);
+
   it.each([false, true])("cancels groundwater when clearing the area (batch submission pending: %s)", async pending => {
     const geometry = { type: "Polygon", coordinates: [[[75, 27], [75.01, 27], [75.01, 27.01], [75, 27]]] };
     let releaseBatch!: (value: unknown) => void;
@@ -467,6 +652,8 @@ describe("ordered analysis batch", () => {
     await screen.findByText(/Ongoing process: .*Groundwater/, {}, { timeout: 5000 });
     await screen.findByText(/Groundwater groups 1\/2, API pages 3/, {}, { timeout: 5000 });
     expect(screen.getByTestId("results-panel").getAttribute("data-groundwater-enabled")).toBe("false");
+    expect(screen.getByTestId("results-panel").getAttribute("data-report-ready")).toBe("false");
+    expect((screen.getByRole("button", { name: "Full report" }) as HTMLButtonElement).disabled).toBe(true);
     await screen.findByRole("checkbox", { name: "Elevation (m)" }, { timeout: 5000 });
     const landCover = await screen.findByRole("checkbox", { name: "Annual Land cover" }, { timeout: 5000 });
     await waitFor(() => expect(mocks.areaProfilePreview).toHaveBeenCalledWith("p", 2025, null));
@@ -526,6 +713,7 @@ describe("ordered analysis batch", () => {
 
     mocks.phase = 1;
     await screen.findByRole("checkbox", { name: "Vegetation (m)" }, { timeout: 5000 });
+    fireEvent.click(screen.getByRole("button", { name: "Show timelapse and compare controls" }));
     expect((screen.getByRole("combobox", { name: "Month, season, or year" }) as HTMLSelectElement).value).toBe("annual");
     expect((screen.getByRole("combobox", { name: "Period" }) as HTMLSelectElement).value).toBe("2025");
     expect(mocks.map.fitBounds).toHaveBeenCalledTimes(1);
@@ -596,6 +784,14 @@ describe("ordered analysis batch", () => {
     expect(screen.getByText("4/5 finished · Ongoing process: Groundwater · Groundwater groups 1/2, API pages 3 · Queued: None")).toBeTruthy();
     await act(async () => { releaseGroundwater({ result: {}, observations_updated: 0, districts: 1, failed_requests: 0, elevation_sampling: { sampled: 0, missing: 0 } }); });
     expect(screen.getByTestId("results-panel").getAttribute("data-groundwater-enabled")).toBe("true");
+    await waitFor(() => expect(screen.getByTestId("results-panel").getAttribute("data-report-ready")).toBe("true"));
+    expect((screen.getByRole("button", { name: "Full report" }) as HTMLButtonElement).disabled).toBe(false);
+    const openReport = vi.spyOn(window, "open").mockReturnValue(null);
+    fireEvent.click(screen.getByRole("button", { name: "Full report" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Site name" }), { target: { value: "Test site" } });
+    fireEvent.click(screen.getByRole("button", { name: "Open report" }));
+    expect(openReport).toHaveBeenCalledWith("/report/view?batch_id=batch-1&site_name=Test%20site", "_blank", "noopener,noreferrer");
+    openReport.mockRestore();
     await waitFor(() => expect(screen.queryByRole("progressbar", { name: "Analysis progress (estimated by step)" })).toBeNull());
     expect(mocks.map.fitBounds).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole("button", { name: "Zoom to area" }));

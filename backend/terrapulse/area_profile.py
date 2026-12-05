@@ -306,7 +306,7 @@ def compute_area_profile(S, grid, db, cell_store, provider: LULCProvider, geomet
         },
         "source": {
             "collection": SOURCE_COLLECTION,
-            "provider": "Google Earth Engine / Esri 10 m annual LULC",
+            "provider": "Esri 10 m annual LULC",
             "year_sources": {str(year): "Earth Engine reference collection" for year in years},
             "pixel_size_m": float(S.grid.pixel_size),
         },

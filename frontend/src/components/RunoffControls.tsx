@@ -1,6 +1,5 @@
 import { useMemo } from "react";
-import { RUNOFF_HIGH_COLOR, RUNOFF_LOW_COLOR, runoffAreaRange } from "../lib/runoff";
-import { chartDecimalPlaces, chartNumber, formatMeasurement } from "../lib/format";
+import { RUNOFF_HIGH_COLOR, RUNOFF_LOW_COLOR, runoffAreaRange, runoffRangeLabels } from "../lib/runoff";
 import type { RunoffNetwork } from "./MapView";
 
 export default function RunoffControls({ visible, onVisibilityChange, flowSymbolsVisible, onFlowSymbolsVisibilityChange, onRetry, network, status, error,
@@ -18,11 +17,7 @@ export default function RunoffControls({ visible, onVisibilityChange, flowSymbol
   onRetryCatchment: () => void;
 }) {
   const range = useMemo(() => network ? runoffAreaRange(network) : null, [network]);
-  const limits = range ? [range.min, range.max] : [];
-  let labels = limits.map(value => value !== 0 && Math.abs(value) < 0.01
-    ? formatMeasurement(value) : String(Number(value.toPrecision(4))));
-  if (limits.length === 2 && limits[0] !== limits[1] && labels[0] === labels[1])
-    labels = limits.map(value => chartNumber(value, chartDecimalPlaces(limits)));
+  const labels = range ? runoffRangeLabels(range) : [];
   return <div className="map-product-legend">
     <label className="map-layer-toggle"><input type="checkbox" checked={visible} onChange={onVisibilityChange} /><span>Potential Runoff Corridors</span></label>
     {visible && <label className="map-layer-toggle flow-symbol-toggle">

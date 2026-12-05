@@ -1,5 +1,8 @@
 from __future__ import annotations
-import datetime as dt, json, logging, os, sqlite3, threading, time
+import asyncio
+import datetime as dt, json, logging, math, os, sqlite3, threading, time
+import hashlib
+import io
 from collections import OrderedDict
 from pathlib import Path
 from typing import Literal, NoReturn, TypedDict
@@ -120,6 +123,11 @@ class GroundwaterIn(BaseModel):
 class GroundwaterQueryIn(BaseModel):
     geometry: dict
 
+class ReportIn(BaseModel):
+    batch_id: str = Field(min_length=1, max_length=80)
+    chart_width: int | None = Field(default=None, ge=120, le=3000)
+    site_name: str | None = None
+
 class DownloadIn(BaseModel):
     items: dict[str, list[str]]
     analyses: dict[str, str | None] = {}
@@ -176,6 +184,9 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
     groundwater_progress: dict[str, dict[str, int]] = {}
     groundwater_progress_lock = threading.Lock()
     app.state.run_logger = run_logger
+    report_cache: dict[str, tuple[float, dict]] = {}
+    report_cache_lock = threading.RLock()
+    report_pdf_lock = asyncio.Lock()
     latest_lulc_status: LulcAvailability = {"checked": None, "year": None, "error": None}
 
     def need_store():
@@ -686,6 +697,426 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
             "errors": json.loads(batch["errors"]), "selected_analyses": json.loads(batch["selected_analyses"])
         }
 
+    @app.post("/api/reports/site-name")
+    def get_report_site_name(body: GeomIn):
+        from .boundaries import report_site_name
+        try:
+            normalized, _, _ = normalize_aoi(body.geometry)
+        except AnalysisError as e:
+            err(422, "invalid_aoi", str(e))
+        return report_site_name(S.data_dir, shape(normalized))
+
+    @app.post("/api/reports/map-context")
+    def get_report_map_context(body: GeomIn):
+        from .boundaries import report_map_context
+        try:
+            normalized, _, _ = normalize_aoi(body.geometry)
+        except AnalysisError as e:
+            err(422, "invalid_aoi", str(e))
+        return report_map_context(S.data_dir, shape(normalized))
+
+    @app.get("/api/area-profiles/{area_id}/slope-landcover")
+    def report_slope_landcover(area_id: str, terrain_id: str = Query(min_length=1), year: int = Query(ge=2017, le=2100)):
+        area_row = analysis_or_404(area_id)
+        terrain_row = analysis_or_404(terrain_id)
+        if area_row.get("product") != "area_profile" or terrain_row.get("product") != "terrain":
+            err(422, "invalid_analysis", "Slope-by-land-cover needs a Site Profile and a terrain analysis.")
+        if area_row["status"] != "completed" or terrain_row["status"] != "completed":
+            err(409, "analysis_not_ready", "Both analyses must be complete before calculating slope by land cover.")
+        try:
+            area_geometry = json.loads(area_row["geometry"])
+            terrain_geometry = json.loads(terrain_row["geometry"])
+            if not shape(area_geometry).equals(shape(terrain_geometry)):
+                err(409, "report_aoi_mismatch", "The Site Profile and terrain results belong to different AOIs.")
+            area_result_path = S.analyses_dir / area_id / "result.json"
+            terrain_result_path = S.analyses_dir / terrain_id / "result.json"
+            area_result = json.loads(area_result_path.read_text(encoding="utf-8"))
+            terrain_result = json.loads(terrain_result_path.read_text(encoding="utf-8"))
+            from .area_profile import SOURCE_COLLECTION, _assemble_year, year_cache_state, year_product_hash
+            from .lulc_source import LULCProvider
+            from .report import SLOPE_LAND_COVER_CLASSES, slope_landcover_area_matrix
+            if area_result.get("source", {}).get("collection") != SOURCE_COLLECTION:
+                err(409, "report_source_changed", "The saved land-cover source is no longer compatible; rerun the Site Profile.")
+            if year not in area_result.get("years", []):
+                err(404, "year_not_found", f"No land-cover raster is saved for {year}.")
+            cache_key = area_result.get("cache_keys", {}).get(str(year))
+            if cache_key != year_product_hash(S, year):
+                err(409, "report_source_changed", "The saved land-cover cache key does not match the current source.")
+            ctx = prepare(S, grid, area_geometry)
+            cells = svc.water_store.request_cells(area_geometry)
+            if year_cache_state(S, db, grid, cells, year, cache_key) != "available":
+                err(409, "report_landcover_cache_missing", f"Cached land-cover pixels for {year} are incomplete.")
+            cover = _assemble_year(
+                S, grid, db, LULCProvider(settings=S), cache_key, year, cells, ctx, [],
+            )
+            slope_relative_path = terrain_result.get("rasters", {}).get("slope_degrees")
+            if not slope_relative_path:
+                err(404, "slope_raster_missing", "The saved terrain result has no slope raster.")
+            slope_path = (S.analyses_dir / terrain_id / slope_relative_path).resolve()
+            if not slope_path.is_relative_to((S.analyses_dir / terrain_id).resolve()):
+                err(404, "slope_raster_missing", "The saved terrain slope raster path is invalid.")
+
+            import rasterio
+            from rasterio.enums import Resampling
+            from rasterio.warp import reproject
+
+            matrix = np.zeros((9, len(SLOPE_LAND_COVER_CLASSES)), dtype=np.float64)
+            pixels = np.zeros(matrix.shape, dtype=np.int64)
+            slope_weighted_sum = 0.0
+            slope_weighted_area = 0.0
+            slope_min = float("inf")
+            slope_max = float("-inf")
+            r0, r1, c0, c1 = ctx.window
+            with rasterio.open(slope_path) as source:
+                for block_start in range(0, r1 - r0, 256):
+                    block_end = min(block_start + 256, r1 - r0)
+                    block_shape = (block_end - block_start, c1 - c0)
+                    slope_degrees = np.full(block_shape, np.nan, dtype=np.float32)
+                    reproject(
+                        source=rasterio.band(source, 1),
+                        destination=slope_degrees,
+                        src_transform=source.transform,
+                        src_crs=source.crs,
+                        src_nodata=source.nodata,
+                        dst_transform=grid.window_transform(r0 + block_start, c0),
+                        dst_crs=grid.crs,
+                        dst_nodata=np.nan,
+                        resampling=Resampling.bilinear,
+                        init_dest_nodata=True,
+                    )
+                    slope_percent = np.tan(np.deg2rad(slope_degrees.astype(np.float64))) * 100
+                    block_rows = slice(block_start, block_end)
+                    valid = ctx.mask[block_rows] & (cover[block_rows] != 255)
+                    valid &= np.isfinite(slope_percent) & (slope_percent >= 0)
+                    if valid.any():
+                        valid_values = slope_percent[valid]
+                        slope_min = min(slope_min, float(valid_values.min()))
+                        slope_max = max(slope_max, float(valid_values.max()))
+                        row_areas = grid.row_area_km2(r0 + block_start, r0 + block_end, c0, c1)
+                        weights = row_areas[:, None]
+                        slope_weighted_sum += float(np.sum(np.where(valid, slope_percent, 0) * weights))
+                        slope_weighted_area += float(np.sum(valid * weights))
+                    area, count = slope_landcover_area_matrix(
+                        cover[block_rows], slope_percent, valid,
+                        row_areas if valid.any() else grid.row_area_km2(r0 + block_start, r0 + block_end, c0, c1),
+                    )
+                    matrix += area
+                    pixels += count
+            catalog = {int(item["code"]): item for item in area_result.get("classes", [])}
+            land_cover = []
+            for code in range(1, 10):
+                total = float(matrix[code - 1].sum())
+                if total <= 0:
+                    continue
+                entry = catalog.get(code, {"code": code, "name": f"Class {code}"})
+                land_cover.append({
+                    "code": code,
+                    "name": entry["name"],
+                    "area_km2": total,
+                    "pixels": int(pixels[code - 1].sum()),
+                    "slope_classes": [{
+                        "class": label,
+                        "area_km2": float(matrix[code - 1, index]),
+                        "percent_of_land_cover": float(matrix[code - 1, index] / total * 100),
+                        "pixels": int(pixels[code - 1, index]),
+                    } for index, label in enumerate(SLOPE_LAND_COVER_CLASSES)],
+                })
+            return {
+                "year": year,
+                "method": "Bilinear slope sampling at land-cover pixel centres; slope converted from degrees to percent; local ground-area correction applied.",
+                "slope_classes": list(SLOPE_LAND_COVER_CLASSES),
+                "land_cover": land_cover,
+                "sampled_area_km2": float(matrix.sum()),
+                "valid_pixels": int(pixels.sum()),
+                "slope_percent": {
+                    "min": slope_min if math.isfinite(slope_min) else None,
+                    "max": slope_max if math.isfinite(slope_max) else None,
+                    "mean": slope_weighted_sum / slope_weighted_area if slope_weighted_area else None,
+                },
+                "note": "The land-cover grid is 10 m and the terrain model is 15 m. Results describe modelled slope sampled onto mapped land-cover pixels.",
+            }
+        except HTTPException:
+            raise
+        except (AnalysisError, OSError, ValueError, KeyError) as exc:
+            log.exception("Could not calculate slope by land cover for Site Profile %s and terrain %s", area_id, terrain_id)
+            err(500, "slope_landcover_failed", str(exc))
+
+    @app.post("/api/reports")
+    def assemble_report(body: ReportIn):
+        batch = db.analysis_batch(body.batch_id)
+        if not batch:
+            err(404, "report_batch_not_found", "No such analysis batch")
+        geometry = json.loads(batch["geometry"])
+        selected = json.loads(batch["selected_analyses"])
+        id_fields = {"area_profile": "area_profile_id", "terrain": "terrain_id",
+                     "vegetation": "vegetation_id", "water": "water_id"}
+        analyses, results, signatures = {}, {}, []
+        from .report import REPORT_SCHEMA_VERSION, REPORT_TEMPLATE_VERSION, build_report
+        for module, field in id_fields.items():
+            analysis_id = batch[field]
+            row = db.get_analysis(analysis_id) if analysis_id else None
+            if row:
+                try:
+                    if not shape(json.loads(row["geometry"])).equals(shape(geometry)):
+                        err(409, "report_aoi_mismatch", f"The saved {module} result belongs to another AOI")
+                except (KeyError, TypeError, ValueError):
+                    err(409, "report_aoi_mismatch", f"The saved {module} AOI could not be verified")
+            analyses[module] = row or {"id": analysis_id, "status": None}
+            signatures.append((module, analysis_id, (row or {}).get("status"), (row or {}).get("finished")))
+            result = None
+            if row and row["status"] == "completed":
+                result_path = S.analyses_dir / row["id"] / "result.json"
+                if result_path.is_file():
+                    try:
+                        result = json.loads(result_path.read_text(encoding="utf-8"))
+                        metadata_path = result_path.with_name("metadata.json")
+                        if metadata_path.is_file():
+                            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                            result["_metadata"] = {key: metadata.get(key) for key in (
+                                "analysis", "software", "definitions", "class_schema", "source", "store"
+                            ) if key in metadata}
+                            settings_snapshot = metadata.get("settings") or {}
+                            for key in ("classification", "ndvi", "water", "seasons"):
+                                if key in settings_snapshot:
+                                    result["_metadata"][key] = settings_snapshot[key]
+                            if not result.get("source"):
+                                store = metadata.get("store") or {}
+                                attrs = store.get("attrs") or {}
+                                collection = attrs.get("source_collection")
+                                if collection:
+                                    result["source"] = {
+                                        "dataset": collection,
+                                        "provider": "Google Earth Engine",
+                                        "product": row.get("product"),
+                                        "product_hash": attrs.get("product_hash"),
+                                        "grid_version": store.get("grid_version"),
+                                        "resolution_m": store.get("pixel_size"),
+                                        "software": metadata.get("software"),
+                                    }
+                        stat = result_path.stat()
+                        metadata_stat = metadata_path.stat() if metadata_path.is_file() else None
+                        signatures.append((module, row["id"], stat.st_mtime_ns, stat.st_size,
+                                           metadata_stat.st_mtime_ns if metadata_stat else None,
+                                           metadata_stat.st_size if metadata_stat else None))
+                    except (OSError, json.JSONDecodeError):
+                        result = None
+            results[module] = result
+
+        runoff_result = None
+        runoff_id = batch["runoff_id"]
+        if runoff_id and batch["terrain_id"]:
+            runoff_job = db.runoff_job(runoff_id)
+            runoff_path = S.analyses_dir / batch["terrain_id"] / "runoff" / f"{runoff_id}.geojson"
+            if runoff_job and runoff_job["status"] == "completed" and runoff_path.is_file():
+                try:
+                    runoff_result = json.loads(runoff_path.read_text(encoding="utf-8"))
+                    stat = runoff_path.stat()
+                    signatures.append(("runoff", runoff_id, stat.st_mtime_ns, stat.st_size))
+                except (OSError, json.JSONDecodeError):
+                    runoff_result = None
+
+        try:
+            climate_revision = db.q("SELECT COUNT(*) AS n, MAX(month) AS latest FROM openmeteo_monthly")[0]
+            climate_versions = db.q("SELECT dataset_id,dataset_version,retrieved_at FROM openmeteo_metadata ORDER BY dataset_id")
+        except sqlite3.Error:
+            climate_revision, climate_versions = {"n": 0, "latest": None}, []
+        try:
+            groundwater_revision = db.q("SELECT COUNT(*) AS n, MAX(month) AS latest FROM groundwater_monthly")[0]
+            qc_revision = db.q("SELECT COALESCE(MAX(id),0) AS latest FROM groundwater_qc_audit")[0]["latest"]
+            groundwater_versions = db.q("SELECT key,value FROM groundwater_metadata ORDER BY key")
+        except sqlite3.Error:
+            groundwater_revision, qc_revision, groundwater_versions = {"n": 0, "latest": None}, 0, []
+        key_payload = {
+            "aoi": geometry, "period": [batch["start_year"], batch["end_year"]],
+            "batch": [batch["id"], batch["status"], batch["step"]], "modules": signatures,
+            "versions": [__version__, REPORT_SCHEMA_VERSION, REPORT_TEMPLATE_VERSION],
+            "climate": dict(climate_revision), "groundwater": dict(groundwater_revision),
+            "climate_versions": [dict(row) for row in climate_versions],
+            "groundwater_qc": qc_revision,
+            "groundwater_versions": [dict(row) for row in groundwater_versions],
+        }
+        cache_key = hashlib.sha256(json.dumps(key_payload, sort_keys=True, default=str).encode()).hexdigest()
+        monotonic_now = time.monotonic()
+        with report_cache_lock:
+            cached = report_cache.get(cache_key)
+            if cached and monotonic_now - cached[0] < 120:
+                cached[1]["cache"]["hit"] = True
+                return cached[1]
+
+        climate = None
+        climate_error = None
+        if climatology is not None:
+            try:
+                climate = climatology.query(geometry, f"{batch['start_year']}-01-01",
+                                            f"{batch['end_year']}-12-31")
+            except Exception as exc:
+                log.warning("Report climate query failed for batch %s: %s", batch["id"], type(exc).__name__)
+                climate_error = "Climate data could not be assembled for this AOI and period."
+        else:
+            climate_error = "The climate service is unavailable."
+
+        groundwater_result = None
+        groundwater_error = None
+        if "groundwater" in selected:
+            try:
+                groundwater_result = groundwater.result(
+                    geometry, batch["start_year"], batch["end_year"], include_audit=True)
+            except Exception as exc:
+                log.warning("Report groundwater query failed for batch %s: %s", batch["id"], type(exc).__name__)
+                groundwater_error = "Groundwater station data could not be assembled."
+
+        report_batch = {**batch, "selected_analyses": selected}
+        report = build_report(batch=report_batch, analyses=analyses, results=results,
+                              geometry=geometry, climate=climate, groundwater=groundwater_result,
+                              runoff=runoff_result,
+                              climate_error=climate_error, groundwater_error=groundwater_error)
+        report["cache"] = {"key": cache_key, "hit": False}
+        with report_cache_lock:
+            report_cache[cache_key] = (monotonic_now, report)
+            if len(report_cache) > 32:
+                oldest = min(report_cache, key=lambda item: report_cache[item][0])
+                report_cache.pop(oldest, None)
+        return report
+
+    @app.post("/api/reports/operator-log")
+    def export_operator_log(body: ReportIn):
+        report = assemble_report(body)
+        log_payload = {
+            "report_id": report["report_id"],
+            "generated_at": report["generated_at"],
+            "data_quality": report["data_quality"],
+            "findings": report["findings"],
+            "modules": {
+                name: {
+                    "status": module["status"],
+                    "disposition": module["disposition"],
+                    "placement": module["placement"],
+                    "confidence": module["confidence"],
+                    "data_quality_notes": module["data_quality_notes"],
+                }
+                for name, module in report["modules"].items()
+            },
+        }
+        payload = json.dumps(log_payload, indent=2, ensure_ascii=False).encode("utf-8")
+        return Response(
+            content=payload,
+            media_type="application/json",
+            headers={"Content-Disposition": f'attachment; filename="TerraPulse_operator_log_{body.batch_id}.json"'},
+        )
+
+    @app.post("/api/reports/pdf")
+    async def export_report_pdf(body: ReportIn):
+        report = assemble_report(body)
+        cache_key = report.get("cache", {}).get("key")
+        if not cache_key:
+            err(500, "report_cache_key_missing", "The report could not be prepared for PDF export.")
+        from .report import PDF_TEMPLATE_VERSION
+        pdf_cache_key = hashlib.sha256(json.dumps(
+            [cache_key, "pdf", PDF_TEMPLATE_VERSION, body.chart_width or 600, body.site_name],
+            ensure_ascii=False,
+        ).encode()).hexdigest()
+        export_dir = S.data_dir / "reports"
+        export_dir.mkdir(parents=True, exist_ok=True)
+        pdf_path = export_dir / f"{pdf_cache_key}.pdf"
+        aoi_hash = hashlib.sha256(json.dumps(report.get("aoi", {}).get("geometry"), sort_keys=True).encode()).hexdigest()[:8]
+        try:
+            date_slug = dt.date.fromisoformat(str(report.get("generated_at", ""))[:10]).isoformat()
+        except ValueError:
+            date_slug = dt.date.today().isoformat()
+        filename = f"TerraPulse_AOI-{aoi_hash}_Landscape-Assessment_{date_slug}.pdf"
+        if not pdf_path.is_file():
+            async with report_pdf_lock:
+                if not pdf_path.is_file():
+                    try:
+                        from playwright.async_api import Error as PlaywrightError, async_playwright
+                    except ImportError:
+                        err(503, "pdf_renderer_unavailable",
+                            "PDF export needs Playwright and Chromium. In PowerShell, install backend requirements with `.venv\\Scripts\\python.exe -m pip install -r backend\\requirements.txt`, set PLAYWRIGHT_BROWSERS_PATH to the project's `.venv\\playwright-browsers`, install Chromium with `.venv\\Scripts\\python.exe -m playwright install chromium`, then start the backend in that same session. Browser print remains available.")
+                    if S.server.serve_frontend:
+                        frontend_base = f"http://127.0.0.1:{S.server.port}"
+                    else:
+                        frontend_base = "http://127.0.0.1:5173"
+                    frontend_base = os.getenv("TERRAPULSE_PRINT_FRONTEND_URL", frontend_base).rstrip("/")
+                    params = {"batch_id": body.batch_id}
+                    if body.chart_width is not None:
+                        params["chart_width"] = str(body.chart_width)
+                    if body.site_name:
+                        params["site_name"] = body.site_name
+                    print_url = f"{frontend_base}/report/print?{urlencode(params)}"
+                    try:
+                        async with async_playwright() as playwright:
+                            from .report import local_playwright_chromium
+                            local_executable = local_playwright_chromium(playwright.chromium.executable_path)
+                            browser = await playwright.chromium.launch(executable_path=local_executable)
+                            try:
+                                page = await browser.new_page(device_scale_factor=2)
+                                await page.goto(print_url, wait_until="networkidle", timeout=60000)
+                                await page.wait_for_function(
+                                    "window.__TERRAPULSE_REPORT_READY__ === true || window.__TERRAPULSE_REPORT_ERROR__",
+                                    timeout=120000,
+                                )
+                                render_error = await page.evaluate("window.__TERRAPULSE_REPORT_ERROR__ || null")
+                                if render_error:
+                                    raise RuntimeError(str(render_error))
+                                await page.evaluate("() => document.fonts.ready.then(() => true)")
+                                generated_date = str(report.get("generated_at", ""))[:10]
+                                
+                                header_template = (
+                                                                    f"<div style='width:100%;padding:0 18mm;color:#66717a;font:8px Arial,sans-serif;display:flex;justify-content:space-between'>"
+                                                                    f"<span>TerraPulse · A satellite lens on environmental change</span>"
+                                                                    f"<span>Sattva · Delivering High Impact</span></div>"
+                                                                )
+                                
+                                footer_template = (
+                                    f"<div style='width:100%;padding:0 18mm;color:#66717a;font:8px Arial,sans-serif;display:flex;justify-content:space-between'>"
+                                    f"<span>{generated_date}</span>"
+                                    "<span><span class='pageNumber'></span> / <span class='totalPages'></span></span></div>"
+                                )
+                                await page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+                                await page.emulate_media(media="print")
+                                await page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+                                first_pass = await page.pdf(
+                                    format="A4", print_background=True, prefer_css_page_size=True,
+                                    display_header_footer=True, header_template=header_template, footer_template=footer_template,
+                                    tagged=True, outline=True,
+                                )
+                                try:
+                                    from pypdf import PdfReader
+                                    reader = PdfReader(io.BytesIO(first_pass))
+                                    from .report import chapter_page_numbers
+                                    toc_ids = await page.eval_on_selector_all(
+                                        "[data-toc-page]", "(entries) => entries.map(entry => entry.dataset.tocPage)"
+                                    )
+                                    page_numbers = chapter_page_numbers(
+                                        (pdf_page.extract_text() for pdf_page in reader.pages), toc_ids
+                                    )
+                                    await page.evaluate("""(numbers) => {
+                                      for (const entry of document.querySelectorAll('[data-toc-page]')) {
+                                        entry.textContent = numbers[entry.dataset.tocPage] ?? '—';
+                                      }
+                                    }""", page_numbers)
+                                    final_pdf = await page.pdf(
+                                        format="A4", print_background=True, prefer_css_page_size=True,
+                                        display_header_footer=True, header_template=header_template, footer_template=footer_template,
+                                        tagged=True, outline=True,
+                                    )
+                                except ImportError:
+                                    log.exception("pypdf is required to add page references to the report contents")
+                                    raise RuntimeError("Install backend requirements to enable numbered report contents.")
+                                pdf_path.write_bytes(final_pdf)
+                            finally:
+                                await browser.close()
+                    except Exception as exc:
+                        pdf_path.unlink(missing_ok=True)
+                        log.exception("Could not render report PDF for batch %s", body.batch_id)
+                        if isinstance(exc, PlaywrightError) and "Executable doesn't exist" in str(exc):
+                            err(503, "pdf_browser_unavailable",
+                                "Chromium is not installed in the configured Playwright browser location. Install it with `.venv\\Scripts\\python.exe -m playwright install chromium` or set PLAYWRIGHT_BROWSERS_PATH to the installed browser directory, then restart the backend.")
+                        err(502, "pdf_render_failed",
+                            "PDF rendering failed. Use the report's browser print fallback or retry after checking the Chromium setup.")
+        return FileResponse(pdf_path, filename=filename, media_type="application/pdf",
+                            headers={"Cache-Control": "private, max-age=0"})
+
     @app.post("/api/water/analyses", status_code=202)
     def create_water_analysis(body: AnalysisIn):
         return submit_analysis(body, "water")
@@ -1072,8 +1503,7 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
             response["result"] = json.loads(result_path.read_text(encoding="utf-8"))
         return response
 
-    @app.post("/api/terrain/analyses/{aid}/runoff/{job_id}/catchment")
-    def runoff_catchment(aid: str, job_id: str, body: CatchmentRequest):
+    def catchment_source(aid: str, job_id: str):
         row = analysis_or_404(aid)
         job = db.runoff_job(job_id)
         if row is None or row.get("product") != "terrain" or not job or job["analysis_id"] != aid:
@@ -1084,11 +1514,26 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
         path = output / "runoff" / f"{job_id}.geojson"
         if not path.is_file():
             err(409, "missing_result", "Runoff result is missing; retry extraction")
+        return row, output, path
+
+    @app.post("/api/terrain/analyses/{aid}/runoff/{job_id}/catchment")
+    def runoff_catchment(aid: str, job_id: str, body: CatchmentRequest):
+        row, output, path = catchment_source(aid, job_id)
         try:
             from .catchment import cached_catchment
             return cached_catchment(output, path, body.feature_id, row["geometry"])
         except (OSError, ValueError, KeyError) as exc:
             log.warning("Catchment delineation failed for analysis %s corridor %s: %s", aid, body.feature_id, exc)
+            err(422, "catchment_error", str(exc))
+
+    @app.post("/api/terrain/analyses/{aid}/runoff/{job_id}/catchment/largest")
+    def runoff_largest_catchment(aid: str, job_id: str):
+        row, output, path = catchment_source(aid, job_id)
+        try:
+            from .catchment import cached_largest_catchment
+            return cached_largest_catchment(output, path, row["geometry"])
+        except (OSError, ValueError, KeyError) as exc:
+            log.warning("Largest catchment delineation failed for analysis %s: %s", aid, exc)
             err(422, "catchment_error", str(exc))
 
     def ctx_of(r): return prepare(S, grid, json.loads(r["geometry"]))

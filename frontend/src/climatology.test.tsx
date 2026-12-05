@@ -356,6 +356,7 @@ describe("climatology global AOI and time selection", () => {
     expect(soilCharts[0].querySelector("[data-depth-layer]")?.getAttribute("data-depth-layer")).toBe("0–100 cm");
     expect(panel.getByText(/Monthly \| Soil-Moisture Distribution/)).toBeTruthy();
     const heatmap = panel.getByRole("img", { name: "Soil-moisture heatmap across all years and seasons" });
+    expect(panel.getByText("Crossed cells = no data; hover for reason.")).toBeTruthy();
     const missingCell = heatmap.querySelector('[aria-label="2022 SM · 0–7 cm: No data."]')!;
     fireEvent.mouseEnter(missingCell);
     const hint = screen.getByRole("tooltip");

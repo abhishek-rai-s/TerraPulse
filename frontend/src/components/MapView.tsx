@@ -4,7 +4,7 @@ import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { DrawState, DrawEvent, Pt, rectPolygon } from "../lib/drawing";
 import { Box } from "../lib/bounds";
-import { placeFlowSymbols, type FlowArrowCandidate, type FlowConfluenceCandidate, type PlacedFlowSymbol } from "../lib/flow-symbol-placement";
+import { flowArrowCandidates, placeFlowSymbols, type FlowArrowCandidate, type FlowConfluenceCandidate, type PlacedFlowSymbol } from "../lib/flow-symbol-placement";
 import { runoffAreaColor, runoffAreaRange, runoffAreaWidth } from "../lib/runoff";
 import { formatMeasurement } from "../lib/format";
 import type { BoundaryTileManifest } from "./AdministrativeBoundaryTiles";
@@ -443,39 +443,8 @@ function arrowCandidatesForPath(
   const value = feature.properties.contributing_area_km2;
   const width = runoffAreaWidth(value, threshold, map.getZoom());
   const size = Math.max(3.6, 1.7 * width);
-  const candidates: FlowArrowCandidate[] = [];
-  if (coordinates.length < 2) return candidates;
   const points = coordinates.map(([lng, lat]) => map.latLngToContainerPoint([lat, lng]));
-  const lengths = points.slice(1).map((point, index) => point.distanceTo(points[index]));
-  const total = lengths.reduce((sum, length) => sum + length, 0);
-  if (total <= 0) return candidates;
-  const targets: number[] = [];
-  if (total < 60) targets.push(total / 2);
-  else for (let target = 18; target < total; target += 100) targets.push(target);
-  let segment = 0;
-  let startDistance = 0;
-  for (const [order, target] of targets.entries()) {
-    while (segment < lengths.length - 1 && startDistance + lengths[segment] <= target) {
-      startDistance += lengths[segment++];
-    }
-    const length = lengths[segment];
-    if (!length) continue;
-    const from = points[segment];
-    const to = points[segment + 1];
-    const fraction = Math.max(0, Math.min(1, (target - startDistance) / length));
-    const x = from.x + (to.x - from.x) * fraction;
-    const y = from.y + (to.y - from.y) * fraction;
-    if (x < limits.minX || x > limits.maxX || y < limits.minY || y > limits.maxY) continue;
-    // Each unsimplified corridor edge connects a D8 source cell to its downstream cell.
-    candidates.push({
-      id: `${feature.properties.id}:${pathIndex}:${order}`,
-      corridorId: feature.properties.id,
-      x, y, size, value, corridorValue: value,
-      angle: Math.atan2(to.y - from.y, to.x - from.x),
-      order,
-    });
-  }
-  return candidates;
+  return flowArrowCandidates(points, feature.properties.id, pathIndex, value, size, limits);
 }
 
 function FlowSymbolLayer({ network, range }: { network: RunoffNetwork; range: { min: number; max: number } | null }) {

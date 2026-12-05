@@ -49,6 +49,17 @@ export async function downloadBundle(body: unknown, onProgress?: (received: numb
   return new Blob(chunks as BlobPart[], { type: "application/zip" });
 }
 
+export async function downloadReportPdf(body: unknown): Promise<{ blob: Blob; filename: string | null }> {
+  const response = await parse(await fetch("/api/reports/pdf", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }));
+  const disposition = response.headers.get("Content-Disposition") ?? "";
+  const filename = disposition.match(/filename="?([^";]+)"?/i)?.[1] ?? null;
+  return { blob: await response.blob(), filename };
+}
+
 export function vectorAreaProfile(id: string, dataset: "soil" | "aquifer", view: "principal" | "major" = "principal") {
   return get<any>(`/api/area-profiles/${id}/vector-profile/${dataset}?view=${view}`);
 }

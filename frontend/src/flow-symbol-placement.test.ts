@@ -1,9 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { placeFlowSymbols, type FlowArrowCandidate, type FlowConfluenceCandidate, type PlacedFlowSymbol } from "./lib/flow-symbol-placement";
+import { flowArrowCandidates, placeFlowSymbols, type FlowArrowCandidate, type FlowConfluenceCandidate, type PlacedFlowSymbol } from "./lib/flow-symbol-placement";
 
 const symbolExtent = (symbol: PlacedFlowSymbol) => symbol.kind === "arrow" ? symbol.size : symbol.radius;
 
 describe("flow symbol placement", () => {
+  it("places directional arrows along projected paths within the viewport", () => {
+    const arrows = flowArrowCandidates([{ x: 0, y: 0 }, { x: 0, y: 200 }], "river", 0, 10, 4,
+      { minX: -10, minY: 0, maxX: 10, maxY: 150 });
+    expect(arrows.map(arrow => [arrow.x, arrow.y])).toEqual([[0, 18], [0, 118]]);
+    expect(arrows.every(arrow => arrow.angle === Math.PI / 2)).toBe(true);
+    expect(flowArrowCandidates([{ x: 0, y: 0 }, { x: 0, y: 0 }], "river", 0, 10, 4,
+      { minX: -10, minY: -10, maxX: 10, maxY: 10 })).toEqual([]);
+  });
+
   it("keeps all symbols separated and only places true merge nodes", () => {
     const arrows: FlowArrowCandidate[] = [
       { id: "major-1", corridorId: "major", x: 200, y: 100, size: 4, value: 10, corridorValue: 10, angle: 0, order: 0 },

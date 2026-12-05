@@ -35,8 +35,37 @@ export function chartNumber(value: number, digits?: number) {
   return value !== 0 && digits === 100 && Math.abs(value) < 1e-99 ? String(value) : formatted;
 }
 
+export function intensityAxisProps(area: unknown) {
+  if (typeof area !== "number" || !Number.isFinite(area) || area <= 0) return {};
+  const ticks = [0, area / 4, area / 2, area * 3 / 4, area];
+  const digits = chartDecimalPlaces(ticks);
+  return {
+    domain: [0, area] as [number, number],
+    ticks,
+    tickFormatter: (value: number) => chartNumber(value, digits),
+  };
+}
+
 export function chartTickNumber(value: number, digits?: number) {
   return Number.isFinite(value) && value !== 0 && Math.abs(value) < 0.01 ? String(value) : chartNumber(value, digits);
+}
+
+/** Narrow no-break space placed between a value and its unit. */
+export const UNIT_SPACE = "\u202f";
+
+/**
+ * Single report formatting helper (PDR P12): fixed precision, grouped
+ * thousands, and no "-0" artefacts from rounded negative values.
+ */
+export function reportNumber(value: number, digits = 2): string {
+  if (!Number.isFinite(value)) return "—";
+  const formatted = new Intl.NumberFormat("en", { maximumFractionDigits: digits }).format(value);
+  return formatted.replace(/^-(?=0(\.0+)?$)/, "");
+}
+
+/** Formats a value with its unit, keeping the unit on the same line. */
+export function reportMeasure(value: number, unit: string, digits = 2): string {
+  return `${reportNumber(value, digits)}${UNIT_SPACE}${unit}`;
 }
 
 const axisLabelStyle = { fontSize: 11, fill: "#506057" };

@@ -148,7 +148,7 @@ describe("analysis results charts", () => {
     };
     render(<ResultsPanel a={analysis} />);
     expect(screen.getByRole("tab", { name: "Summary" }).getAttribute("aria-selected")).toBe("true");
-    expect(screen.getByRole("heading", { name: "Summary report" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Full report" })).toBeTruthy();
     expect(screen.queryByText(/WIP/i)).toBeNull();
     fireEvent.click(screen.getByRole("tab", { name: "Climatology" }));
     expect(screen.getByRole("tab", { name: "Rainfall" })).toBeTruthy();
@@ -239,7 +239,7 @@ describe("analysis results charts", () => {
     expect(ui.queryByRole("tablist", { name: "Terrain analysis" })).toBeNull();
     expect(ui.getByRole("heading", { name: "Elevation" })).toBeTruthy();
     expect(ui.getByRole("heading", { name: "Slope" })).toBeTruthy();
-    expect(ui.getByRole("heading", { name: "Hydrology" })).toBeTruthy();
+    expect(ui.getByRole("heading", { name: "Potential Water Accumulation" })).toBeTruthy();
     expect(ui.getByText(/Min: 100\.00 m/)).toBeTruthy();
     expect(ui.getByText(/Mean: 125\.00 m/)).toBeTruthy();
     expect(ui.getByText(/Median: 120\.00 m/)).toBeTruthy();
@@ -247,7 +247,7 @@ describe("analysis results charts", () => {
     expect(container.querySelector(".terrain-class-legend")?.textContent).toContain("0-2°");
     expect(ui.getByText(/High \/ very high: 7\.00 TWI/)).toBeTruthy();
     expect(ui.getByRole("link", { name: "Google GEM-15 v1 Digital Terrain Model" })).toBeTruthy();
-    expect(ui.getByText("Methodology")).toBeTruthy();
+    expect(ui.getByText("Source")).toBeTruthy();
     expect(ui.queryByRole("button", { name: /Export Terrain|Download Terrain ZIP/ })).toBeNull();
     fireEvent.click(ui.getByRole("button", { name: "Apply fixed-MAD classification" }));
     await waitFor(() => expect(onThresholdsChanged).toHaveBeenCalledOnce());

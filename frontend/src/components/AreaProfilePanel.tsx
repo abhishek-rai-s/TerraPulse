@@ -322,7 +322,7 @@ function ClassHoverDetails({ result, hover, id }: { result: any; hover: ClassHov
   </div>, document.body);
 }
 
-function AreaProfileSankey({ result, selectedClass, onSelectClass, onHover, tooltipId, hovered, active }: {
+export function AreaProfileSankey({ result, selectedClass, onSelectClass, onHover, tooltipId, hovered, active }: {
   result: any;
   selectedClass: number | null;
   onSelectClass: (code: number | null) => void;

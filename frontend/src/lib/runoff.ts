@@ -1,4 +1,5 @@
 import type { RunoffNetwork } from "../components/MapView";
+import { chartDecimalPlaces, chartNumber, formatMeasurement } from "./format";
 
 export const RUNOFF_LOW_COLOR = "#62b9d1";
 export const RUNOFF_HIGH_COLOR = "#084081";
@@ -15,6 +16,15 @@ export function runoffAreaRange(network: RunoffNetwork) {
     }
   }
   return Number.isFinite(min) ? { min, max } : null;
+}
+
+export function runoffRangeLabels(range: { min: number; max: number }) {
+  const limits = [range.min, range.max];
+  let labels = limits.map(value => value !== 0 && Math.abs(value) < 0.01
+    ? formatMeasurement(value) : String(Number(value.toPrecision(4))));
+  if (range.min !== range.max && labels[0] === labels[1])
+    labels = limits.map(value => chartNumber(value, chartDecimalPlaces(limits)));
+  return labels;
 }
 
 export function runoffAreaColor(area: unknown, range: { min: number; max: number } | null) {

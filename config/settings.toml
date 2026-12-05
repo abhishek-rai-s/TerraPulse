@@ -106,7 +106,7 @@ name = "Light"
 #url ="https://basemaps.arcgis.com/arcgis/rest/services/World_Basemap_v2/VectorTileServer/title/{z}/{y}/{x}.png"
 url = "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}"
 subdomains = "abcd"
-max_zoom = 19
+max_zoom = 16
 attribution = "Esri, HERE, Garmin, &copy; OpenStreetMap contributors, and the GIS user community"
 
 [[basemaps]]

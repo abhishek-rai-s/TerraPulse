@@ -89,6 +89,10 @@ UPDATE processing_jobs SET stage='export' WHERE kind='export';
 """,
 """
 ALTER TABLE analysis_batches ADD COLUMN selected_analyses TEXT NOT NULL DEFAULT '["area_profile","terrain","vegetation","water","groundwater"]';
+UPDATE processing_jobs SET stage=(SELECT product FROM analyses WHERE analyses.id=processing_jobs.id)
+  WHERE kind='analysis' AND stage IS NULL;
+UPDATE processing_jobs SET stage='runoff' WHERE kind='runoff' AND stage IS NULL;
+UPDATE processing_jobs SET stage='export' WHERE kind='export' AND stage IS NULL;
 """,
 ]
 

@@ -9,7 +9,10 @@ from typing import Iterator
 from shapely import wkb
 from shapely.errors import GEOSException
 from shapely.geometry import shape, mapping
+from shapely.geometry import box
+from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
+from pyproj import Geod
 
 
 _INDIA_GEOMETRY_CACHE = {}
@@ -64,6 +67,120 @@ def intersecting_admin_names(data_dir: Path, geometry):
             names[level] = []
             warnings.append(f"{level.title()} boundaries unavailable: {exc}")
     return names, warnings
+
+
+def _largest_intersecting_village(items, geometry, geod):
+    def area(overlap):
+        if overlap.geom_type == "Polygon":
+            return abs(geod.geometry_area_perimeter(orient(overlap, sign=1.0))[0])
+        if hasattr(overlap, "geoms"):
+            return sum(area(part) for part in overlap.geoms)
+        return 0.0
+
+    candidates = []
+    for name, village in items:
+        if name is None or not str(name).strip():
+            continue
+        overlap_area = area(village.intersection(geometry))
+        if overlap_area > 0:
+            candidates.append((overlap_area, str(name).strip()))
+    return min(candidates, key=lambda item: (-item[0], item[1].casefold(), item[1]))[1] if candidates else None
+
+
+def _query_admin_boundaries(data_dir, level, bounds, clip=None, clip_output=True):
+    layers = {level: (filename, table, column) for level, filename, table, column in _LOCATION_LAYERS}
+    filename, table, column = layers[level]
+    path = Path(data_dir) / "Shapefiles" / filename
+    if not path.is_file():
+        raise FileNotFoundError(f"{filename} is missing")
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as connection:
+        metadata = connection.execute(
+            "SELECT column_name, srs_id FROM gpkg_geometry_columns WHERE table_name = ?", (table,)
+        ).fetchone()
+        if metadata != ("geom", 4326):
+            raise ValueError(f"{filename} must contain {table}.geom in EPSG:4326")
+        w, s, e, n = bounds
+        sql = (f'SELECT f."{column}", f."geom" FROM "{table}" f '
+               f'JOIN "rtree_{table}_geom" r ON r.id = f.fid '
+               "WHERE r.minx <= ? AND r.maxx >= ? AND r.miny <= ? AND r.maxy >= ?")
+        result = []
+        for name, blob in connection.execute(sql, (e, w, n, s)):
+            geom = _read_geometry(blob)
+            if clip is not None:
+                if not geom.intersects(clip):
+                    continue
+                if clip_output:
+                    geom = geom.intersection(clip)
+                    if geom.is_empty or geom.area == 0:
+                        continue
+            result.append((name, geom))
+        return result
+
+
+def report_site_name(data_dir: Path, geometry):
+    """Query only AOI candidate villages, without generating map or locator geometry."""
+    try:
+        items = _query_admin_boundaries(data_dir, "village", geometry.bounds)
+        name = _largest_intersecting_village(items, geometry, Geod(ellps="WGS84"))
+        return {"largest_intersecting_village": name, "warnings": []}
+    except (OSError, sqlite3.Error, ValueError, TypeError, GEOSException) as exc:
+        return {"largest_intersecting_village": None, "warnings": [f"Village boundaries unavailable: {exc}"]}
+
+
+def report_map_context(data_dir: Path, geometry):
+    """Return a 500-metre-padded frame and geographically selected locator outlines."""
+    west, south, east, north = geometry.bounds
+    geod = Geod(ellps="WGS84")
+    edge_lat = max((south, north), key=abs)
+    padded = [
+        geod.fwd(west, edge_lat, 270, 500)[0],
+        geod.fwd(west, south, 180, 500)[1],
+        geod.fwd(east, edge_lat, 90, 500)[0],
+        geod.fwd(east, north, 0, 500)[1],
+    ]
+    frame = box(*padded)
+    warnings = []
+
+    def features(items, tolerance):
+        return [{"type": "Feature", "properties": {
+            "name": str(name or ""), "selected": geom.intersects(geometry),
+        }, "geometry": mapping(geom.simplify(tolerance, preserve_topology=True))}
+            for name, geom in items]
+
+    outlines = {}
+    largest_village = None
+    for level in ("state", "district", "subdistrict", "village"):
+        try:
+            items = _query_admin_boundaries(data_dir, level, padded, frame, clip_output=False)
+            outlines[level] = features(items, 0.00002)
+            if level == "village":
+                try:
+                    largest_village = _largest_intersecting_village(items, geometry, geod)
+                except (ValueError, TypeError, GEOSException) as exc:
+                    warnings.append(f"Village overlap area unavailable: {exc}")
+        except (OSError, sqlite3.Error, ValueError, TypeError, GEOSException) as exc:
+            outlines[level] = []
+            warnings.append(f"{level.title()} boundaries unavailable: {exc}")
+
+    insets = {}
+    parent = None
+    for level in ("state", "district", "subdistrict"):
+        try:
+            if level != "state" and parent is None:
+                raise ValueError("parent boundaries unavailable")
+            bounds = (-180, -90, 180, 90) if parent is None else parent.bounds
+            items = _query_admin_boundaries(data_dir, level, bounds, parent)
+            selected = [geom for _, geom in items if geom.intersects(geometry)]
+            insets[level] = features(items, 0.005 if level == "state" else 0.0005)
+            parent = unary_union(selected) if selected else None
+            if parent is None:
+                warnings.append(f"No {level} boundary intersects the AOI.")
+        except (OSError, sqlite3.Error, ValueError, TypeError, GEOSException) as exc:
+            insets[level] = []
+            parent = None
+            warnings.append(f"{level.title()} locator unavailable: {exc}")
+    return {"bounds": padded, "outlines": outlines, "insets": insets, "warnings": warnings,
+            "largest_intersecting_village": largest_village}
 
 
 def load_india_geometry(boundary_path: Path):

@@ -6,6 +6,9 @@ import { chartXAxisLabel, chartYAxisLabel } from "../lib/format";
 import ExpandableChart from "./ExpandableChart";
 import ChartTooltip from "./ChartTooltip";
 import type { GroundwaterStationPoint } from "./MapView";
+import { SEASON_PALETTES, groundwaterStationColor } from "../lib/report-palette";
+import { groundwaterAxis } from "../lib/groundwater-axis";
+export { dataExtent, groundwaterAxis } from "../lib/groundwater-axis";
 
 type Row = { month: string; groundwater_elevation_idw: number | null; stations_used: number; selection_radius_km: number | null; confidence: string };
 type Station = { station_id: string; station_code: string; station_name: string; agency: string; latitude: number; longitude: number; month: string; groundwater_elevation_m: number | null; dem_elevation_m: number | null; dem_vertical_datum: string | null; conversion_status: string; valid_observation_count: number; confidence: string; distance_km: number };
@@ -16,31 +19,11 @@ export type GroundwaterRefreshResponse = { result: Result; observations_updated:
 export type GroundwaterProgress = { done: number; total: number; pages: number };
 export type GroundwaterRefresh = { status: "loading"; progress?: GroundwaterProgress } | { status: "success"; response: GroundwaterRefreshResponse } | { status: "error"; error: string };
 const seasons = [{name:"WN", months:[1,2]}, {name:"SM", months:[3,4,5]}, {name:"MO", months:[6,7,8,9]}, {name:"PM", months:[10,11,12]}];
-const SEASON_COLORS: Record<string, string> = { WN: "#245c45", SM: "#27a69a", MO: "#6f9f72", PM: "#9a725b" };
+const SEASON_COLORS: Record<string, string> = SEASON_PALETTES.groundwater;
 const AOI_LINE_COLOR = "#000000";
 const AOI_LINE_OPACITY = 0.25;
 const AOI_LINE_WIDTH = 5;
-const stationColor = (index: number) => `hsl(${(index * 67) % 360} 42% 52%)`;
 const fmt = (n: number | null | undefined) => n == null || !Number.isFinite(n) ? "Insufficient Data" : `${n.toFixed(2)} m AMSL`;
-export const dataExtent = (values: (number | null | undefined)[]) => {
-  const valid = values.filter((value): value is number => value != null && Number.isFinite(value));
-  if (!valid.length) return [0, 1] as [number, number];
-  const min = Math.min(...valid), max = Math.max(...valid);
-  const pad = min === max ? Math.max(Math.abs(min) * 0.02, 0.1) : Math.max((max - min) * 0.1, 0.01);
-  return [min < 0 ? min - pad : Math.max(0, min - pad), Math.max(0.1, max + pad)] as [number, number];
-};
-
-export function groundwaterAxis(values: (number | null | undefined)[]) {
-  const valid = values.filter((value): value is number => value != null && Number.isFinite(value));
-  const [low, high] = dataExtent(valid);
-  const broken = valid.length > 0 && low > high * 0.25;
-  const encode = (value: number) => !broken ? value : value < low ? value / low * 0.2 : 0.2 + 0.8 * (value - low) / (high - low);
-  const decode = (value: number) => !broken ? value : value < 0.2 ? value * low / 0.2 : low + (value - 0.2) * (high - low) / 0.8;
-  const floor = Math.min(0, low);
-  return { broken, encode, decode, domain: [broken ? 0 : floor, broken ? 1 : high] as [number, number],
-    ticks: broken ? [0, 0.1, 0.2, 0.4, 0.6, 0.8, 1] : Array.from({ length: 5 }, (_, index) => floor + (high - floor) * index / 4) };
-}
-
 export default function GroundwaterPanel({ geometry, refresh, onMapDataChange }: { geometry: any; startYear: number | ""; endYear: number | ""; refresh?: GroundwaterRefresh | null; onMapDataChange?: (value: GroundwaterMapData | null) => void }) {
   const [result, setResult] = useState<Result | null>(null);
   const requestId = useRef(0);
@@ -107,7 +90,7 @@ export default function GroundwaterPanel({ geometry, refresh, onMapDataChange }:
     return [...grouped.entries()].map(([station_id, records], index) => {
       const first = records[0];
       const recordYears = records.map(row => Number(row.month.slice(0,4)));
-      return { station_id, station_code: first.station_code, color: stationColor(index), station_name: first.station_name || first.station_code, agency: first.agency, latitude: first.latitude, longitude: first.longitude, distance_km: first.distance_km,
+      return { station_id, station_code: first.station_code, color: groundwaterStationColor(index), station_name: first.station_name || first.station_code, agency: first.agency, latitude: first.latitude, longitude: first.longitude, distance_km: first.distance_km,
         first_year: Math.min(...recordYears), last_year: Math.max(...recordYears), monthly_records: records.length };
     }).sort((a,b) => a.station_name.localeCompare(b.station_name));
   }, [stationRows]);
@@ -164,10 +147,10 @@ export default function GroundwaterPanel({ geometry, refresh, onMapDataChange }:
             <YAxis width={85} domain={axis.domain} ticks={axis.ticks} interval={0} allowDataOverflow tick={tick} label={chartYAxisLabel("Groundwater elevation (m AMSL)")}/>
             <ChartTooltip formatter={value => fmt(typeof value === "number" ? axis.decode(value) : null)}/>
             <Line dataKey="AOI IDW average" isAnimationActive={false} hide={hiddenLines.has("AOI IDW average")} stroke={AOI_LINE_COLOR} strokeOpacity={AOI_LINE_OPACITY} strokeWidth={AOI_LINE_WIDTH} dot={false} connectNulls={false}/>
-            {stationIds.map((id,index) => { const station=stationRows.find(row => row.station_id===id)!; return <Line key={id} dataKey={`station:${id}`} isAnimationActive={false} hide={hiddenLines.has(`station:${id}`)} name={`${station.station_code} (${station.agency})`} stroke={stationColor(index)} strokeWidth={1} dot={false} connectNulls={false}/>; })}
+            {stationIds.map((id,index) => { const station=stationRows.find(row => row.station_id===id)!; return <Line key={id} dataKey={`station:${id}`} isAnimationActive={false} hide={hiddenLines.has(`station:${id}`)} name={station.station_name || station.station_code} stroke={groundwaterStationColor(index)} strokeWidth={1} dot={false} connectNulls={false}/>; })}
           </LineChart>
         </ResponsiveContainer></div>
-        <div className="groundwater-chart-legend"><button type="button" aria-pressed={!hiddenLines.has("AOI IDW average")} onClick={() => toggleLine("AOI IDW average")}><i style={{background:AOI_LINE_COLOR, opacity:AOI_LINE_OPACITY, height:AOI_LINE_WIDTH}}/>AOI IDW average</button>{stationIds.map((id,index) => { const station=stationRows.find(row => row.station_id===id)!; const key = `station:${id}`; return <button type="button" key={id} aria-pressed={!hiddenLines.has(key)} onClick={() => toggleLine(key)}><i style={{background:stationColor(index)}}/>{station.station_code} ({station.agency})</button>; })}</div>
+        <div className="groundwater-chart-legend"><button type="button" aria-pressed={!hiddenLines.has("AOI IDW average")} onClick={() => toggleLine("AOI IDW average")}><i style={{background:AOI_LINE_COLOR, opacity:AOI_LINE_OPACITY, height:AOI_LINE_WIDTH}}/>AOI IDW average</button>{stationIds.map((id,index) => { const station=stationRows.find(row => row.station_id===id)!; const key = `station:${id}`; return <button type="button" key={id} aria-pressed={!hiddenLines.has(key)} onClick={() => toggleLine(key)}><i style={{background:groundwaterStationColor(index)}}/>{station.station_name || station.station_code}</button>; })}</div>
         {axis.broken && <p className="muted">An axis break compresses the unused lower elevation range.</p>}
       </ExpandableChart>
       <div className="chartbox"><h4>Groundwater Stations</h4><div className="groundwater-stations">

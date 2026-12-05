@@ -15,6 +15,7 @@ India-wide vegetation monitoring from Sentinel-2 imagery. AOIs are processed on 
 * **Incremental spatial cache.** Analysis requests inspect coverage per 1 km cell and completed month. The worker fetches only missing pixel coverage, then retains compatible cell-month Zarr products for later AOIs. The app never bootstraps the India raster as one dataset.
   For both vegetation and water, cached `no_imagery` months are rechecked only if they fall within the three most recent completed calendar months; older `no_imagery` results remain cached.
 * **Classification is applied at query time**, from stored per-month max/min NDVI and observation counts. Changing a threshold in `config\settings.toml` takes effect immediately, with no re-download.
+* **Map period controls.** Once map results are available, use the history-clock **Timelapse / Compare** icon at the bottom left of the map canvas to slide the controls in or out beside the button on the same row. Closing pauses playback and retains the selected periods and comparison mode.
 
 ## Quick start (Windows PowerShell, from this folder)
 
@@ -55,7 +56,29 @@ Every fixed variable lives there, with comments: CRS (`EPSG:7755`), 10 m pixel s
 3. **Run analysis**, then browse the map layers (vegetation, max NDVI, season, year) with period stepper, opacity and legend; read monthly/seasonal/annual charts and four KPIs. The **Administrative Boundaries** checkbox overlays interactive state, district, sub-district, and village boundaries from a versioned PMTiles archive (build it with `.\scripts\update-boundary-tiles.ps1 all`). Basemaps: Light (CARTO, default), OpenStreetMap, Satellite (Esri).
 4. **Download all (ZIP)**: CSVs, `metadata.json` (all settings, thresholds, per-month status and scene IDs, definitions), `aoi.geojson`, and GeoTIFFs (annual, seasonal, monthly classes) in EPSG:7755. The screen shows only what a user needs; the detail is in `metadata.json`.
 
-The Analysis results panel includes **Vegetation**, a **Summary report (WIP)**, and **Climatology**. Climatology inherits the same AOI and global year range, with Rainfall, Temperature and Soil Moisture views. Values are weather-model/reanalysis estimates, not physical rain-gauge measurements.
+The Analysis results panel includes **Vegetation**, the chapter-based **Summary report**, and **Climatology**. Climatology inherits the same AOI and global year range, with Rainfall, Temperature and Soil Moisture views. Values are weather-model/reanalysis estimates, not physical rain-gauge measurements.
+
+The Summary report presents saved outputs in seven chapters: Area Profile; Terrain and Hydrological Assessment; Climate; Soil Moisture; Vegetation; Surface Water; and Groundwater. Choose **Full report** and enter a required site name to identify the area in the report and its PDF; cancel to return without opening it. The name is part of the report link, not saved to the analysis. It uses concise summaries and charts rather than large collapsible data tables. Main report maps are square PNG images composed from the configured satellite basemap and saved layers, fitted to the AOI with a 500 m margin and additional space as needed to preserve geographic proportions; the groundwater map expands to include all regional stations. The overview includes local administrative outlines and state, district and subdistrict locator images. Map imagery requires access to the configured tile provider; missing layers and boundaries are identified in the report. See [the report source inventory](docs/summary-report-inventory.md). Choose **Download PDF** to create an A4 publication PDF or **Print report** for the browser fallback. PDF export uses Playwright Chromium. After installing backend requirements, install its browser once:
+
+```powershell
+$env:PLAYWRIGHT_BROWSERS_PATH = (Join-Path (Resolve-Path .venv).Path 'playwright-browsers')
+.venv\Scripts\python.exe -m playwright install chromium
+```
+
+The **Full report** site-name dialog is a floating window styled like **Download**. Enter a name and choose **Open report**, or dismiss it with **Cancel**, the close button, Escape, or a click outside the window.
+
+Report maps sit to the right of their explanatory paragraphs; charts and tables occupy centered rows. Narrative paragraphs, prose lists and definitions use the shared `.report-runner-text` class. This layout also applies to PDF/print, while narrow screens stack paragraphs above maps.
+
+When `PLAYWRIGHT_BROWSERS_PATH` is unset, PDF export also checks for the matching Chromium version under `.venv\playwright-browsers`. If the browser is installed elsewhere, set `PLAYWRIGHT_BROWSERS_PATH` in the same PowerShell session before starting the backend (for example, before `.\scripts\start-backend.ps1`). An explicitly configured path takes precedence.
+
+In development, keep the Vite frontend running at `http://127.0.0.1:5173` while exporting. If it uses another URL, set `TERRAPULSE_PRINT_FRONTEND_URL`. Production export uses the frontend served by FastAPI. The PDF includes a linked contents page with page numbers extracted from the rendered document. When opened from the analysis panel, the report uses its chart width to preserve the panel chart proportions in both the web view and PDF; direct report links use a 600-pixel reference width.
+
+#### Extending the report
+
+- The report object is assembled in `backend/terrapulse/report.py`; it reads saved module results and carries each metric's source, method, period and coverage. Add a derived metric there only when its source fields and calculation can be traced.
+- Add or reorder chapters in `frontend/src/components/SummaryReport.tsx` and the `CHAPTERS` list. The same component feeds both the web view and `/report/print`.
+- Add a data-quality flag in `build_report` using available result metadata. Keep thresholds provisional/configurable until the Logic and Data-Flag Specification is reconciled; keep findings empty when required evidence is insufficient.
+- When report JSON or web layout changes, bump `REPORT_SCHEMA_VERSION` or `REPORT_TEMPLATE_VERSION` in `report.py`. When print layout changes, bump `PDF_TEMPLATE_VERSION`; the next PDF request then uses a new cache key.
 
 The Site Profile integrates local WRIS-derived soil texture and aquifer GeoPackages. Soil Texture and Aquifer Profile sub-panels report AOI percentages, expand source descriptions and interpretations, and expose principal/major aquifer map views. See [Soil texture and aquifer classification](docs/soil_aquifer_classification.md) for source fields, CRS, hierarchy and limitations.
 
