@@ -6,7 +6,7 @@ import {
 import Tooltip from "./ChartTooltip";
 import type { BarShapeProps } from "recharts";
 import { post } from "../api";
-import { chartDecimalPlaces, chartNumber, chartTickNumber, chartXAxisLabel, chartYAxisLabel, fmtKm2, formatMeasurement } from "../lib/format";
+import { chartDecimalPlaces, niceAxisProps, chartNumber, chartTickNumber, chartXAxisLabel, chartYAxisLabel, fmtKm2, formatMeasurement } from "../lib/format";
 import { RUNOFF_HIGH_COLOR, RUNOFF_LOW_COLOR, runoffAreaColor } from "../lib/runoff";
 import ExpandableChart from "./ExpandableChart";
 import type { RunoffNetwork } from "./MapView";
@@ -222,7 +222,7 @@ export function Histogram({
             tickFormatter={value => chartTickNumber(Number(value), chartDecimalPlaces(data.flatMap(bin => [Number(bin.start), Number(bin.end)])))}
             tick={{ fontSize: 10, fill: "#69756f" }} />
           <YAxis tick={{ fontSize: 10, fill: "#69756f" }} width={85} label={chartYAxisLabel("AOI area (km²)")}
-            tickFormatter={value => chartTickNumber(Number(value))} />
+            {...niceAxisProps(data.map(bin => Number(bin.area_km2)))} />
           <Tooltip shared={false} content={({ active, payload }) => {
             if (!active || !payload?.length) return null;
             const bin = payload[0].payload;
@@ -506,10 +506,7 @@ export default function TerrainResults({
               <XAxis xAxisId="class" dataKey="class" height={45} label={chartXAxisLabel(`Slope class (${percentSlopeClasses ? "%" : "°"})`)} tick={{ fontSize: 10, fill: "#69756f" }} />
               <XAxis xAxisId="position" dataKey="position" type="number" scale="linear" domain={[0, slopes.length]} allowDataOverflow hide />
               <YAxis tick={{ fontSize: 10, fill: "#69756f" }} width={85} label={chartYAxisLabel("AOI area (km²)")}
-                domain={[0, slopeMaxArea || 1]} ticks={slopeMaxArea > 0
-                  ? Array.from({ length: 5 }, (_, index) => slopeMaxArea * index / 4) : [0]}
-                tickFormatter={value => chartNumber(Number(value), chartDecimalPlaces(
-                  Array.from({ length: 5 }, (_, index) => slopeMaxArea * index / 4)))} />
+                {...niceAxisProps(slopes.map((item: any) => Number(item.area_km2)))} />
               <Tooltip shared={false} content={({ active, payload }) => {
                 if (!active || !payload?.length) return null;
                 const item = payload[0].payload;

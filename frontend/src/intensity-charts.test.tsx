@@ -96,12 +96,13 @@ describe("annual intensity chart scales", () => {
       expect(chart.textContent).toMatch(/Year-Season|Year|Year-Month/);
       expect(chart.textContent).toMatch(/(?:Vegetation area|Area) \(km²\)/);
     }
-    expect(yTicks("Annual | vegetation Intensity Area (km²)")).toEqual(["0.00", "3.09", "6.17", "9.26", "12.35"]);
+    expect(yTicks("Annual | vegetation Intensity Area (km²)")).toEqual(["0", "2", "4", "6", "8", "10", "12"]);
     const vegetationChart = screen.getByRole("heading", { name: "Annual | vegetation Intensity Area (km²)" }).closest(".chartbox")!;
     const labels = vegetationChart.querySelectorAll(".recharts-yAxis-tick-labels .recharts-cartesian-axis-tick-value");
     const axisLine = vegetationChart.querySelector(".recharts-yAxis .recharts-cartesian-axis-line")!;
     expect(labels[0].getAttribute("y")).toBe(axisLine.getAttribute("y2"));
-    expect(labels[labels.length - 1].getAttribute("y")).toBe(axisLine.getAttribute("y1"));
+    // axis stays fixed to the 12.35 km² AOI; round gridlines sit inside it
+    expect(Number(labels[labels.length - 1].getAttribute("y"))).toBeGreaterThan(Number(axisLine.getAttribute("y1")));
     fireEvent.click(screen.getByRole("tab", { name: "Surface Water" }));
     expect(screen.getAllByRole("button", { name: /^Maximize/ })).toHaveLength(3);
     for (const chart of view.container.querySelectorAll(".chartbox")) {
@@ -109,7 +110,7 @@ describe("annual intensity chart scales", () => {
       expect(chart.textContent).toMatch(/(?:Water area|Area) \(km²\)/);
     }
     expect(screen.getByRole("tab", { name: "Surface Water" }).className).toBe("selected");
-    expect(yTicks("Annual | Surface Water Intensity Area (km²)")).toEqual(["0.00", "2.00", "4.00", "6.00", "8.00"]);
+    expect(yTicks("Annual | Surface Water Intensity Area (km²)")).toEqual(["0", "2", "4", "6", "8"]);
     const waterChart = screen.getByRole("heading", { name: "Annual | Surface Water Intensity Area (km²)" }).closest(".chartbox")!;
     const waterLabels = waterChart.querySelectorAll(".recharts-yAxis-tick-labels .recharts-cartesian-axis-tick-value");
     const waterAxisLine = waterChart.querySelector(".recharts-yAxis .recharts-cartesian-axis-line")!;
@@ -117,7 +118,7 @@ describe("annual intensity chart scales", () => {
     expect(waterLabels[waterLabels.length - 1].getAttribute("y")).toBe(waterAxisLine.getAttribute("y1"));
 
     view.rerender(<ResultsPanel a={vegetation} waterAnalysis={{ result: { ...water.result, aoi: { area_km2: 16 } } }} />);
-    expect(yTicks("Annual | Surface Water Intensity Area (km²)")).toEqual(["0.00", "4.00", "8.00", "12.00", "16.00"]);
+    expect(yTicks("Annual | Surface Water Intensity Area (km²)")).toEqual(["0", "2", "4", "6", "8", "10", "12", "14", "16"]);
     expect(within(view.container).getByRole("heading", { name: "Monthly | Surface Water Area (km²)" })).toBeTruthy();
   });
 
@@ -450,9 +451,7 @@ describe("annual intensity chart scales", () => {
       const section = within(view.container).getByRole("heading", { name: "Slope" }).closest("section")!;
       const ticks = [...section.querySelectorAll(".recharts-yAxis-tick-labels .recharts-cartesian-axis-tick-value")]
         .map(tick => tick.textContent);
-      expect(ticks).toHaveLength(5);
-      expect(new Set(ticks).size).toBe(5);
-      expect(Number(ticks[4])).toBeCloseTo(0.00045, 8);
+      expect(ticks).toEqual(["0", "0.0001", "0.0002", "0.0003", "0.0004", "0.0005"]);
       const bars = section.querySelectorAll(".recharts-bar-rectangle path");
       expect(section.querySelector('[aria-label="Slope classes"]')?.textContent)
         .toBe("0-2° · 25.00%2-5° · 50.00%No data · 25.00%");

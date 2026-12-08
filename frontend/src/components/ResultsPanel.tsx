@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { Bar, BarChart, Cell, CartesianGrid, ComposedChart, ResponsiveContainer, XAxis, YAxis } from "recharts";
+import { useEffect, useRef, useState, type CSSProperties, type ReactElement, type ReactNode } from "react";
+import { Bar, BarChart, Cell, CartesianGrid, ComposedChart, ReferenceArea, ResponsiveContainer, XAxis, YAxis } from "recharts";
+import { isUnobserved, unobservedWindows } from "../lib/monthly-observation";
 import Tooltip from "./ChartTooltip";
-import { chartNumber, chartTickNumber, chartXAxisLabel, chartYAxisLabel, fmtKm2, formatMeasurement, intensityAxisProps } from "../lib/format";
+import { axisTickNumber, chartNumber, niceAxisProps, chartXAxisLabel, chartYAxisLabel, fmtKm2, formatMeasurement, intensityAxisProps } from "../lib/format";
 import ClimatologyPanel from "./ClimatologyPanel";
 import TerrainResults from "./TerrainResults";
 import AreaProfilePanel from "./AreaProfilePanel";
@@ -37,11 +38,6 @@ export function formatTooltipValue(value: number | null | undefined) {
 export function monthlyCoverageStatus(observedPct: number | null | undefined) {
   if (observedPct == null || !Number.isFinite(observedPct) || observedPct <= 0) return VEGETATION_MONTHLY_COVERAGE.none;
   return observedPct >= 90 ? VEGETATION_MONTHLY_COVERAGE.high : VEGETATION_MONTHLY_COVERAGE.partial;
-}
-
-function waterCoverageStatus(observedPct: number | null | undefined) {
-  if (observedPct == null || !Number.isFinite(observedPct) || observedPct <= 0) return WATER_MONTHLY_COVERAGE.none;
-  return observedPct >= 90 ? WATER_MONTHLY_COVERAGE.high : WATER_MONTHLY_COVERAGE.partial;
 }
 
 function IntensityTooltip({ active, label, payload = [], categories }: AnnualTooltipProps & { categories: ReadonlyArray<{ key: string; label: string; color: string }> }) {
@@ -91,7 +87,7 @@ function MonthlyAreaTooltip({ active, label, payload = [], product }: ChartToolt
   const area = month[`${product}_km2`];
   return <TooltipBox>
     <b>{label ?? month.month}</b>
-    <div>{area == null ? reason : `${product === "water" ? "Water" : "Vegetation"} area: ${formatTooltipValue(area)} km²`}</div>
+    <div>{isUnobserved(month, `${product}_km2`) ? reason : `${product === "water" ? "Water" : "Vegetation"} area: ${formatTooltipValue(area)} km²`}</div>
     {month.moving_average != null && <div>3-month moving average: {formatTooltipValue(month.moving_average)} km²</div>}
     <div>Valid observation coverage: {month.observed_pct == null ? "Unavailable" : `${formatTooltipValue(month.observed_pct)}%`}</div>
   </TooltipBox>;
@@ -125,15 +121,72 @@ export function SeasonalWaterTooltip(props: ChartTooltipProps) {
   return <SeasonalAreaTooltip {...props} product="water" />;
 }
 
-function MissingDataBarShape(props: any) {
-  const { x, y, width, height, fill, payload, dataKey } = props;
-  const sourceKey = typeof dataKey === "string" && dataKey.startsWith("chart_") ? dataKey.slice(6) : dataKey;
-  const isMissing = payload?.[sourceKey] == null;
-  if (isMissing) return <g>
-    <circle cx={x + width / 2} cy={y} r="5" fill="#fff" stroke="#7b8780" strokeWidth="1.5" />
-    <path d={`M${x + width / 2 - 2.5},${y}h5 M${x + width / 2},${y - 2.5}v5`} stroke="#7b8780" strokeWidth="1" />
-  </g>;
-  return <rect x={x} y={y} width={width} height={Math.max(0, height)} fill={fill} />;
+type CoveragePalette = { high: { label: string; color: string }; partial: { label: string; color: string }; none: { label: string; color: string } };
+
+/** Monthly area bars drawn the same way as the report: runs of unobserved months are a shaded window with no bar,
+    an observed zero is a thin stub on the baseline, and the moving average skips unobserved months. */
+function MonthlyAreaChart({ rows, keyName, palette, yLabel, height, tooltip }: {
+  rows: MonthlyAreaRow[]; keyName: "vegetation_km2" | "water_km2"; palette: CoveragePalette;
+  yLabel: string; height: number; tooltip: ReactElement;
+}) {
+  const data = withThreeMonthAverage(
+    rows.map(row => {
+      const missing = isUnobserved(row, keyName);
+      return { ...row, no_observation: missing, chart_value: missing ? null : Number(row[keyName]) };
+    }),
+    row => row.chart_value,
+  );
+  const windows = unobservedWindows(data);
+  const barColor = (observedPct: number | null | undefined) =>
+    observedPct != null && Number.isFinite(observedPct) && observedPct >= 90 ? palette.high.color : palette.partial.color;
+  return <>
+    <div className="chart-expandable-plot" style={{ height }}><ResponsiveContainer><ComposedChart data={data} barCategoryGap="12%">{grid}
+      <XAxis dataKey="month" tick={{ fontSize: 10, fill: "#69756f" }} minTickGap={18} height={45} label={chartXAxisLabel("Year-Month")} />
+      <YAxis tick={tick} width={85} {...niceAxisProps(data.map(row => row.chart_value))} allowDataOverflow label={chartYAxisLabel(yLabel)} />
+      <Tooltip content={tooltip} />
+      {windows.map(([start, end]) => <ReferenceArea key={start} x1={start} x2={end} fill={palette.none.color} fillOpacity={0.45} stroke="none" ifOverflow="hidden" />)}
+      <Bar isAnimationActive={false} dataKey="chart_value" name={yLabel} maxBarSize={18} minPointSize={(value: any) => (value === 0 ? 3 : 0)}>
+        {data.map(row => <Cell key={row.month} fill={barColor(row.observed_pct)} />)}
+      </Bar>
+      <MovingAverageLine />
+    </ComposedChart></ResponsiveContainer></div>
+    <div className="monthly-area-legend">
+      <span><i style={{ background: palette.high.color }} />{palette.high.label}</span>
+      <span><i style={{ background: palette.partial.color }} />{palette.partial.label}</span>
+      <span><i className="is-window" style={{ background: palette.none.color }} />No valid observation (cloud, no imagery)</span>
+      <span><i className="is-zero-stub" style={{ background: palette.high.color }} />Observed, none detected (0)</span>
+    </div>
+    <MovingAverageLegend />
+  </>;
+}
+
+/** Seasonal bars drawn the same way as the report: bars keep season colours, unobserved seasons become a shaded
+    window with no bar and an observed zero is a thin stub on the baseline. */
+function SeasonalAreaChart({ rows, keyName, palette, noDataColor, yLabel, height, tooltip }: {
+  rows: Array<Record<string, any>>; keyName: "vegetation_km2" | "water_km2"; palette: Record<string, string>;
+  noDataColor: string; yLabel: string; height: number; tooltip: ReactElement;
+}) {
+  const data: Array<Record<string, any>> = rows.map(row => {
+    const missing = isUnobserved(row, keyName);
+    return { ...row, label: `${row.year} ${row.season}`, no_observation: missing, chart_value: missing ? null : Number(row[keyName]) };
+  });
+  const windows = unobservedWindows(data, "label");
+  return <>
+    <div className="chart-expandable-plot" style={{ height }}><ResponsiveContainer><ComposedChart data={data} barCategoryGap="12%">{grid}
+      <XAxis dataKey="label" tick={tick} minTickGap={18} height={45} label={chartXAxisLabel("Year-Season")} />
+      <YAxis tick={tick} width={85} {...niceAxisProps(data.map(row => row.chart_value))} allowDataOverflow label={chartYAxisLabel(yLabel)} />
+      <Tooltip content={tooltip} />
+      {windows.map(([start, end]) => <ReferenceArea key={start} x1={start} x2={end} fill={noDataColor} fillOpacity={0.45} stroke="none" ifOverflow="hidden" />)}
+      <Bar isAnimationActive={false} dataKey="chart_value" name={yLabel} maxBarSize={22} minPointSize={(value: any) => (value === 0 ? 3 : 0)}>
+        {data.map((row, index) => <Cell key={`${row.label}-${index}`} fill={palette[row.season]} />)}
+      </Bar>
+    </ComposedChart></ResponsiveContainer></div>
+    <div className="monthly-area-legend">
+      {Object.entries(palette).map(([season, color]) => <span key={season}><i style={{ background: color }} />{season}</span>)}
+      <span><i className="is-window" style={{ background: noDataColor }} />No valid observation (cloud, no imagery)</span>
+      <span><i className="is-zero-stub" style={{ background: "#69756f" }} />Observed, none detected (0)</span>
+    </div>
+  </>;
 }
 
 const fmtPct = (v: number, total: number) => total > 0 ? ` (${formatMeasurement(v / total * 100, 1)}%)` : "";
@@ -178,26 +231,17 @@ function coverageKpis(result: any, key: "vegetation_km2" | "water_km2", noun: st
 
 function WaterResults({ result }: { result: any }) {
   const rows: MonthlyAreaRow[] = result.monthly ?? [];
-  const monthly = withThreeMonthAverage(rows.map(row => ({ ...row, chart_water_km2: row.water_km2 ?? 0 })), row => row.water_km2);
-  const seasonal = (result.seasonal ?? []).map((row: any) => ({
-    ...row, label: `${row.year} ${row.season}`, chart_water_km2: row.water_km2 ?? 0,
-  }));
   const annual = result.annual ?? [];
   return <div className="water-results">
     {coverageKpis(result, "water_km2", "water")}
     <ExpandableChart className="chartbox" title="Seasonal | Surface Water Area (km²)"><h4>Seasonal | Surface Water Area (km²)</h4>
-      <div className="chart-expandable-plot" style={{ height: 210 }}><ResponsiveContainer><BarChart data={seasonal}>{grid}
-        <XAxis dataKey="label" tick={tick} minTickGap={18} height={45} label={chartXAxisLabel("Year-Season")} /><YAxis tick={tick} width={85} tickFormatter={value => chartTickNumber(Number(value))} label={chartYAxisLabel("Water area (km²)")} /><Tooltip content={<SeasonalWaterTooltip />} />
-        <Bar dataKey="chart_water_km2" name="Water km²" shape={<MissingDataBarShape />}>
-          {seasonal.map((row: any, index: number) => <Cell key={`${row.label}-${index}`} fill={WATER_SEASON_COL[row.season]} />)}
-        </Bar>
-      </BarChart></ResponsiveContainer></div>
+      <SeasonalAreaChart rows={result.seasonal ?? []} keyName="water_km2" palette={WATER_SEASON_COL} noDataColor={WATER_MONTHLY_COVERAGE.none.color} yLabel="Water area (km²)" height={210} tooltip={<SeasonalWaterTooltip />} />
       <div className="muted" style={{ fontSize: 11 }}>Seasonal Definitions: Winter (WN: Jan–Feb), Summer (SM: Mar–May), Monsoon (MO: Jun–Sep), and Post-Monsoon (PM: Oct–Dec).</div>
     </ExpandableChart>
     <ExpandableChart className="chartbox" title="Annual | Surface Water Intensity Area (km²)"><h4>Annual | Surface Water Intensity Area (km²)</h4>
       <div className="chart-expandable-plot" style={{ height: 230 }}><ResponsiveContainer><BarChart data={annual}>{grid}
-        <XAxis dataKey="year" tick={tick} height={45} label={chartXAxisLabel("Year")} /><YAxis tick={tick} width={85} tickFormatter={value => chartNumber(Number(value))} label={chartYAxisLabel("Area (km²)")} {...intensityAxisProps(result.aoi?.area_km2)} /><Tooltip content={<AnnualWaterTooltip />} />
-        {WATER_INTENSITY.map(item => <Bar key={item.key} dataKey={item.key} name={item.label} fill={item.color} stackId="intensity" />)}
+        <XAxis dataKey="year" tick={tick} height={45} label={chartXAxisLabel("Year")} /><YAxis tick={tick} width={85} tickFormatter={value => axisTickNumber(Number(value))} label={chartYAxisLabel("Area (km²)")} {...intensityAxisProps(result.aoi?.area_km2)} /><Tooltip content={<AnnualWaterTooltip />} />
+        {WATER_INTENSITY.map(item => <Bar isAnimationActive={false} key={item.key} dataKey={item.key} name={item.label} fill={item.color} stackId="intensity" />)}
       </BarChart></ResponsiveContainer></div>
       <div className="annual-legend" aria-label="Annual water intensity legend"  style ={{ display: "flex", justifyContent: "center", gap: 10, flexWrap: "wrap", fontSize: 11, marginBottom: 4}}>
         {WATER_INTENSITY.map(item => <span key={item.key}><i style={{ background: item.color }} />{item.label}</span>)}
@@ -205,17 +249,7 @@ function WaterResults({ result }: { result: any }) {
       <div className="muted" style={{ fontSize: 11 }}>Bars show the full analysed area in km².</div>
     </ExpandableChart>
     <ExpandableChart className="chartbox" title="Monthly | Surface Water Area (km²)"><h4>Monthly | Surface Water Area (km²)</h4>
-      <div className="chart-expandable-plot" style={{ height: 210 }}><ResponsiveContainer><ComposedChart data={monthly}>{grid}
-        <XAxis dataKey="month" tick={{ fontSize: 10, fill: "#69756f" }} minTickGap={18} height={45} label={chartXAxisLabel("Year-Month")} />
-        <YAxis tick={tick} width={85} tickFormatter={value => chartTickNumber(Number(value))} label={chartYAxisLabel("Water area (km²)")} /><Tooltip content={<MonthlyWaterTooltip />} />
-        <Bar dataKey="chart_water_km2" name="Water km²" shape={<MissingDataBarShape />}>
-          {monthly.map(row => <Cell key={row.month} fill={waterCoverageStatus(row.observed_pct).color} />)}
-        </Bar>
-        <MovingAverageLine />
-      </ComposedChart></ResponsiveContainer></div>
-      <div className="muted water-chart-legend">{Object.values(WATER_MONTHLY_COVERAGE).map(item =>
-        <span key={item.label}><i style={{ background: item.color }} />{item.label}</span>)}</div>
-      <MovingAverageLegend />
+      <MonthlyAreaChart rows={rows} keyName="water_km2" palette={WATER_MONTHLY_COVERAGE} yLabel="Water area (km²)" height={210} tooltip={<MonthlyWaterTooltip />} />
     </ExpandableChart>
     <div className="climate-method"><b>Source</b><p>Monthly water Mask is calculated based on water probability and observation frequency from <a href="https://developers.google.com/earth-engine/datasets/catalog/GOOGLE_DYNAMICWORLD_V1" target="_blank" rel="noopener noreferrer">Google Dynamic World V1</a>. This is a rule-based vegetation indicator, not a validated land-cover map.</p></div>
   </div>;
@@ -271,9 +305,7 @@ export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaPr
   };
   const activeAnalysis = selectedProduct === "water" ? waterAnalysis : a;
   const r = activeAnalysis?.result;
-  const seasonal = (r?.seasonal ?? []).map((s: any) => ({ ...s, label: `${s.year} ${s.season}`, chart_vegetation_km2: s.vegetation_km2 ?? 0 }));
   const rows: MonthlyAreaRow[] = r?.monthly ?? [];
-  const monthly = withThreeMonthAverage(rows.map(row => ({ ...row, chart_vegetation_km2: row.vegetation_km2 ?? 0 })), row => row.vegetation_km2);
   return (<section className="results" aria-label="Results" style={{ "--results-header-height": `${headerHeight}px` } as CSSProperties}>
     <div className="res-head" ref={headerRef}>
       <h3>{tab === "analysis" ? `${selectedProduct === "water" ? "Surface Water" : "Vegetation"}${aoiName ? ` · ${aoiName}` : ""}` : tab === "terrain" ? "Terrain" : tab === "area_profile" ? `Site Profile${aoiName ? ` · ${aoiName}` : ""}` : tab === "groundwater" ? `Groundwater${aoiName ? ` · ${aoiName}` : ""}` : "Climatology"}</h3>
@@ -305,25 +337,18 @@ export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaPr
           : selectedProduct === "water" ? r ? <WaterResults result={r} /> : null : r ? <>
     {coverageKpis(r, "vegetation_km2", "vegetation")}
     <ExpandableChart className="chartbox" title="Seasonal | Area under Vegetation (km²)"><h4>Seasonal | Area under Vegetation (km²)</h4>
-      <div className="chart-expandable-plot" style={{ height: 220 }}><ResponsiveContainer><BarChart data={seasonal}>{grid}<XAxis dataKey="label" tick={tick} minTickGap={18} height={45} label={chartXAxisLabel("Year-Season")} /><YAxis tick={tick} width={85} tickFormatter={value => chartTickNumber(Number(value))} label={chartYAxisLabel("Vegetation area (km²)")} /><Tooltip content={<SeasonalVegetationTooltip />} />
-        <Bar dataKey="chart_vegetation_km2" name="Vegetation km²" shape={<MissingDataBarShape />}>{seasonal.map((s: any, i: number) => <Cell key={i} fill={SEASON_COL[s.season]} />)}</Bar></BarChart></ResponsiveContainer></div>
+      <SeasonalAreaChart rows={r.seasonal ?? []} keyName="vegetation_km2" palette={SEASON_COL} noDataColor={VEGETATION_MONTHLY_COVERAGE.none.color} yLabel="Vegetation area (km²)" height={220} tooltip={<SeasonalVegetationTooltip />} />
       <div className="muted" style={{ fontSize: 11 }}>Seasonal Definitions: Winter (WN: Jan–Feb), Summer (SM: Mar–May), Monsoon (MO: Jun–Sep), and Post-Monsoon (PM: Oct–Dec)</div></ExpandableChart>
     <ExpandableChart className="chartbox" title="Annual | vegetation Intensity Area (km²)"><h4>Annual | vegetation Intensity Area (km²)</h4>
-      <div className="chart-expandable-plot" style={{ height: 260 }}><ResponsiveContainer><BarChart data={r.annual} reverseStackOrder={false}>{grid}<XAxis dataKey="year" tick={tick} height={45} label={chartXAxisLabel("Year")} /><YAxis tick={tick} width={85} tickFormatter={value => chartNumber(Number(value))} label={chartYAxisLabel("Area (km²)")} {...intensityAxisProps(r.aoi?.area_km2)} /><Tooltip content={<AnnualTooltip />} />
-        {VEGETATION_INTENSITY.map(category => <Bar key={category.key} dataKey={category.key} name={category.label} fill={category.color} stackId="seasons" />)}
+      <div className="chart-expandable-plot" style={{ height: 260 }}><ResponsiveContainer><BarChart data={r.annual} reverseStackOrder={false}>{grid}<XAxis dataKey="year" tick={tick} height={45} label={chartXAxisLabel("Year")} /><YAxis tick={tick} width={85} tickFormatter={value => axisTickNumber(Number(value))} label={chartYAxisLabel("Area (km²)")} {...intensityAxisProps(r.aoi?.area_km2)} /><Tooltip content={<AnnualTooltip />} />
+        {VEGETATION_INTENSITY.map(category => <Bar isAnimationActive={false} key={category.key} dataKey={category.key} name={category.label} fill={category.color} stackId="seasons" />)}
       </BarChart></ResponsiveContainer></div>
       <div className="annual-legend" aria-label="Annual category order" style ={{ display: "flex", justifyContent: "center", gap: 10, flexWrap: "wrap", fontSize: 11, marginBottom: 4}}>
         {VEGETATION_INTENSITY.map(category => <span key={category.key}><i style={{ background: category.color }} />{category.label}</span>)}
       </div>
       <div className="muted" style={{ fontSize: 11 }}>Bars show the full analysed area in km².</div></ExpandableChart>
     <ExpandableChart className="chartbox" title="Monthly | Area under Vegetation (km²)"><h4>Monthly | Area under Vegetation (km²)</h4>
-      <div className="chart-expandable-plot" style={{ height: 200 }}><ResponsiveContainer><ComposedChart data={monthly}>{grid}<XAxis dataKey="month" tick={{ fontSize: 10, fill: "#69756f" }} minTickGap={18} height={45} label={chartXAxisLabel("Year-Month")} /><YAxis tick={tick} width={85} tickFormatter={value => chartTickNumber(Number(value))} label={chartYAxisLabel("Vegetation area (km²)")} />
-        <Tooltip content={<MonthlyVegetationTooltip />} />
-        <Bar dataKey="chart_vegetation_km2" name="Vegetation km²" shape={<MissingDataBarShape />}>{monthly.map(m => <Cell key={m.month} fill={monthlyCoverageStatus(m.observed_pct).color} />)}</Bar>
-        <MovingAverageLine />
-      </ComposedChart></ResponsiveContainer></div>
-      <div className="muted" style={{ fontSize: 11,textAlign: "center" }}>{Object.values(VEGETATION_MONTHLY_COVERAGE).map(s => <span key={s.label} style={{ marginRight: 10, whiteSpace: "nowrap" }}><span aria-hidden="true" style={{ display: "inline-block", width: 9, height: 9, borderRadius: "50%", background: s.color, marginRight: 4 }} />{s.label}</span>)}</div>
-      <MovingAverageLegend />
+      <MonthlyAreaChart rows={rows} keyName="vegetation_km2" palette={VEGETATION_MONTHLY_COVERAGE} yLabel="Vegetation area (km²)" height={200} tooltip={<MonthlyVegetationTooltip />} />
       </ExpandableChart>
     <div className="climate-method vegetation-method"><b>Source</b><p><a href="https://developers.google.com/earth-engine/datasets/catalog/COPERNICUS_S2_SR_HARMONIZED" target="_blank" rel="noreferrer">Sentinel-2 Level-2A</a> surface-reflectance imagery (red/B4 and near-infrared/B8 bands), accessed through Google Earth Engine. <br /><br />Monthly NDVI is cloud-masked using the Sentinel-2 Scene Classification Layer and classified using the configured vegetation thresholds. This is a rule-based vegetation indicator, not a validated land-cover map.</p></div>
     </> : <div className="climate-placeholder"><h4>Analysis results</h4><p>Run the vegetation analysis to view its charts. Climatology can be used independently.</p></div>}

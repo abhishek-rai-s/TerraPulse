@@ -137,7 +137,7 @@ function SoilBreakdownChart({ title, label, items, ambiguous }: {
           <BarChart data={[row]} layout="vertical" margin={{ top: 8, right: 12, bottom: 8, left: 12 }}>
             <XAxis type="number" domain={[0, 100]} hide />
             <YAxis type="category" dataKey="name" hide />
-            <Tooltip shared={false} cursor={false} wrapperStyle={{ display: "none" }} content={tooltip} />
+            <Tooltip isAnimationActive={false} shared={false} cursor={false} wrapperStyle={{ display: "none" }} content={tooltip} />
             {items.map((item, index) => <Bar key={item.name} dataKey={`item_${index}`} stackId="soil"
               fill={item.color} isAnimationActive={false} />)}
           </BarChart>
@@ -237,7 +237,7 @@ function AquiferProfile({ profile }: { profile: any }) {
           <BarChart data={[row]} layout="vertical" margin={{ top: 8, right: 12, bottom: 8, left: 12 }}>
             <XAxis type="number" domain={[0, 100]} hide />
             <YAxis type="category" dataKey="name" hide />
-            <Tooltip shared={false} cursor={false} wrapperStyle={{ display: "none" }} content={tooltip} />
+            <Tooltip isAnimationActive={false} shared={false} cursor={false} wrapperStyle={{ display: "none" }} content={tooltip} />
             {items.map((item: any, index: number) => <Bar key={`${item.principal ?? ""}:${item.name}`} dataKey={`item_${index}`} stackId="aquifer"
               fill={item.color} isAnimationActive={false} />)}
           </BarChart>
@@ -618,12 +618,12 @@ export default function AreaProfilePanel({ result, year, selectedClass, onSelect
         <YAxis domain={[0, 100]} allowDataOverflow ticks={[0, 25, 50, 75, 100]} label={chartYAxisLabel("AOI area (%)")}
           tickFormatter={value => `${Math.round(Number(value))}%`} width={65} tick={{ fontSize: 11, fill: "#69756f" }} />
         <ChartTooltip content={tooltip} />
-        {classes.map(item => <Bar key={item.code} dataKey={`class_${item.code}`} stackId="area" name={item.name} fill={item.color}>
+        {classes.map(item => <Bar isAnimationActive={false} key={item.code} dataKey={`class_${item.code}`} stackId="area" name={item.name} fill={item.color}>
           {chartData.map((_row: any, index: number) => <Cell key={`${item.code}-${index}`}
             fillOpacity={selectedClass == null || selectedClass === item.code ? 1 : 0.25}
             onClick={() => onSelectClass(selectedClass === item.code ? null : item.code)} />)}
         </Bar>)}
-        {hasUnclassified && <Bar dataKey="unclassified" stackId="area" name="Unclassified / No data" fill={UNCLASSIFIED_COLOR}>
+        {hasUnclassified && <Bar isAnimationActive={false} dataKey="unclassified" stackId="area" name="Unclassified / No data" fill={UNCLASSIFIED_COLOR}>
           {chartData.map((_row: any, index: number) => <Cell key={`unclassified-${index}`}
             fillOpacity={selectedClass == null || selectedClass === UNCLASSIFIED ? 1 : 0.25}
             onClick={() => onSelectClass(selectedClass === UNCLASSIFIED ? null : UNCLASSIFIED)} />)}

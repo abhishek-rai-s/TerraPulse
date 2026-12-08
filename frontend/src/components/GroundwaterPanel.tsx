@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Bar, BarChart, CartesianGrid, Cell, Line, LineChart, ResponsiveContainer, XAxis, YAxis } from "recharts";
 import type { YAxisTickContentProps } from "recharts";
 import { post } from "../api";
-import { chartXAxisLabel, chartYAxisLabel } from "../lib/format";
+import { axisTickNumber, chartXAxisLabel, chartYAxisLabel } from "../lib/format";
 import ExpandableChart from "./ExpandableChart";
 import ChartTooltip from "./ChartTooltip";
 import type { GroundwaterStationPoint } from "./MapView";
@@ -102,7 +102,7 @@ export default function GroundwaterPanel({ geometry, refresh, onMapDataChange }:
   const tick = ({ x, y, payload }: YAxisTickContentProps) =>
     axis.broken && payload.value === 0.1
       ? <path aria-label="Axis break" d={`M${Number(x) - 5},${Number(y) + 3} l4,-6 m2,6 l4,-6`} fill="none" stroke="#69756f" />
-      : <text className="recharts-cartesian-axis-tick-value" x={x} y={y} dy="0.35em" textAnchor="end" fill="#69756f" fontSize={11}>{axis.decode(Number(payload.value)).toFixed(2)}</text>;
+      : <text className="recharts-cartesian-axis-tick-value" x={x} y={y} dy="0.35em" textAnchor="end" fill="#69756f" fontSize={11}>{axisTickNumber(axis.decode(Number(payload.value)))}</text>;
   useEffect(() => {
     if (!onMapDataChange) return;
     if (!geometry || !result) { onMapDataChange(null); return; }

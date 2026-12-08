@@ -8,9 +8,10 @@ import type { ReportMapContext } from "../lib/report-static-map";
 import { ReportMapResources } from "../lib/report-map-context";
 import type { MapBasemap, MapResources } from "../lib/report-map-context";
 import { useReportValue } from "../lib/use-report-value";
+import { isUnobserved, unobservedWindows } from "../lib/monthly-observation";
 import { CLIMATE_CHART_COLORS, SEASON_PALETTES, VEGETATION_INTENSITY, WATER_INTENSITY, VEGETATION_MONTHLY_COVERAGE, WATER_MONTHLY_COVERAGE, groundwaterStationColor } from "../lib/report-palette";
 import { CLIMATE_TEMPERATURE_SERIES, SOIL_MOISTURE_DEPTH_SERIES } from "../lib/chart-config";
-import { chartXAxisLabel, chartYAxisLabel, intensityAxisProps, reportNumber, UNIT_SPACE } from "../lib/format";
+import { axisTickNumber, chartXAxisLabel, niceAxisProps, chartYAxisLabel, intensityAxisProps, reportNumber, UNIT_SPACE } from "../lib/format";
 import { groundwaterAxis } from "../lib/groundwater-axis";
 import { RUNOFF_HIGH_COLOR, RUNOFF_LOW_COLOR, runoffAreaRange, runoffRangeLabels } from "../lib/runoff";
 import type { CatchmentFeature, RunoffNetwork } from "./MapView";
@@ -613,7 +614,7 @@ function MiniChart({ title, rows, xKey, yKey, xLabel, yLabel, unit, color = "#2c
           <ComposedChart data={data} margin={{ top: 12, right: 20, bottom: 14, left: 6 }}>
             <CartesianGrid stroke="#e4e9e5" vertical={false} />
             <XAxis dataKey={xKey} height={45} label={chartXAxisLabel(xLabel)} tick={{ fontSize: 11, fill: "#69756f" }} minTickGap={28} tickMargin={8} interval="preserveStartEnd" tickFormatter={(value: any) => typeof value === "number" ? String(value) : value} />
-            <YAxis width={85} label={chartYAxisLabel(yLabel)} tick={{ fontSize: 11, fill: "#69756f" }} tickFormatter={(value: number) => fmt(value, 2)} />
+            <YAxis width={85} label={chartYAxisLabel(yLabel)} tick={{ fontSize: 11, fill: "#69756f" }} {...niceAxisProps(data.map(row => num(row[yKey])), { includeZero: kind === "bar" })} />
             <Tooltip content={<ReportTooltip />} />
             <Line dataKey={yKey} name={unit ?? title} stroke={color} strokeWidth={2.5} dot={data.length < 36} activeDot={{ r: 5 }} connectNulls={false} hide={kind === "bar"} isAnimationActive={ANIMATE} />
             {kind === "bar" && (
@@ -646,7 +647,7 @@ function MonthlyRainfallTrend({ rows, note, source, sourceUrl }: { rows: Row[]; 
           <ComposedChart data={data} margin={{ top: 12, right: 16, bottom: 14, left: 4 }}>
             <CartesianGrid stroke="#dfe6e0" vertical={false} />
             <XAxis dataKey="month" height={45} label={chartXAxisLabel("Year-Month")} tick={{ fontSize: 11, fill: "#69756f" }} minTickGap={28} />
-            <YAxis width={85} label={chartYAxisLabel("Precipitation (mm/month)")} tick={{ fontSize: 11, fill: "#69756f" }} tickFormatter={(value: number) => fmt(value, 0)} />
+            <YAxis width={85} label={chartYAxisLabel("Precipitation (mm/month)")} tick={{ fontSize: 11, fill: "#69756f" }} {...niceAxisProps(data.flatMap(row => [num(row.precipitation_mm), num(row.moving_average)]))} />
             <Tooltip content={<ReportTooltip />} />
             <Bar dataKey="precipitation_mm" name="Monthly rainfall (mm)" fill={CLIMATE_CHART_COLORS.rainfall} maxBarSize={18} isAnimationActive={ANIMATE} />
             <MovingAverageLine />
@@ -672,7 +673,7 @@ function MonthlyTemperatureTrend({ rows, note, source, sourceUrl }: { rows: Row[
           <ComposedChart data={rows} margin={{ top: 12, right: 16, bottom: 14, left: 4 }}>
             <CartesianGrid stroke="#dfe6e0" vertical={false} />
             <XAxis dataKey="month" height={45} label={chartXAxisLabel("Year-Month")} tick={{ fontSize: 11, fill: "#69756f" }} minTickGap={28} />
-            <YAxis width={85} label={chartYAxisLabel("Temperature (°C)")} tick={{ fontSize: 11, fill: "#69756f" }} tickFormatter={(value: number) => fmt(value, 0)} />
+            <YAxis width={85} label={chartYAxisLabel("Temperature (°C)")} tick={{ fontSize: 11, fill: "#69756f" }} {...niceAxisProps(rows.flatMap(row => CLIMATE_TEMPERATURE_SERIES.map(series => num(row[series.key]))), { includeZero: false })} />
             <Tooltip content={<ReportTooltip />} />
             {CLIMATE_TEMPERATURE_SERIES.map(series => (
               <Line key={series.key} dataKey={series.key} name={series.label} stroke={series.color} strokeWidth={series.width} dot={false} connectNulls={false} isAnimationActive={false} />
@@ -961,7 +962,7 @@ function groundwaterTick(axis: GroundwaterAxis) {
   return ({ x, y, payload }: YAxisTickContentProps) =>
     axis.broken && payload.value === 0.1
       ? <path aria-label="Axis break" d={`M${Number(x) - 5},${Number(y) + 3} l4,-6 m2,6 l4,-6`} fill="none" stroke="#69756f" />
-      : <text className="recharts-cartesian-axis-tick-value" x={x} y={y} dy="0.35em" textAnchor="end" fill="#69756f" fontSize={11}>{fmt(axis.decode(Number(payload.value)), 2)}</text>;
+      : <text className="recharts-cartesian-axis-tick-value" x={x} y={y} dy="0.35em" textAnchor="end" fill="#69756f" fontSize={11}>{axisTickNumber(axis.decode(Number(payload.value)))}</text>;
 }
 
 function GroundwaterElevationTrend({ rows, stations, axis }: { rows: Row[]; stations: Array<{ key: string; label: string; color: string }>; axis: GroundwaterAxis }) {
@@ -1032,20 +1033,6 @@ function GroundwaterSeasonalElevation({ rows, axis }: { rows: Row[]; axis: Groun
   );
 }
 
-/* A month has "no value" when it was not observed (no imagery, all pixels cloud-masked or not downloaded);
-   it is a true zero when it was observed and nothing was detected. The two are drawn differently. */
-const NO_OBSERVATION_STATUSES = new Set(["not_downloaded", "no_imagery", "all_invalid", "invalid", "no_data"]);
-function isUnobserved(row: Row, keyName: string) {
-  const value = num(row[keyName]);
-  const observed = num(row.observed_pct);
-  return value == null || NO_OBSERVATION_STATUSES.has(String(row.status ?? "")) || (observed != null && observed <= 0);
-}
-function niceCeil(value: number) {
-  if (!(value > 0)) return 1;
-  const power = 10 ** Math.floor(Math.log10(value));
-  const step = [1, 2, 2.5, 5, 10].find(f => f * power >= value) ?? 10;
-  return step * power;
-}
 
 function MonthlyAreaTooltip({ active, payload, label, unit }: { active?: boolean; payload?: any[]; label?: ReactNode; unit: string }) {
   if (!active || !payload?.length) return null;
@@ -1074,18 +1061,12 @@ function MonthlyAreaTrend({ title, rows, keyName, coveragePalette, unit, note, s
   const base: Row[] = withThreeMonthAverage(rows as Array<Row & { month: string }>, (row: Row) => (isUnobserved(row, keyName) ? null : row[keyName]) as number | null);
   const observedValues = base.filter(row => !isUnobserved(row, keyName)).map(row => num(row[keyName]) ?? 0);
   if (!observedValues.length) return null;
-  const top = niceCeil(Math.max(...observedValues));
   const data: Row[] = base.map((row): Row => {
     const missing = isUnobserved(row, keyName);
     return { ...row, no_observation: missing, chart_value: missing ? null : num(row[keyName]) };
   });
   // consecutive unobserved months become one continuous shaded window
-  const gaps: Array<[string, string]> = [];
-  data.forEach((row, index) => {
-    if (!row.no_observation) return;
-    if (index > 0 && data[index - 1].no_observation) gaps[gaps.length - 1][1] = String(row.month);
-    else gaps.push([String(row.month), String(row.month)]);
-  });
+  const gaps = unobservedWindows(data);
   const unobserved = data.filter(row => row.no_observation).length;
   const zeros = data.filter(row => row.chart_value === 0).length;
   const coverageColor = (value: any) => value == null || !Number.isFinite(value) ? coveragePalette.partial.color : value >= 90 ? coveragePalette.high.color : coveragePalette.partial.color;
@@ -1097,7 +1078,7 @@ function MonthlyAreaTrend({ title, rows, keyName, coveragePalette, unit, note, s
           <ComposedChart data={data} margin={{ top: 12, right: 20, bottom: 14, left: 6 }} barCategoryGap="12%">
             <CartesianGrid stroke="#dfe6e0" vertical={false} />
             <XAxis dataKey="month" height={45} label={chartXAxisLabel("Year-Month")} tick={{ fontSize: 11, fill: "#69756f" }} minTickGap={28} />
-            <YAxis width={85} domain={[0, top]} allowDataOverflow label={chartYAxisLabel(unit)} tick={{ fontSize: 11, fill: "#69756f" }} tickFormatter={(value: number) => fmt(value, 1)} />
+            <YAxis width={85} label={chartYAxisLabel(unit)} tick={{ fontSize: 11, fill: "#69756f" }} {...niceAxisProps(observedValues)} />
             <Tooltip content={<MonthlyAreaTooltip unit={unit} />} />
             {/* shaded window = run of months with no valid observation */}
             {gaps.map(([start, end]) => (
@@ -1124,6 +1105,68 @@ function MonthlyAreaTrend({ title, rows, keyName, coveragePalette, unit, note, s
         source={source} sourceUrl={sourceUrl}
       />
     </figure>
+  );
+}
+
+/** Seasonal counterpart of MonthlyAreaTrend: bars keep season colours, unobserved seasons become a shaded window
+    and an observed zero is a thin baseline stub. */
+function SeasonalAreaTrend({ title, rows, keyName, seasonPalette, noDataColor, unit, note, source, sourceUrl, reading }: {
+  title: string; rows: Row[]; keyName: "vegetation_km2" | "water_km2";
+  seasonPalette: Record<string, string>; noDataColor: string; unit: string;
+  note?: string; source?: string; sourceUrl?: string; reading?: ReactNode;
+}) {
+  const data: Row[] = rows.map((row): Row => {
+    const missing = isUnobserved(row, keyName);
+    return { ...row, label: `${row.year} ${row.season}`, no_observation: missing, chart_value: missing ? null : num(row[keyName]) };
+  });
+  const observedValues = data.filter(row => !row.no_observation).map(row => Number(row.chart_value));
+  if (!observedValues.length) return null;
+  const gaps = unobservedWindows(data, "label");
+  const unobserved = data.filter(row => row.no_observation).length;
+  const zeros = data.filter(row => row.chart_value === 0).length;
+  return (
+    <figure className="report-chart">
+      <figcaption>{title}</figcaption>
+      <div className="report-chart-plot report-panel-220">
+        <ResponsiveContainer>
+          <ComposedChart data={data} margin={{ top: 12, right: 20, bottom: 14, left: 6 }} barCategoryGap="12%">
+            <CartesianGrid stroke="#e4e9e5" vertical={false} />
+            <XAxis dataKey="label" height={45} label={chartXAxisLabel("Year-Season")} tick={{ fontSize: 11, fill: "#69756f" }} minTickGap={28} tickMargin={8} interval="preserveStartEnd" />
+            <YAxis width={85} label={chartYAxisLabel(unit)} tick={{ fontSize: 11, fill: "#69756f" }} {...niceAxisProps(observedValues)} />
+            <Tooltip content={<SeasonalAreaTooltip unit={unit} />} />
+            {gaps.map(([start, end]) => (
+              <ReferenceArea key={start} x1={start} x2={end} fill={noDataColor} fillOpacity={0.45} stroke="none" ifOverflow="hidden" />
+            ))}
+            <Bar dataKey="chart_value" name={unit} maxBarSize={22} minPointSize={(value: any) => (value === 0 ? 3 : 0)} isAnimationActive={ANIMATE}>
+              {data.map((row, index) => <Cell key={index} fill={seasonPalette[String(row.season)] ?? "#6f9f72"} />)}
+            </Bar>
+          </ComposedChart>
+        </ResponsiveContainer>
+      </div>
+      <div className="report-chart-legend">
+        {Object.entries(seasonPalette).map(([key, swatch]) => <span key={key}><i style={{ background: swatch }} />{SEASON_SHORT[key] ? `${SEASON_SHORT[key]} (${key})` : key}</span>)}
+        <span><i style={{ background: noDataColor, opacity: 0.6, width: 18, height: 12 }} />No valid observation (cloud, no imagery)</span>
+        <span><i className="report-zero-stub" style={{ background: "#69756f" }} />Observed, none detected (0)</span>
+      </div>
+      <ChartReading>{reading}</ChartReading>
+      <FigureNotes
+        note={[note, `Shaded windows mark ${unobserved} season${unobserved === 1 ? "" : "s"} with no valid observation, so no value is plotted; a thin bar on the baseline marks ${zeros} season${zeros === 1 ? "" : "s"} that ${zeros === 1 ? "was" : "were"} observed with nothing detected.`].filter(Boolean).join(" ")}
+        source={source} sourceUrl={sourceUrl}
+      />
+    </figure>
+  );
+}
+
+function SeasonalAreaTooltip({ active, payload, label, unit }: { active?: boolean; payload?: any[]; label?: ReactNode; unit: string }) {
+  if (!active || !payload?.length) return null;
+  const row: Row = payload[0]?.payload ?? {};
+  return (
+    <div className="report-chart-tooltip">
+      <b>{label}</b>
+      {row.no_observation
+        ? <div>No valid observation{row.status_reason ? ` (${String(row.status_reason).replace(/\.$/, "")})` : ""}</div>
+        : <div>{unit}: {fmt(row.chart_value, 2)}{num(row.chart_value) === 0 ? " (observed, none detected)" : ""}</div>}
+    </div>
   );
 }
 
@@ -1230,7 +1273,7 @@ function SlopeClassFigure({ data, src, maximum, note, source, sourceUrl, reading
           <BarChart data={rows} margin={{ top: 12, right: 16, bottom: 20, left: 6 }}>
             <CartesianGrid stroke="#dfe6e0" vertical={false} />
             <XAxis dataKey="class" height={45} label={chartXAxisLabel("Slope class (%)")} tick={{ fontSize: 11, fill: "#69756f" }} interval={0} />
-            <YAxis width={85} label={chartYAxisLabel("AOI area (km²)")} tick={{ fontSize: 11, fill: "#69756f" }} tickFormatter={(value: number) => fmt(value, 1)} />
+            <YAxis width={85} label={chartYAxisLabel("AOI area (km²)")} tick={{ fontSize: 11, fill: "#69756f" }} {...niceAxisProps(data.map(row => num(row.area_km2)))} />
             <Tooltip content={<ReportTooltip />} />
             <Bar dataKey="area_km2" name="Area (km²)" maxBarSize={36} isAnimationActive={ANIMATE}>
               {rows.map((row, index) => <Cell key={index} fill={row.color} />)}
@@ -1260,7 +1303,7 @@ function MiniStackedChart({ title, rows, xKey, series, percent = false, totalAre
           <BarChart data={rows} margin={{ top: 12, right: 16, bottom: 14, left: 6 }} stackOffset={percent ? "expand" : undefined}>
             <CartesianGrid stroke="#e4e9e5" vertical={false} />
             <XAxis dataKey={xKey} height={45} label={chartXAxisLabel("Year")} tick={{ fontSize: 11, fill: "#69756f" }} tickFormatter={(value: any) => typeof value === "number" ? String(value) : value} minTickGap={16} />
-            <YAxis width={85} label={chartYAxisLabel(percent ? "Mapped area (%)" : "Area (km²)")} domain={percent ? [0, 1] : undefined} allowDataOverflow={percent || (totalArea != null && Number.isFinite(totalArea) && totalArea > 0)} tick={{ fontSize: 11, fill: "#69756f" }} tickFormatter={(value: number) => percent ? `${Math.round(value * 100)}%` : fmt(value, 1)} {...(!percent ? intensityAxisProps(totalArea) : {})} />
+            <YAxis width={85} label={chartYAxisLabel(percent ? "Mapped area (%)" : "Area (km²)")} domain={percent ? [0, 1] : undefined} allowDataOverflow={percent || (totalArea != null && Number.isFinite(totalArea) && totalArea > 0)} tick={{ fontSize: 11, fill: "#69756f" }} tickFormatter={(value: number) => percent ? `${Math.round(value * 100)}%` : axisTickNumber(value)} {...(!percent ? intensityAxisProps(totalArea) : {})} />
             <Tooltip content={<ReportTooltip />} />
             {active.map(item => <Bar key={item.key} dataKey={item.key} name={item.label} stackId="area" fill={item.color} maxBarSize={36} hide={hidden.includes(item.key)} isAnimationActive={ANIMATE} />)}
           </BarChart>
@@ -2957,18 +3000,13 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
               source={SOURCES.ndvi.label}
               sourceUrl={SOURCES.ndvi.url}
             />
-            <MiniChart
-              title="Seasonal vegetation area by year and season"
-              rows={rowsOf(vegetation.seasonal).map(row => ({ ...row, label: `${row.year} ${row.season}` }))}
-              xKey="label"
-              yKey="vegetation_km2"
-              xLabel="Year-Season"
-              yLabel="Vegetation area (km²)"
-              unit="km²"
-              color="#6f9f72"
-              kind="bar"
-              colorBy={{ key: "season", palette: SEASON_PALETTES.vegetation }}
-              panelHeight={220}
+            <SeasonalAreaTrend
+              title="Seasonal vegetation area by year and season (km²)"
+              rows={rowsOf(vegetation.seasonal)}
+              keyName="vegetation_km2"
+              seasonPalette={SEASON_PALETTES.vegetation}
+              noDataColor={VEGETATION_MONTHLY_COVERAGE.none.color}
+              unit="Vegetation area (km²)"
               note="Seasonal composites for WN, SM, MO and PM windows."
               source={SOURCES.ndvi.label}
               sourceUrl={SOURCES.ndvi.url}

@@ -102,21 +102,19 @@
   font-size: 11px;
 }
 
-.water-results .water-chart-legend {
+/* Monthly vegetation/water legend: matches the report's MonthlyAreaTrend legend */
+.monthly-area-legend {
   display: flex;
   justify-content: center;
   flex-wrap: wrap;
   gap: 5px 12px;
-  font-size: 10px;
+  color: var(--muted);
+  font-size: 11px;
 }
-.water-results .water-chart-legend span { white-space: nowrap; }
-.water-results .water-chart-legend i {
-  display: inline-block;
-  width: 9px;
-  height: 9px;
-  margin-right: 4px;
-  border-radius: 50%;
-}
+.monthly-area-legend span { display: inline-flex; align-items: center; white-space: nowrap; }
+.monthly-area-legend i { display: inline-block; width: 9px; height: 9px; margin-right: 4px; border-radius: 2px; }
+.monthly-area-legend i.is-window { width: 18px; height: 12px; opacity: .6; border-radius: 0; }
+.monthly-area-legend i.is-zero-stub { width: 12px; height: 2px; border-radius: 0; align-self: flex-end; margin-bottom: 4px; }
 .map-layer-toggle {
   box-sizing: border-box;
   display: flex;

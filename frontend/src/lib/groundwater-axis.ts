@@ -1,3 +1,5 @@
+import { niceTicks } from "./format";
+
 export const dataExtent = (values: (number | null | undefined)[]) => {
   const valid = values.filter((value): value is number => value != null && Number.isFinite(value));
   if (!valid.length) return [0, 1] as [number, number];
@@ -8,11 +10,13 @@ export const dataExtent = (values: (number | null | undefined)[]) => {
 
 export function groundwaterAxis(values: (number | null | undefined)[]) {
   const valid = values.filter((value): value is number => value != null && Number.isFinite(value));
-  const [low, high] = dataExtent(valid);
-  const broken = valid.length > 0 && low > high * 0.25;
+  const [paddedLow, paddedHigh] = dataExtent(valid);
+  const broken = valid.length > 0 && paddedLow > paddedHigh * 0.25;
+  // gridlines at round elevations (integers, or one decimal for very flat records)
+  const levels = niceTicks(broken ? paddedLow : Math.min(0, paddedLow), paddedHigh);
+  const low = levels[0], high = levels[levels.length - 1];
   const encode = (value: number) => !broken ? value : value < low ? value / low * 0.2 : 0.2 + 0.8 * (value - low) / (high - low);
   const decode = (value: number) => !broken ? value : value < 0.2 ? value * low / 0.2 : low + (value - 0.2) * (high - low) / 0.8;
-  const floor = Math.min(0, low);
-  return { broken, encode, decode, domain: [broken ? 0 : floor, broken ? 1 : high] as [number, number],
-    ticks: broken ? [0, 0.1, 0.2, 0.4, 0.6, 0.8, 1] : Array.from({ length: 5 }, (_, index) => floor + (high - floor) * index / 4) };
+  return { broken, encode, decode, domain: [broken ? 0 : low, broken ? 1 : high] as [number, number],
+    ticks: broken ? [0, 0.1, ...levels.map(encode)] : levels };
 }

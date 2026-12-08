@@ -35,15 +35,74 @@ export function chartNumber(value: number, digits?: number) {
   return value !== 0 && digits === 100 && Math.abs(value) < 1e-99 ? String(value) : formatted;
 }
 
+/* Round tick steps: whole-number steps (1, 2, 2.5×10ⁿ⁺¹, 5 …) first, then one decimal (0.1, 0.2, 0.5),
+   and finer steps only when the range is too small for those to give at least two gridlines. */
+const TICK_STEPS = (() => {
+  const steps: number[] = [];
+  for (let e = -8; e <= 9; e++) {
+    for (const f of [1, 2, 5]) steps.push(Number((f * 10 ** e).toPrecision(3)));
+    if (e >= 1) steps.push(Number((2.5 * 10 ** e).toPrecision(3)));
+  }
+  return steps.sort((a, b) => a - b);
+})();
+
+/** Round gridline values covering [min, max]: about `target` intervals, at integers where possible,
+    one decimal place if needed. The first and last tick enclose the data. */
+export function niceTicks(min: number, max: number, { includeZero = false, target = 5 } = {}): number[] {
+  if (!Number.isFinite(min) || !Number.isFinite(max)) return [0, 1];
+  if (max < min) [min, max] = [max, min];
+  if (includeZero) { min = Math.min(0, min); max = Math.max(0, max); }
+  if (max === min) {
+    if (max === 0) max = 1;
+    else { const pad = Math.abs(max) * 0.1; min -= pad; max += pad; }
+  }
+  const onStep = (value: number, step: number) => Math.abs(value / step - Math.round(value / step)) < 1e-9;
+  const exact = (step: number) => Number(onStep(min, step) && onStep(max, step));
+  const intervals = (step: number) => Math.ceil(max / step - 1e-9) - Math.floor(min / step + 1e-9);
+  const best = (steps: number[], fewest: number) => steps
+    .filter(step => intervals(step) >= fewest && intervals(step) <= 8)
+    .sort((a, b) => Math.abs(intervals(a) - target) - Math.abs(intervals(b) - target) || exact(b) - exact(a) || b - a)[0];
+  const step = best(TICK_STEPS.filter(step => step >= 1), 3)
+    ?? best(TICK_STEPS.filter(step => step >= 0.1 - 1e-12), 2)
+    ?? best(TICK_STEPS, 2) ?? (max - min) / 4;
+  const low = Math.floor(min / step + 1e-9) * step;
+  return Array.from({ length: intervals(step) + 1 }, (_, i) => Number((low + i * step).toPrecision(12)));
+}
+
+/** Annual intensity axes stay fixed to the AOI area; gridlines are the round values inside it. */
 export function intensityAxisProps(area: unknown) {
   if (typeof area !== "number" || !Number.isFinite(area) || area <= 0) return {};
-  const ticks = [0, area / 4, area / 2, area * 3 / 4, area];
-  const digits = chartDecimalPlaces(ticks);
+  const ticks = niceTicks(0, area, { target: 6 }).filter(tick => tick <= area * (1 + 1e-9));
   return {
     domain: [0, area] as [number, number],
     ticks,
-    tickFormatter: (value: number) => chartNumber(value, digits),
+    interval: 0 as const,
+    tickFormatter: axisTickNumber,
   };
+}
+
+/** Recharts y-axis props with round gridlines enclosing the data (from 0 unless includeZero is false). */
+export function niceAxisProps(values: Array<number | null | undefined>, { includeZero = true } = {}) {
+  const finite = values.filter((v): v is number => v != null && Number.isFinite(v));
+  const ticks = finite.length ? niceTicks(Math.min(...finite), Math.max(...finite), { includeZero }) : [0, 1];
+  return {
+    domain: [ticks[0], ticks[ticks.length - 1]] as [number, number],
+    ticks,
+    interval: 0 as const,
+    allowDataOverflow: true,
+    tickFormatter: axisTickNumber,
+  };
+}
+
+/** Y-axis tick label: whole numbers without decimals, otherwise at most 2 decimals (trailing zeros dropped).
+    Non-zero values below 0.01 would all read "0", so those keep 2 significant figures instead. */
+export function axisTickNumber(value: number): string {
+  if (!Number.isFinite(value)) return "";
+  if (value !== 0 && Math.abs(value) < 0.01) {
+    const decimals = Math.min(20, 1 - Math.floor(Math.log10(Math.abs(value))));
+    return value.toFixed(decimals).replace(/\.?0+$/, "");
+  }
+  return reportNumber(Number(value.toFixed(2)), 2);
 }
 
 export function chartTickNumber(value: number, digits?: number) {

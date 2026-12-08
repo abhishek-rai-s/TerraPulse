@@ -49,5 +49,5 @@ function FloatingContent({ tooltip, content }: {
 }
 
 export default function ChartTooltip(props: Props) {
-  return <Tooltip {...props} content={tooltip => <FloatingContent tooltip={tooltip} content={props.content} />} />;
+  return <Tooltip isAnimationActive={false} {...props} content={tooltip => <FloatingContent tooltip={tooltip} content={props.content} />} />;
 }

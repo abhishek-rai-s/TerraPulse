@@ -324,9 +324,9 @@ describe("Summary report view", () => {
       const figure = (await screen.findByText(title, { selector: "figcaption" })).closest("figure")!;
       const yTicks = () => Array.from(figure.querySelectorAll(".recharts-yAxis-tick-labels .recharts-cartesian-axis-tick-value"))
         .map(tick => Number(tick.textContent));
-      await waitFor(() => expect(yTicks()).toEqual([0, 3.09, 6.17, 9.26, 12.35]));
+      await waitFor(() => expect(yTicks()).toEqual([0, 2, 4, 6, 8, 10, 12]));
       fireEvent.click(within(figure).getByRole("button", { name: "Single season" }));
-      expect(yTicks()).toEqual([0, 3.09, 6.17, 9.26, 12.35]);
+      expect(yTicks()).toEqual([0, 2, 4, 6, 8, 10, 12]);
     }
   });
 

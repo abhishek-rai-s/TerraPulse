@@ -155,7 +155,8 @@ describe("analysis results charts", () => {
     expect(screen.getByRole("heading", { name: "Monthly | Area under Vegetation (km²)" })).toBeTruthy();
     expect(screen.getByText(">90% AOI coverage")).toBeTruthy();
     expect(screen.getByText("Some coverage (<90%)")).toBeTruthy();
-    expect(screen.getByText("No valid observations")).toBeTruthy();
+    expect(screen.getAllByText("No valid observation (cloud, no imagery)")).toHaveLength(2);
+    expect(screen.getAllByText("Observed, none detected (0)")).toHaveLength(2);
     expect(screen.getByRole("heading", { name: "Seasonal | Area under Vegetation (km²)" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "Annual | vegetation Intensity Area (km²)" })).toBeTruthy();
     expect(screen.getByText(/Sentinel-2 Level-2A/)).toBeTruthy();

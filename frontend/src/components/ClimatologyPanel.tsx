@@ -5,7 +5,7 @@ import { Bar, CartesianGrid, ComposedChart, Line, ResponsiveContainer, Scatter, 
 import Tooltip from "./ChartTooltip";
 import { analyzeClimate } from "../api";
 import { CLIMATE_PARAMETERS } from "../climatology/parameters";
-import { chartDecimalPlaces, chartNumber, chartTickNumber, chartXAxisLabel, chartYAxisLabel, formatMeasurement } from "../lib/format";
+import { axisTickNumber, chartDecimalPlaces, niceAxisProps, niceTicks, chartNumber, chartXAxisLabel, chartYAxisLabel, formatMeasurement } from "../lib/format";
 import ExpandableChart, { useExpandedChart } from "./ExpandableChart";
 import { MovingAverageLegend, MovingAverageLine, withThreeMonthAverage } from "./MovingAverage";
 import { CLIMATE_TEMPERATURE_SERIES } from "../lib/chart-config";
@@ -204,15 +204,15 @@ export function MonthlyBoxPlot({ data, color, unit, referenceWidth }: { data: Bo
   }, []);
   const boxes = data.map(row => ({ row, ...calculateTukeyWhiskers(row.observations ?? [], row.q1, row.q3, row.min, row.max) }));
   const values = boxes.filter(box => !box.row.status_reason).flatMap(box => [box.low, box.high, ...box.outliers]).filter(Number.isFinite);
-  const [min, max] = calculatePaddedDomain(values, unit === "mm/month" ? .2 : .02);
-  const tickDigits = chartDecimalPlaces([0, .25, .5, .75, 1].map(fraction => min + (max - min) * fraction));
+  const [paddedMin, paddedMax] = calculatePaddedDomain(values, unit === "mm/month" ? .2 : .02);
+  const ticks = niceTicks(paddedMin, paddedMax), min = ticks[0], max = ticks[ticks.length - 1];
   const y = (value: number) => margin.top + plotHeight * (1 - (value - min) / (max - min));
   const plotWidth = Math.max(0, width - margin.left - margin.right), slot = data.length ? plotWidth / data.length : plotWidth, box = Math.min(24, slot * .58);
   return <div ref={ref} style={{ height }}>
     {width > 0 && <svg width={width} height={height} data-y-min={min} data-y-max={max} role="img" aria-label={`Monthly ${unit} distribution; red dot marks the mean`}>
       <text x="14" y={margin.top + plotHeight / 2} textAnchor="middle" transform={`rotate(-90 14 ${margin.top + plotHeight / 2})`} fontSize="11" fill="#506057">Value ({unit})</text>
       <text x={margin.left + plotWidth / 2} y={height - 4} textAnchor="middle" fontSize="11" fill="#506057">Month</text>
-      {[0, .25, .5, .75, 1].map((fraction, index) => { const tick = min + (max - min) * fraction; return <g key={index}><line x1={margin.left} x2={width - margin.right} y1={y(tick)} y2={y(tick)} stroke="#dfe6e0" strokeDasharray="3 3" /><text x={margin.left - 6} y={y(tick) + 4} textAnchor="end" fontSize="10" fill="#69756f">{chartNumber(tick, tickDigits)}</text></g>; })}
+      {ticks.map((tick, index) => { return <g key={index}><line x1={margin.left} x2={width - margin.right} y1={y(tick)} y2={y(tick)} stroke="#dfe6e0" strokeDasharray="3 3" /><text x={margin.left - 6} y={y(tick) + 4} textAnchor="end" fontSize="10" fill="#69756f">{axisTickNumber(tick)}</text></g>; })}
       {boxes.map(({ row, low, high, outliers }, index) => {
         const center = margin.left + slot * (index + .5), left = center - box / 2;
         if (row.status_reason) return <MissingDataMarker key={row.month} x={center} y={y(min)} label={row.month} reason={row.status_reason} />;
@@ -243,8 +243,8 @@ export function SoilMoistureBoxPlot({ data, color, layerLabel, referenceWidth }:
   }, []);
   const boxes = data.map(row => ({ row, ...calculateTukeyWhiskers(row.observations.map(item => item.value), row.q1, row.q3, row.min, row.max) }));
   const allValues = boxes.filter(box => !box.row.status_reason).flatMap(box => [box.low, box.high, ...box.outliers]);
-  const [min, max] = calculatePaddedDomain(allValues, .002);
-  const tickDigits = chartDecimalPlaces([0, .25, .5, .75, 1].map(fraction => min + (max - min) * fraction));
+  const [paddedMin, paddedMax] = calculatePaddedDomain(allValues, .002);
+  const ticks = niceTicks(paddedMin, paddedMax), min = ticks[0], max = ticks[ticks.length - 1];
   const y = (value: number) => margin.top + plotHeight * (1 - (value - min) / (max - min));
   const plotWidth = Math.max(0, width - margin.left - margin.right), slot = data.length ? plotWidth / data.length : plotWidth, boxWidth = Math.min(24, slot * .58);
   const tooltip = (row: SoilDistributionDatum, low: number, high: number, outliers: number[]) => {
@@ -257,7 +257,7 @@ export function SoilMoistureBoxPlot({ data, color, layerLabel, referenceWidth }:
     {width > 0 && <svg style={{ width: '708px' }} width={width} height={height} data-y-min={min} data-y-max={max} role="img" aria-label={`Monthly soil-moisture distribution for ${layerLabel}; Tukey whiskers and outliers`}>
       <text x="14" y={margin.top + plotHeight / 2} textAnchor="middle" transform={`rotate(-90 14 ${margin.top + plotHeight / 2})`} fontSize="11" fill="#506057">Soil moisture (m³/m³)</text>
       <text x={margin.left + plotWidth / 2} y={height - 4} textAnchor="middle" fontSize="11" fill="#506057">Month</text>
-      {[0, .25, .5, .75, 1].map((fraction, index) => { const tick = min + (max - min) * fraction; return <g key={index}><line x1={margin.left} x2={width - margin.right} y1={y(tick)} y2={y(tick)} stroke="#dfe6e0" strokeDasharray="3 3" /><text x={margin.left - 6} y={y(tick) + 4} textAnchor="end" fontSize="10" fill="#69756f">{chartNumber(tick, tickDigits)}</text></g>; })}
+      {ticks.map((tick, index) => { return <g key={index}><line x1={margin.left} x2={width - margin.right} y1={y(tick)} y2={y(tick)} stroke="#dfe6e0" strokeDasharray="3 3" /><text x={margin.left - 6} y={y(tick) + 4} textAnchor="end" fontSize="10" fill="#69756f">{axisTickNumber(tick)}</text></g>; })}
       {boxes.map(({ row, low, high, outliers }, index) => {
         const center = margin.left + slot * (index + .5), left = center - boxWidth / 2;
         if (row.status_reason) return <MissingDataMarker key={row.month} x={center} y={y(min)} label={row.month} reason={row.status_reason} />;
@@ -504,11 +504,11 @@ export default function ClimatologyPanel({ geometry, startYear, endYear, runId }
       </div>
       {rainfall ? <>
         <ExpandableChart className="chartbox climate-chart" title="Monthly | Precipitation Trend (mm/month)"><h4>Monthly | Precipitation Trend (mm/month)</h4>
-          <div className="chart-expandable-plot" style={{ height: 280 }}><ResponsiveContainer><ComposedChart data={rainfallMonthly}><CartesianGrid stroke="#dfe6e0" strokeDasharray="3 3" vertical={false} /><XAxis dataKey="month" tick={{ fontSize: 10, fill: "#69756f" }} minTickGap={18} height={45} label={chartXAxisLabel("Year-Month")} /><YAxis width={85} label={chartYAxisLabel("Precipitation (mm/month)")} tickFormatter={value => chartTickNumber(Number(value))} tick={{ fontSize: 11, fill: "#69756f" }} /><Tooltip shared={false} content={<ClimateChartTooltip parameter="precipitation" />} />
+          <div className="chart-expandable-plot" style={{ height: 280 }}><ResponsiveContainer><ComposedChart data={rainfallMonthly}><CartesianGrid stroke="#dfe6e0" strokeDasharray="3 3" vertical={false} /><XAxis dataKey="month" tick={{ fontSize: 10, fill: "#69756f" }} minTickGap={18} height={45} label={chartXAxisLabel("Year-Month")} /><YAxis width={85} label={chartYAxisLabel("Precipitation (mm/month)")} {...niceAxisProps(rainfallMonthly.flatMap(row => [row.precipitation_mm, row.moving_average]))} tick={{ fontSize: 11, fill: "#69756f" }} /><Tooltip shared={false} content={<ClimateChartTooltip parameter="precipitation" />} />
             <YAxis yAxisId="missing" hide domain={[0, 1]} />
             <Bar dataKey="precipitation_mm" name="Rainfall" fill={selected.chart.color} isAnimationActive={false} />
             <MovingAverageLine />
-            <Scatter yAxisId="missing" dataKey="chart_missing_precipitation" name="No data" shape={<MissingClimatePoint parameter="precipitation" />} fill="#7b8780" />
+            <Scatter isAnimationActive={false} yAxisId="missing" dataKey="chart_missing_precipitation" name="No data" shape={<MissingClimatePoint parameter="precipitation" />} fill="#7b8780" />
           </ComposedChart></ResponsiveContainer></div>
           
           <MovingAverageLegend />
@@ -519,10 +519,10 @@ export default function ClimatologyPanel({ geometry, startYear, endYear, runId }
           <div className="boxplot-legend"><span>Whiskers: Tukey 1.5×IQR · box: Q1–Q3 · line: median · red dot: mean · circle: outliers</span></div>
         </ExpandableChart>
       </> : <><ExpandableChart className="chartbox climate-chart" title="Monthly | Temperature Trend (°C)"><h4>Monthly | Temperature Trend (°C)</h4>
-          <div className="chart-expandable-plot" style={{ height: 280 }}><ResponsiveContainer><ComposedChart data={temperatureMonthly}><CartesianGrid stroke="#dfe6e0" strokeDasharray="3 3" vertical={false} /><XAxis dataKey="month" tick={{ fontSize: 10, fill: "#69756f" }} minTickGap={18} height={45} label={chartXAxisLabel("Year-Month")} /><YAxis width={85} label={chartYAxisLabel("Temperature (°C)")} tickFormatter={value => chartTickNumber(Number(value))} tick={{ fontSize: 11, fill: "#69756f" }} /><Tooltip shared={false} content={<ClimateChartTooltip parameter="temperature" />} />
-            {CLIMATE_TEMPERATURE_SERIES.map(series => <Line key={series.key} dataKey={series.key} name={series.label} stroke={series.color} strokeWidth={series.width} dot={series.key === "temperature_c" ? { r: 3 } : false} connectNulls={false} />)}
+          <div className="chart-expandable-plot" style={{ height: 280 }}><ResponsiveContainer><ComposedChart data={temperatureMonthly}><CartesianGrid stroke="#dfe6e0" strokeDasharray="3 3" vertical={false} /><XAxis dataKey="month" tick={{ fontSize: 10, fill: "#69756f" }} minTickGap={18} height={45} label={chartXAxisLabel("Year-Month")} /><YAxis width={85} label={chartYAxisLabel("Temperature (°C)")} {...niceAxisProps(temperatureMonthly.flatMap(row => CLIMATE_TEMPERATURE_SERIES.map(series => (row as Record<string, any>)[series.key])), { includeZero: false })} tick={{ fontSize: 11, fill: "#69756f" }} /><Tooltip shared={false} content={<ClimateChartTooltip parameter="temperature" />} />
+            {CLIMATE_TEMPERATURE_SERIES.map(series => <Line isAnimationActive={false} key={series.key} dataKey={series.key} name={series.label} stroke={series.color} strokeWidth={series.width} dot={series.key === "temperature_c" ? { r: 3 } : false} connectNulls={false} />)}
             <YAxis yAxisId="missing" hide domain={[0, 1]} />
-            <Scatter yAxisId="missing" dataKey="chart_missing_temperature" name="No data" shape={<MissingClimatePoint parameter="temperature" />} fill="#7b8780" />
+            <Scatter isAnimationActive={false} yAxisId="missing" dataKey="chart_missing_temperature" name="No data" shape={<MissingClimatePoint parameter="temperature" />} fill="#7b8780" />
           </ComposedChart></ResponsiveContainer></div>
         
         <small className="muted">Partial months are shown only for their available days.</small>
