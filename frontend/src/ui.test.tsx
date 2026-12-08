@@ -126,7 +126,7 @@ describe("analysis results charts", () => {
     expect((screen.getByRole("tab", { name: "Groundwater" }) as HTMLButtonElement).disabled).toBe(false);
     view.unmount();
   });
-  it("opens Summary first and shows the vegetation charts when selected", () => {
+  it("opens Climatology first and shows the vegetation charts when selected", () => {
     const analysis = {
       id: "test",
       result: {
@@ -147,10 +147,9 @@ describe("analysis results charts", () => {
       },
     };
     render(<ResultsPanel a={analysis} />);
-    expect(screen.getByRole("tab", { name: "Summary" }).getAttribute("aria-selected")).toBe("true");
-    expect(screen.getByRole("heading", { name: "Full report" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Climatology" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.queryByRole("tab", { name: "Summary" })).toBeNull();
     expect(screen.queryByText(/WIP/i)).toBeNull();
-    fireEvent.click(screen.getByRole("tab", { name: "Climatology" }));
     expect(screen.getByRole("tab", { name: "Rainfall" })).toBeTruthy();
     fireEvent.click(screen.getByRole("tab", { name: "Vegetation" }));
     expect(screen.getByRole("heading", { name: "Monthly | Area under Vegetation (km²)" })).toBeTruthy();

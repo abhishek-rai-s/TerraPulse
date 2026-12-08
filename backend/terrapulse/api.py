@@ -852,6 +852,7 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
                      "vegetation": "vegetation_id", "water": "water_id"}
         analyses, results, signatures = {}, {}, []
         from .report import REPORT_SCHEMA_VERSION, REPORT_TEMPLATE_VERSION, build_report
+          
         for module, field in id_fields.items():
             analysis_id = batch[field]
             row = db.get_analysis(analysis_id) if analysis_id else None
@@ -966,10 +967,13 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
                 groundwater_error = "Groundwater station data could not be assembled."
 
         report_batch = {**batch, "selected_analyses": selected}
+
+
         report = build_report(batch=report_batch, analyses=analyses, results=results,
                               geometry=geometry, climate=climate, groundwater=groundwater_result,
                               runoff=runoff_result,
-                              climate_error=climate_error, groundwater_error=groundwater_error)
+                              climate_error=climate_error, groundwater_error=groundwater_error,
+                              spatial=None)
         report["cache"] = {"key": cache_key, "hit": False}
         with report_cache_lock:
             report_cache[cache_key] = (monotonic_now, report)

@@ -221,7 +221,7 @@ function WaterResults({ result }: { result: any }) {
   </div>;
 }
 
-export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaProfileAnalysis, areaProfileYear, selectedAreaProfileClass, onAreaProfileClassChange, slopeLegend, elevationLegend, wetnessLegend, runoff, runoffStatus, onTerrainAnalysisChange, onTerrainThresholdsChanged, onGroundwaterMapDataChange, groundwaterRefresh, groundwaterEnabled = true, activeProduct = "vegetation", onProductChange, aoiName, geometry = null, startYear = "", endYear = "", runId, reportReady = false }: {
+export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaProfileAnalysis, areaProfileYear, selectedAreaProfileClass, onAreaProfileClassChange, slopeLegend, elevationLegend, wetnessLegend, runoff, runoffStatus, onTerrainAnalysisChange, onTerrainThresholdsChanged, onGroundwaterMapDataChange, groundwaterRefresh, groundwaterEnabled = true, activeProduct = "vegetation", onProductChange, aoiName, geometry = null, startYear = "", endYear = "", runId }: {
   a: any;
   waterAnalysis?: any;
   terrainAnalysis?: any;
@@ -246,9 +246,8 @@ export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaPr
   startYear?: number | "";
   endYear?: number | "";
   runId?: string;
-  reportReady?: boolean;
 }) {
-  const [tab, setTab] = useState<"summary" | "analysis" | "climatology" | "terrain" | "area_profile" | "groundwater">("summary");
+  const [tab, setTab] = useState<"analysis" | "climatology" | "terrain" | "area_profile" | "groundwater">("climatology");
   const headerRef = useRef<HTMLDivElement>(null);
   const [headerHeight, setHeaderHeight] = useState(0);
   useEffect(() => {
@@ -262,7 +261,7 @@ export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaPr
     return () => { observer?.disconnect(); window.removeEventListener("resize", measure); };
   }, []);
   useEffect(() => {
-    if (!groundwaterEnabled && tab === "groundwater") setTab("summary");
+    if (!groundwaterEnabled && tab === "groundwater") setTab("climatology");
   }, [groundwaterEnabled, tab]);
   const [localProduct, setLocalProduct] = useState<"vegetation" | "water">("vegetation");
   const selectedProduct = onProductChange ? activeProduct : localProduct;
@@ -277,10 +276,9 @@ export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaPr
   const monthly = withThreeMonthAverage(rows.map(row => ({ ...row, chart_vegetation_km2: row.vegetation_km2 ?? 0 })), row => row.vegetation_km2);
   return (<section className="results" aria-label="Results" style={{ "--results-header-height": `${headerHeight}px` } as CSSProperties}>
     <div className="res-head" ref={headerRef}>
-      <h3>{tab === "analysis" ? `${selectedProduct === "water" ? "Surface Water" : "Vegetation"}${aoiName ? ` · ${aoiName}` : ""}` : tab === "summary" ? "Summary" : tab === "terrain" ? "Terrain" : tab === "area_profile" ? `Site Profile${aoiName ? ` · ${aoiName}` : ""}` : tab === "groundwater" ? `Groundwater${aoiName ? ` · ${aoiName}` : ""}` : "Climatology"}</h3>
+      <h3>{tab === "analysis" ? `${selectedProduct === "water" ? "Surface Water" : "Vegetation"}${aoiName ? ` · ${aoiName}` : ""}` : tab === "terrain" ? "Terrain" : tab === "area_profile" ? `Site Profile${aoiName ? ` · ${aoiName}` : ""}` : tab === "groundwater" ? `Groundwater${aoiName ? ` · ${aoiName}` : ""}` : "Climatology"}</h3>
       <span className="sp" style={{ flex: 1 }} />
       <div className="results-tabs" role="tablist" aria-label="Analysis panel sections">
-        <button role="tab" aria-selected={tab === "summary"} className={tab === "summary" ? "selected" : ""} onClick={() => setTab("summary")}>Summary</button>
         <button role="tab" aria-selected={tab === "area_profile"} className={tab === "area_profile" ? "selected" : ""} disabled={!areaProfileAnalysis?.result} onClick={() => setTab("area_profile")}>Site Profile</button>
         <button role="tab" aria-selected={tab === "climatology"} className={tab === "climatology" ? "selected" : ""} onClick={() => setTab("climatology")}>Climatology</button>
         <button role="tab" aria-selected={tab === "terrain"} className={tab === "terrain" ? "selected" : ""} disabled={!terrainAnalysis} onClick={() => setTab("terrain")}>Terrain</button>
@@ -289,8 +287,7 @@ export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaPr
         <button role="tab" aria-selected={tab === "groundwater"} className={tab === "groundwater" ? "selected" : ""} disabled={!groundwaterEnabled} onClick={() => setTab("groundwater")}>Groundwater</button>
       </div>
     </div>
-    {tab === "summary" ? <div className="report-pending" role="status" aria-live="polite"><p className="report-kicker">Landscape assessment</p><h2>Full report</h2><p>{reportReady ? "Open the full-page report with the button beside Download." : "The full report will be available after the selected analyses finish."}</p></div>
-      : tab === "climatology" ? null
+    {tab === "climatology" ? null
         : tab === "groundwater" ? groundwaterEnabled ? <GroundwaterPanel geometry={geometry} startYear={startYear} endYear={endYear} refresh={groundwaterRefresh} onMapDataChange={onGroundwaterMapDataChange} /> : null
         : tab === "area_profile" ? areaProfileAnalysis?.result ? <AreaProfilePanel result={areaProfileAnalysis.result}
           year={areaProfileYear ?? areaProfileAnalysis.result.years[areaProfileAnalysis.result.years.length - 1]}

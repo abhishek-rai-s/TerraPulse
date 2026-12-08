@@ -74,10 +74,7 @@ describe("climatology global AOI and time selection", () => {
     await waitFor(() => expect(analyze).toHaveBeenCalledWith({
       geometry, start_date: "2023-01-01", end_date: "2023-12-31", run_id: "RUN_20261124_001",
     }));
-    expect(screen.getByRole("tab", { name: "Summary" }).getAttribute("aria-selected")).toBe("true");
-    fireEvent.click(screen.getByRole("tab", { name: "Climatology" }));
-    fireEvent.click(screen.getByRole("tab", { name: "Summary" }));
-    fireEvent.click(screen.getByRole("tab", { name: "Climatology" }));
+    expect(screen.getByRole("tab", { name: "Climatology" }).getAttribute("aria-selected")).toBe("true");
     expect(analyze).toHaveBeenCalledTimes(1);
     view.rerender(<ResultsPanel a={null} groundwaterEnabled={false} geometry={geometry} startYear={2023} endYear={2023} runId="RUN_20261124_002" />);
     await waitFor(() => expect(analyze).toHaveBeenCalledWith({

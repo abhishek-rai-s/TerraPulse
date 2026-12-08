@@ -1,6 +1,6 @@
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
-import { Bar, BarChart, CartesianGrid, Cell, ComposedChart, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { Bar, BarChart, CartesianGrid, Cell, ComposedChart, Line, LineChart, ReferenceArea, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import type { YAxisTickContentProps } from "recharts";
 import { downloadReportPdf, get, post } from "../api";
 import { isMappableStation, renderLocator, renderReportMap } from "../lib/report-static-map";
@@ -38,10 +38,31 @@ type Report = {
   modules: Record<string, Module>; groundwater?: Row;
   data_quality: { flags: Array<{ id: string; severity: string; message: string; modules: string[] }>; not_assessed: Array<{ module: string; status: string; reason: string }> };
   references: Array<{ name: string; url?: string | null }>;
-  findings?: Array<{ rule_id: string; evidence_type: string; confidence: string; observation: string }>;
-  integrated_assessment?: Array<{ combination: string; what_data_show: string; evidence_type: string; spatial_reference: string; confidence: string; rule_ids: string[] }>;
+  findings?: Array<{ rule_id: string; evidence_type: string; confidence: string; confidence_reason?: string; observation: string }>;
+  integrated_assessment?: Association[];
+  water_cycle?: WaterCycle;
+  water_anomalies?: WaterAnomalies;
+  confidence_rules?: Array<{ rules: string; finding: string; basis: string; top: string; moderate: string; low: string }>;
   sector_priorities?: Array<{ sector: string; issue_and_location: string; evidence: string; rule_ids?: string[]; suggested_response: string; status: string; validation: string }>;
   cache: { hit: boolean };
+};
+
+type WaterCycleVariable = {
+  key: string; label: string; unit: string; months_with_data: number; complete_cycle: boolean;
+  peak_month: string; trough_month: string; peak_index: number; trough_index: number; lag_after_rain_peak_months: number | null;
+};
+type WaterAnomalyRow = {
+  key: string; label: string; unit: string; mode: "pct" | "abs"; mean: number;
+  values: Record<string, number>; anomalies: Record<string, number>; trend_per_year: number | null;
+  n_years: number; highest_year: number; lowest_year: number;
+};
+type WaterAnomalies = { years: number[]; rows: WaterAnomalyRow[]; note?: string };
+type WaterCycle = { months: Row[]; variables: WaterCycleVariable[]; rain_peak_index: number | null; note?: string };
+
+type Association = {
+  combination: string; what_data_show: string; evidence_type: string; spatial_reference: string; confidence: string; rule_ids: string[];
+  test?: "temporal" | "interannual" | "spatial" | "none"; status?: "established" | "weak" | "not_established" | "insufficient_data" | "not_assessed";
+  inference?: string; site_implication?: string; requirement?: string; method?: string; statistics?: Row;
 };
 
 declare global { interface Window { __TERRAPULSE_REPORT_READY__?: boolean; __TERRAPULSE_REPORT_ERROR__?: string | null; __TERRAPULSE_REPORT_PENDING__?: number; } }
@@ -189,6 +210,18 @@ function BrandLogo({ src, name, className }: { src: string; name: string; classN
   return failedSrc === src
     ? <span className="report-brand-wordmark">{name}</span>
     : <img className={`report-brand-logo ${className}`} src={src} alt={name} onError={() => setFailedSrc(src)} />;
+}
+
+/* Cover illustration: stacked analysis layers (served from /public). Hidden if the file is missing. */
+const COVER_ART_SRC = "/report-cover-art.webp";
+function CoverArt() {
+  const [failed, setFailed] = useState(false);
+  if (failed) return null;
+  return (
+    <figure className="report-cover-art" aria-hidden="true">
+      <img src={COVER_ART_SRC} alt="" onError={() => setFailed(true)} />
+    </figure>
+  );
 }
 
 /* ---------- Pure helpers (formatting & interpretation; no recalculated indicators) ---------- */
@@ -445,6 +478,44 @@ function InsightBlock({ observation, interpretation, relevance }: { observation?
   );
 }
 
+const ASSOCIATION_STATUS: Record<string, { label: string; tone: string }> = {
+  established: { label: "Association supported", tone: "ok" },
+  weak: { label: "Partial association", tone: "partial" },
+  not_established: { label: "Not supported by the data", tone: "no" },
+  insufficient_data: { label: "Insufficient data to test", tone: "na" },
+  not_assessed: { label: "Not yet tested", tone: "na" },
+};
+const ASSOCIATION_TEST: Record<string, string> = {
+  temporal: "Tested over time (monthly series)",
+  interannual: "Tested over time (year to year)",
+  spatial: "Tested spatially (pixel overlay)",
+  none: "Not tested",
+};
+
+/** One cross-indicator association: evidence → inference → site meaning → what would strengthen it. */
+function AssociationCard({ row }: { row: Association }) {
+  const status = ASSOCIATION_STATUS[row.status ?? ""] ?? { label: "Described only", tone: "na" };
+  const nextLabel = row.status === "established" || row.status === "weak" ? "Next step" : row.test === "temporal" ? "Why not mapped, and what would map it" : "What is needed to test it";
+  return (
+    <article className="report-association">
+      <header>
+        <h5>{row.combination}</h5>
+        <span className={`report-assoc-status is-${status.tone}`}>{status.label}</span>
+      </header>
+      <p className="report-assoc-meta">
+        {ASSOCIATION_TEST[row.test ?? "none"] ?? "Described only"} · {row.evidence_type} · Confidence: {humanise(row.confidence) || "—"}
+      </p>
+      <dl>
+        <div><dt><Icon name="data" size={14} />What the data show</dt><dd>{row.what_data_show}</dd></div>
+        {row.inference && <div><dt><Icon name="insight" size={14} />What we can infer</dt><dd>{row.inference}</dd></div>}
+        {row.site_implication && <div><dt><Icon name="setting" size={14} />What it means for the site</dt><dd>{row.site_implication}</dd></div>}
+        {row.requirement && <div><dt><Icon name="decision" size={14} />{nextLabel}</dt><dd>{row.requirement}</dd></div>}
+      </dl>
+      {row.method && <p className="report-assoc-method"><b>Method:</b> {row.method}</p>}
+    </article>
+  );
+}
+
 function ChartReading({ children }: { children?: ReactNode }) {
   if (!children) return null;
   return <p className="report-chart-reading">{children}</p>;
@@ -689,49 +760,163 @@ export function alignRainfallSoilMoisture(climateMonthly: Row[], soilMonthly: Ro
   };
 }
 
-const SOIL_LAYER_LABELS = ["0–7 cm", "7–28 cm", "28–100 cm"];
-const SOIL_LAYER_FALLBACK_COLORS = ["#7fb38a", "#3f8a6d", "#17324d"];
 
-function RainfallSoilMoistureTrend({ alignment }: { alignment: RainSoilAlignment }) {
-  const { rows, layers, peakRain, peakSoil, lags, period, completeYears } = alignment;
-  const layerColor = (index: number) => SOIL_MOISTURE_DEPTH_SERIES[index]?.color ?? SOIL_LAYER_FALLBACK_COLORS[index];
-  const lagText = (lag: number) => lag === 0 ? "same month" : `${lag}-month lag`;
+/* Water-cycle calendar: one row per indicator, ordered along the flow of water. Each cell shows the
+   calendar-month mean; its shade runs from pale to the indicator's own colour over that row's range. */
+const WATER_CYCLE_ROWS: Array<{ key: string; label: string; unit: string; digits: number; color: [number, number, number] }> = [
+  { key: "rain", label: "Rainfall", unit: "mm", digits: 0, color: [31, 97, 140] },
+  { key: "sm0", label: "Soil moisture 0–7 cm", unit: "m³/m³", digits: 2, color: [138, 90, 43] },
+  { key: "sm1", label: "Soil moisture 7–28 cm", unit: "m³/m³", digits: 2, color: [138, 90, 43] },
+  { key: "sm2", label: "Soil moisture 28–100 cm", unit: "m³/m³", digits: 2, color: [138, 90, 43] },
+  { key: "green_km2", label: "Green cover", unit: "km²", digits: 2, color: [63, 133, 58] },
+  { key: "water_km2", label: "Surface water", unit: "km²", digits: 2, color: [8, 132, 178] },
+  { key: "well_level_m", label: "Well level vs mean", unit: "m", digits: 1, color: [107, 79, 160] },
+];
+const CYCLE_PALE: [number, number, number] = [246, 248, 247];
+function cycleShade(value: number, color: [number, number, number]): CSSProperties {
+  const t = 0.08 + 0.92 * Math.max(0, Math.min(1, value));
+  const mix = CYCLE_PALE.map((c, i) => Math.round(c + (color[i] - c) * t));
+  const luminance = (0.2126 * mix[0] + 0.7152 * mix[1] + 0.0722 * mix[2]) / 255;
+  return { background: `rgb(${mix.join(",")})`, color: luminance < 0.55 ? "#ffffff" : "#17324d" };
+}
+
+function WaterCycleFigure({ cycle }: { cycle: WaterCycle }) {
+  const byKey = new Map(cycle.variables.map(v => [v.key, v]));
+  const rows = WATER_CYCLE_ROWS.filter(row => byKey.has(row.key));
+  if (rows.length < 2) return null;
+  const months = cycle.months;
+  const cellText = (key: string, value: unknown, digits: number) => {
+    const n = num(value);
+    if (n == null) return "";
+    return key === "well_level_m" && n > 0 ? `+${fmt(n, digits)}` : fmt(n, digits);
+  };
+  const lagText = (v: WaterCycleVariable) => v.key === "rain" || v.lag_after_rain_peak_months == null ? "—"
+    : v.lag_after_rain_peak_months === 0 ? "same month" : `+${v.lag_after_rain_peak_months} mo`;
   return (
-    <figure className="report-chart report-chart-wide report-trend-chart">
-      <figcaption>Mean monthly rainfall and soil moisture by depth{period ? ` (${period})` : ""}</figcaption>
-      <div className="report-chart-plot report-panel-280">
-        <ResponsiveContainer>
-          <ComposedChart data={rows} margin={{ top: 12, right: 8, bottom: 14, left: 4 }}>
-            <CartesianGrid stroke="#e4e9e5" vertical={false} />
-            <XAxis dataKey="month" height={45} label={chartXAxisLabel("Month")} tick={{ fontSize: 11, fill: "#69756f" }} interval={0} />
-            <YAxis yAxisId="rain" width={85} tick={{ fontSize: 11, fill: "#69756f" }} tickFormatter={(value: number) => fmt(value, 0)}
-              label={{ value: "Rainfall (mm/month)", angle: -90, position: "insideLeft", offset: 10, style: { fontSize: 11, fill: "#69756f" } }} />
-            <YAxis yAxisId="sm" orientation="right" width={85} domain={["auto", "auto"]} tick={{ fontSize: 11, fill: "#69756f" }} tickFormatter={(value: number) => fmt(value, 2)}
-              label={{ value: "Soil moisture (m³/m³)", angle: 90, position: "insideRight", offset: 10, style: { fontSize: 11, fill: "#69756f" } }} />
-            <Tooltip content={<ReportTooltip />} />
-            <Line yAxisId="rain" dataKey="rain" name="Mean rainfall (mm/month)" stroke={CLIMATE_CHART_COLORS.rainfall} strokeWidth={2.2} strokeDasharray="5 3" dot={{ r: 2 }} connectNulls={false} isAnimationActive={false} />
-            {layers.map(index => (
-              <Line key={index} yAxisId="sm" dataKey={`sm${index}`} name={`Mean soil moisture ${SOIL_LAYER_LABELS[index]} (m³/m³)`}
-                stroke={layerColor(index)} strokeWidth={index === 2 ? 2.6 : 1.8} dot={{ r: 2 }} connectNulls={false} isAnimationActive={false} />
-            ))}
-          </ComposedChart>
-        </ResponsiveContainer>
+    <figure className="report-chart report-chart-wide report-cycle">
+      <figcaption>Water-cycle calendar: mean value of each indicator by calendar month</figcaption>
+      <div className="report-cycle-scroll">
+        <table className="report-cycle-grid">
+          <thead>
+            <tr>
+              <th scope="col" className="report-cycle-label">Indicator (unit)</th>
+              {months.map(m => <th key={String(m.month)} scope="col">{String(m.month)}</th>)}
+              <th scope="col" className="report-cycle-stat">Highest</th>
+              <th scope="col" className="report-cycle-stat">Lowest</th>
+              <th scope="col" className="report-cycle-stat">Lag after rain</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map(row => {
+              const v = byKey.get(row.key)!;
+              return (
+                <tr key={row.key}>
+                  <th scope="row" className="report-cycle-label">
+                    <i className="report-cycle-key" style={{ background: `rgb(${row.color.join(",")})` }} />
+                    {row.label} <span className="report-cycle-unit">({row.unit})</span>
+                  </th>
+                  {months.map((m, mi) => {
+                    const scaled = num(m[`${row.key}_n`]);
+                    const text = cellText(row.key, m[row.key], row.digits);
+                    const title = `${row.label}, ${MONTH_FULL[mi]}: ${text ? `${text} ${row.unit}` : "not enough data"}`;
+                    if (scaled == null || !text) return <td key={mi} className="report-cycle-cell is-empty" title={title} aria-label={title} />;
+                    return (
+                      <td key={mi} className={`report-cycle-cell${mi === v.peak_index ? " is-peak" : ""}`}
+                        style={cycleShade(scaled, row.color)} title={title} aria-label={title}>{text}</td>
+                    );
+                  })}
+                  <td className="report-cycle-stat">{v.peak_month.slice(0, 3)}</td>
+                  <td className="report-cycle-stat">{v.trough_month.slice(0, 3)}</td>
+                  <td className="report-cycle-stat">{lagText(v)}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
       </div>
-      <div className="report-chart-legend">
-        <span><i className="report-moving-average-swatch" style={{ borderTopColor: CLIMATE_CHART_COLORS.rainfall }} />Mean monthly rainfall</span>
-        {layers.map(index => <span key={index}><i style={{ background: layerColor(index), height: 3 }} />Soil moisture {SOIL_LAYER_LABELS[index]}</span>)}
+      <div className="report-chart-legend report-cycle-legend">
+        <span>Darker shade = higher value within each row</span>
+        <span><i className="report-cycle-swatch-peak" />Highest month</span>
+        <span><i className="report-cycle-swatch-empty" />Not enough data</span>
       </div>
-      {peakRain != null && layers.some(index => lags[index] != null) && (
-        <p className="report-timing-callout">
-          <strong>Seasonal timing:</strong> mean monthly rainfall peaks in {MONTH_FULL[peakRain]};{" "}
-          {layers.filter(index => lags[index] != null && peakSoil[index] != null)
-            .map(index => `soil moisture ${SOIL_LAYER_LABELS[index]} peaks in ${MONTH_FULL[peakSoil[index]!]} (${lagText(lags[index]!)})`).join("; ")}.
-        </p>
-      )}
       <FigureNotes
-        note={`Each point is the mean for that calendar month across ${completeYears ? "available observations in complete calendar years" : "available years, including partial years"}. Sample counts can differ between variables and months. Peak-month lag compares the mean curves, not individual-year lags, and is omitted when a month is missing or the peak is tied. Lag is measured forward around the annual cycle. Rainfall uses the left axis and soil moisture the right; compare timing, not magnitudes across axes.`}
-        source={SOURCES.era5Combined.label}
-        sourceUrl={SOURCES.era5Combined.url}
+        note={`${cycle.note ?? ""} Shading is relative within each row, so compare timing between rows; the numbers give the actual monthly means. Wells are read only a few times a year, so most well months are empty.`}
+        source={`${SOURCES.era5Combined.label}; ${SOURCES.water.label}; ${SOURCES.ndvi.label}; ${SOURCES.groundwater.label}`}
+      />
+    </figure>
+  );
+}
+
+/* Year-to-year departures from the period average, one row per indicator. Positive = more water than average. */
+const ANOMALY_WET: [number, number, number] = [31, 97, 140];
+const ANOMALY_DRY: [number, number, number] = [233, 18, 39];
+const ANOMALY_MID: [number, number, number] = [241, 242, 240];
+function anomalyShade(value: number, maxAbs: number): CSSProperties {
+  const t = maxAbs > 0 ? Math.min(1, Math.abs(value) / maxAbs) : 0;
+  const end = value >= 0 ? ANOMALY_WET : ANOMALY_DRY;
+  const mix = ANOMALY_MID.map((c, i) => Math.round(c + (end[i] - c) * t));
+  const luminance = (0.2126 * mix[0] + 0.7152 * mix[1] + 0.0722 * mix[2]) / 255;
+  return { background: `rgb(${mix.join(",")})`, color: luminance < 0.55 ? "#ffffff" : "#17324d" };
+}
+const signed = (value: number, digits: number) => {
+  const rounded = Number(Math.abs(value).toFixed(digits));
+  return rounded === 0 ? fmt(0, digits) : `${value > 0 ? "+" : "−"}${fmt(rounded, digits)}`;
+};
+const anomalyText = (row: WaterAnomalyRow, value: number) => row.mode === "pct" ? `${signed(value, 0)}%` : signed(value, 1);
+const isWellRow = (row: WaterAnomalyRow) => row.key.startsWith("well_");
+const anomalyMean = (row: WaterAnomalyRow) => isWellRow(row) ? `${fmt(row.mean, 1)} m bgl` : `${fmt(row.mean, row.unit === "m³/m³" ? 3 : row.unit === "mm" ? 0 : 2)} ${row.unit}`;
+const anomalyTrend = (row: WaterAnomalyRow) => row.trend_per_year == null ? "—"
+  : row.mode === "pct" ? `${signed(row.trend_per_year, 1)}%/yr` : `${signed(row.trend_per_year, 2)} m/yr`;
+
+function WaterAnomalyFigure({ data }: { data: WaterAnomalies }) {
+  if (!data.rows.length || data.years.length < 3) return null;
+  return (
+    <figure className="report-chart report-chart-wide report-cycle report-anomaly">
+      <figcaption>Year-to-year departures from the period average (positive = more water than average)</figcaption>
+      <div className="report-cycle-scroll">
+        <table className="report-cycle-grid">
+          <thead>
+            <tr>
+              <th scope="col" className="report-cycle-label">Indicator (unit of departure)</th>
+              {data.years.map(year => <th key={year} scope="col">{year}</th>)}
+              <th scope="col" className="report-cycle-stat report-anomaly-mean">Average</th>
+              <th scope="col" className="report-cycle-stat">Trend</th>
+            </tr>
+          </thead>
+          <tbody>
+            {data.rows.map(row => {
+              const maxAbs = Math.max(...Object.values(row.anomalies).map(Math.abs));
+              return (
+                <tr key={row.key}>
+                  <th scope="row" className="report-cycle-label">
+                    {row.label} <span className="report-cycle-unit">({row.mode === "pct" ? "%" : "m"})</span>
+                  </th>
+                  {data.years.map(year => {
+                    const anomaly = row.anomalies[String(year)];
+                    const value = row.values[String(year)];
+                    if (anomaly == null || value == null) {
+                      const title = `${row.label}, ${year}: not enough data`;
+                      return <td key={year} className="report-cycle-cell is-empty" title={title} aria-label={title} />;
+                    }
+                    const actual = isWellRow(row) ? `${fmt(value, 1)} m bgl` : `${fmt(value, row.unit === "m³/m³" ? 3 : row.unit === "mm" ? 0 : 2)} ${row.unit}`;
+                    const title = `${row.label}, ${year}: ${actual} (${anomalyText(row, anomaly)}${row.mode === "pct" ? "" : " m"} vs average)`;
+                    return <td key={year} className="report-cycle-cell" style={anomalyShade(anomaly, maxAbs)} title={title} aria-label={title}>{anomalyText(row, anomaly)}</td>;
+                  })}
+                  <td className="report-cycle-stat report-anomaly-mean">{anomalyMean(row)}</td>
+                  <td className="report-cycle-stat">{anomalyTrend(row)}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      <div className="report-chart-legend report-cycle-legend">
+        <span className="report-anomaly-ramp"><i />Below average (less water) · near average · above average (more water)</span>
+        <span><i className="report-cycle-swatch-empty" />Not enough data</span>
+      </div>
+      <FigureNotes
+        note={`${data.note ?? ""} Shading is scaled within each row. Hover a cell for the actual value.`}
+        source={`${SOURCES.era5Combined.label}; ${SOURCES.water.label}; ${SOURCES.ndvi.label}; ${SOURCES.groundwater.label}`}
       />
     </figure>
   );
@@ -847,25 +1032,79 @@ function GroundwaterSeasonalElevation({ rows, axis }: { rows: Row[]; axis: Groun
   );
 }
 
+/* A month has "no value" when it was not observed (no imagery, all pixels cloud-masked or not downloaded);
+   it is a true zero when it was observed and nothing was detected. The two are drawn differently. */
+const NO_OBSERVATION_STATUSES = new Set(["not_downloaded", "no_imagery", "all_invalid", "invalid", "no_data"]);
+function isUnobserved(row: Row, keyName: string) {
+  const value = num(row[keyName]);
+  const observed = num(row.observed_pct);
+  return value == null || NO_OBSERVATION_STATUSES.has(String(row.status ?? "")) || (observed != null && observed <= 0);
+}
+function niceCeil(value: number) {
+  if (!(value > 0)) return 1;
+  const power = 10 ** Math.floor(Math.log10(value));
+  const step = [1, 2, 2.5, 5, 10].find(f => f * power >= value) ?? 10;
+  return step * power;
+}
+
+function MonthlyAreaTooltip({ active, payload, label, unit }: { active?: boolean; payload?: any[]; label?: ReactNode; unit: string }) {
+  if (!active || !payload?.length) return null;
+  const row: Row = payload[0]?.payload ?? {};
+  const observed = num(row.observed_pct);
+  return (
+    <div className="report-chart-tooltip">
+      <b>{label}</b>
+      {row.no_observation
+        ? <div>No valid observation{row.status ? ` (${String(row.status).replace(/_/g, " ")})` : ""}</div>
+        : <>
+            <div>{unit}: {fmt(row.chart_value, 2)}{num(row.chart_value) === 0 ? " (observed, none detected)" : ""}</div>
+            {observed != null && <div>Clear-sky coverage: {fmt(observed, 0)}%</div>}
+          </>}
+      {payload.filter((item: any) => item.dataKey !== "chart_value" && item.dataKey !== "no_data_band" && num(item.value) != null)
+        .map((item: any) => <div key={String(item.dataKey)} style={{ color: item.color }}>{item.name}: {fmt(item.value, 2)}</div>)}
+    </div>
+  );
+}
+
 function MonthlyAreaTrend({ title, rows, keyName, coveragePalette, unit, note, source, sourceUrl, reading }: {
   title: string; rows: Row[]; keyName: "vegetation_km2" | "water_km2";
   coveragePalette: Record<string, { label: string; color: string }>; unit: string;
   note?: string; source?: string; sourceUrl?: string; reading?: ReactNode;
 }) {
-  const data: Row[] = withThreeMonthAverage(rows as Array<Row & { month: string }>, row => row[keyName] as number | null).map((row): Row => ({ ...row, chart_value: row[keyName] ?? 0 }));
-  if (!data.some(row => typeof row[keyName] === "number")) return null;
-  const coverageColor = (value: any) => value == null || !Number.isFinite(value) || value <= 0 ? coveragePalette.none.color : value >= 90 ? coveragePalette.high.color : coveragePalette.partial.color;
+  const base: Row[] = withThreeMonthAverage(rows as Array<Row & { month: string }>, (row: Row) => (isUnobserved(row, keyName) ? null : row[keyName]) as number | null);
+  const observedValues = base.filter(row => !isUnobserved(row, keyName)).map(row => num(row[keyName]) ?? 0);
+  if (!observedValues.length) return null;
+  const top = niceCeil(Math.max(...observedValues));
+  const data: Row[] = base.map((row): Row => {
+    const missing = isUnobserved(row, keyName);
+    return { ...row, no_observation: missing, chart_value: missing ? null : num(row[keyName]) };
+  });
+  // consecutive unobserved months become one continuous shaded window
+  const gaps: Array<[string, string]> = [];
+  data.forEach((row, index) => {
+    if (!row.no_observation) return;
+    if (index > 0 && data[index - 1].no_observation) gaps[gaps.length - 1][1] = String(row.month);
+    else gaps.push([String(row.month), String(row.month)]);
+  });
+  const unobserved = data.filter(row => row.no_observation).length;
+  const zeros = data.filter(row => row.chart_value === 0).length;
+  const coverageColor = (value: any) => value == null || !Number.isFinite(value) ? coveragePalette.partial.color : value >= 90 ? coveragePalette.high.color : coveragePalette.partial.color;
   return (
     <figure className="report-chart report-chart-wide">
       <figcaption>{title}</figcaption>
       <div className="report-chart-plot report-panel-210">
         <ResponsiveContainer>
-          <ComposedChart data={data} margin={{ top: 12, right: 20, bottom: 14, left: 6 }}>
+          <ComposedChart data={data} margin={{ top: 12, right: 20, bottom: 14, left: 6 }} barCategoryGap="12%">
             <CartesianGrid stroke="#dfe6e0" vertical={false} />
             <XAxis dataKey="month" height={45} label={chartXAxisLabel("Year-Month")} tick={{ fontSize: 11, fill: "#69756f" }} minTickGap={28} />
-            <YAxis width={85} label={chartYAxisLabel(unit)} tick={{ fontSize: 11, fill: "#69756f" }} tickFormatter={(value: number) => fmt(value, 1)} />
-            <Tooltip content={<ReportTooltip />} />
-            <Bar dataKey="chart_value" name={unit} maxBarSize={18} isAnimationActive={ANIMATE}>
+            <YAxis width={85} domain={[0, top]} allowDataOverflow label={chartYAxisLabel(unit)} tick={{ fontSize: 11, fill: "#69756f" }} tickFormatter={(value: number) => fmt(value, 1)} />
+            <Tooltip content={<MonthlyAreaTooltip unit={unit} />} />
+            {/* shaded window = run of months with no valid observation */}
+            {gaps.map(([start, end]) => (
+              <ReferenceArea key={start} x1={start} x2={end} fill={coveragePalette.none.color} fillOpacity={0.45} stroke="none" ifOverflow="hidden" />
+            ))}
+            {/* an observed zero is kept visible as a thin stub on the baseline; unobserved months draw nothing */}
+            <Bar dataKey="chart_value" name={unit} maxBarSize={18} minPointSize={(value: any) => (value === 0 ? 3 : 0)} isAnimationActive={ANIMATE}>
               {data.map((row, index) => <Cell key={index} fill={coverageColor(row.observed_pct)} />)}
             </Bar>
             <MovingAverageLine />
@@ -873,11 +1112,17 @@ function MonthlyAreaTrend({ title, rows, keyName, coveragePalette, unit, note, s
         </ResponsiveContainer>
       </div>
       <div className="report-chart-legend">
-        {Object.values(coveragePalette).map(item => <span key={item.label}><i style={{ background: item.color }} />{item.label}</span>)}
+        <span><i style={{ background: coveragePalette.high.color }} />{coveragePalette.high.label}</span>
+        <span><i style={{ background: coveragePalette.partial.color }} />{coveragePalette.partial.label}</span>
+        <span><i style={{ background: coveragePalette.none.color, opacity: 0.6, width: 18, height: 12 }} />No valid observation (cloud, no imagery)</span>
+        <span><i className="report-zero-stub" style={{ background: coveragePalette.high.color }} />Observed, none detected (0)</span>
         <span><i className="report-moving-average-swatch" />3-month moving average</span>
       </div>
       <ChartReading>{reading}</ChartReading>
-      <FigureNotes note={note} source={source} sourceUrl={sourceUrl} />
+      <FigureNotes
+        note={[note, `Shaded windows mark ${unobserved} month${unobserved === 1 ? "" : "s"} with no valid observation, so no value is plotted; a thin bar on the baseline marks ${zeros} month${zeros === 1 ? "" : "s"} that ${zeros === 1 ? "was" : "were"} observed with nothing detected. The moving average skips unobserved months.`].filter(Boolean).join(" ")}
+        source={source} sourceUrl={sourceUrl}
+      />
     </figure>
   );
 }
@@ -1129,16 +1374,33 @@ function useReportMapResources(geometry: any): MapResources {
   return resources.geometry === geometry ? resources : { context: null, basemap: null, osmBasemap: null, error: "" };
 }
 
-function MapLegend({ legend }: { legend: any }) {
+type DataRange = { min?: number | null; max?: number | null; unit?: string; digits?: number };
+
+function MapLegend({ legend, dataRange }: { legend: any; dataRange?: DataRange }) {
   if (!legend || typeof legend !== "object") return null;
   if (legend.type === "ramp" && Array.isArray(legend.stops)) {
+    // The rendered colour ramp may be stretched to the central range of values; when the data extend beyond it,
+    // say so instead of implying the ramp ends are the data minimum and maximum.
+    const digits = dataRange?.digits ?? 2;
+    const tolerance = 10 ** -digits;
+    const lo = num(legend.min), hi = num(legend.max), dataLo = num(dataRange?.min), dataHi = num(dataRange?.max);
+    const clippedLow = lo != null && dataLo != null && dataLo < lo - tolerance;
+    const clippedHigh = hi != null && dataHi != null && dataHi > hi + tolerance;
+    const unit = legend.unit ?? dataRange?.unit ?? "";
     return (
-      <div className="report-map-legend-note" aria-label={legend.title ?? "Map legend"}>
-        <b>{legend.title}</b>
-        <span>{legend.minLabel ?? fmt(legend.min)} {legend.unit ?? ""}</span>
-        <i className="report-map-ramp" style={{ background: `linear-gradient(90deg, ${legend.stops.map((stop: any) => `${stop[1]} ${stop[0] * 100}%`).join(",")})` }} />
-        <span>{legend.maxLabel ?? fmt(legend.max)} {legend.unit ?? ""}</span>
-      </div>
+      <>
+        <div className="report-map-legend-note" aria-label={legend.title ?? "Map legend"}>
+          <b>{legend.title}</b>
+          <span>{clippedLow ? "≤ " : ""}{legend.minLabel ?? fmt(legend.min)} {unit}</span>
+          <i className="report-map-ramp" style={{ background: `linear-gradient(90deg, ${legend.stops.map((stop: any) => `${stop[1]} ${stop[0] * 100}%`).join(",")})` }} />
+          <span>{clippedHigh ? "≥ " : ""}{legend.maxLabel ?? fmt(legend.max)} {unit}</span>
+        </div>
+        {(clippedLow || clippedHigh) && (
+          <p className="report-map-legend-range">
+            Colours are stretched to the main range of values for contrast; the full range is {fmt(dataLo, digits)}–{fmt(dataHi, digits)}{unit ? ` ${unit}` : ""}. Values outside the stretch take the end colours.
+          </p>
+        )}
+      </>
     );
   }
   const items = Array.isArray(legend.items) ? legend.items : [];
@@ -1154,7 +1416,8 @@ function MapLegend({ legend }: { legend: any }) {
   );
 }
 
-function InteractiveMap({ title, geometry, src, hillshadeSrc, contours, opacity = 1, stations = NO_STATIONS, vector, runoff, catchment, extraLegend, legendText, overview = false, missingLayer = false, note, source, sourceUrl, compact = false }: {
+function InteractiveMap({ title, geometry, src, hillshadeSrc, contours, opacity = 1, stations = NO_STATIONS, vector, runoff, catchment, extraLegend, legendText, overview = false, missingLayer = false, note, source, sourceUrl, compact = false, dataRange }: {
+  dataRange?: DataRange;
   title: string; geometry?: any; src?: string; hillshadeSrc?: string; contours?: Row; opacity?: number; stations?: Row[]; vector?: Row; runoff?: RunoffNetwork; catchment?: CatchmentFeature | null; extraLegend?: ReactNode;
   legendText?: string; overview?: boolean; missingLayer?: boolean; note?: string; source?: string; sourceUrl?: string; compact?: boolean;
 }) {
@@ -1243,7 +1506,7 @@ function InteractiveMap({ title, geometry, src, hillshadeSrc, contours, opacity 
         <div className="report-map-frame report-map-placeholder">{mapRenderErrors.satellite || (resources.error ? "Map unavailable" : "Preparing map…")}</div>
       )}
       {result?.warnings?.map(warning => <p role="status" key={warning}>{warning}</p>)}
-      {result?.legend && <MapLegend legend={result.legend} />}
+      {result?.legend && <MapLegend legend={result.legend} dataRange={dataRange} />}
       {extraLegend}
       {vector && (
         <MapLegend legend={{
@@ -1402,11 +1665,11 @@ function GroundwaterStationMap({ geometry, stations, insideCount }: { geometry: 
   );
 }
 
-function MapFigure({ title, src, hillshadeSrc, contours, alt, legend, geometry, note, source, sourceUrl, compact = false }: {
-  title: string; src?: string; hillshadeSrc?: string; contours?: Row; alt: string; legend?: string; geometry?: any; note?: string; source?: string; sourceUrl?: string; compact?: boolean;
+function MapFigure({ title, src, hillshadeSrc, contours, alt, legend, geometry, note, source, sourceUrl, compact = false, dataRange }: {
+  title: string; src?: string; hillshadeSrc?: string; contours?: Row; alt: string; legend?: string; geometry?: any; note?: string; source?: string; sourceUrl?: string; compact?: boolean; dataRange?: DataRange;
 }) {
   if (!src) return null;
-  return <><InteractiveMap title={title} geometry={geometry} src={src} hillshadeSrc={hillshadeSrc} contours={contours} opacity={0.34} legendText={legend} missingLayer={!src} note={note} source={source} sourceUrl={sourceUrl} compact={compact} /><span className="sr-only">{alt}</span></>;
+  return <><InteractiveMap title={title} geometry={geometry} src={src} hillshadeSrc={hillshadeSrc} contours={contours} opacity={0.34} legendText={legend} missingLayer={!src} note={note} source={source} sourceUrl={sourceUrl} compact={compact} dataRange={dataRange} /><span className="sr-only">{alt}</span></>;
 }
 
 function VectorProfileMap({ title, analysisId, dataset, view = "principal", aoiGeometry, note, source, sourceUrl, compact = false }: {
@@ -1703,7 +1966,6 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
   const monsoonShare = monthlyRainTable.length ? total(monthlyRainTable.filter(r => r.idx >= 5 && r.idx <= 8).map(r => r.share_pct)) : null;
   const dryShare = monthlyRainTable.length ? total(monthlyRainTable.filter(r => r.idx >= 10 || r.idx <= 3).map(r => r.share_pct)) : null;
   const rainSoil = alignRainfallSoilMoisture(climateMonthly, soilMonthly, completeYears);
-  const soilLayersShown = rainSoil?.layers.length ?? 0;
   const completeYearCount = num(climate.summary?.complete_rainfall_years) ?? completeYears.length;
 
   /* --- Vegetation --- */
@@ -1798,6 +2060,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
   const executiveFindings = (report?.findings ?? []).slice(0, 8).map(finding => ({
     basis: basisPhrase(finding.evidence_type),
     confidence: humanise(finding.confidence),
+    confidenceReason: finding.confidence_reason ?? "",
     ruleId: finding.rule_id,
     text: finding.observation,
     chapter: FINDING_CHAPTERS[finding.rule_id.split("-")[0]],
@@ -1855,6 +2118,11 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
       behaviour: `${textureBehaviour(soilRow.name)}; ${group.steep ? "steeper gradients raise runoff velocity and erosion exposure" : "low gradients favour infiltration and ponding in hollows"}.`,
     })))
     : [];
+
+  /* --- Cross-indicator associations --- */
+  const associations = report?.integrated_assessment ?? [];
+  const supportedAssociations = associations.filter(row => row.status === "established" || row.status === "weak");
+  const untestedAssociations = associations.filter(row => row.status === "not_assessed" || row.status === "insufficient_data");
 
   /* --- Executive synthesis --- */
   const overallSentences = [
@@ -1919,6 +2187,8 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
               </span>
             </header>
 
+            <div className="report-cover-hero">
+            <div className="report-cover-text">
             <div className="report-cover-body">
               <p className="report-kicker">Environmental assessment report</p>
               <h1 id="report-overview-title">{siteName || "Environmental assessment"}</h1>
@@ -1929,6 +2199,9 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
             <div className="report-cover-figures">
               <p className="report-cover-label">Key figures</p>
               <GlanceStrip items={glanceItems} />
+            </div>
+            </div>
+            <CoverArt />
             </div>
 
             <footer className="report-cover-foot">
@@ -1991,7 +2264,10 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
                       <tr key={`${finding.ruleId}-${index}`}>
                         <th>{finding.text}</th>
                         <td>{finding.basis}</td>
-                        <td>{finding.confidence || "—"}</td>
+                        <td className="report-confidence-cell">
+                          <b>{finding.confidence || "—"}</b>
+                          {finding.confidenceReason && <small>{finding.confidenceReason}</small>}
+                        </td>
                         <td>{finding.chapter ? <a href={`#report-${finding.chapter}`}>{chapterTitle(finding.chapter)}</a> : "—"}</td>
                       </tr>
                     ))}
@@ -2374,6 +2650,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
                 legend={`EGM96 vertical datum · 15 m resolution${terrain.contours?.features?.length ? ` · ${fmt(terrainSummary.contour_interval_m)} m contours` : ""}`}
                 source={SOURCES.dtm.label}
                 sourceUrl={SOURCES.dtm.url}
+                dataRange={{ min: terrainSummary.elevation?.min, max: terrainSummary.elevation?.max, unit: "m", digits: 2 }}
                 compact
               />
               <MapFigure
@@ -2384,6 +2661,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
                 legend="Derived from 15 m DTM pixel gradients"
                 source={SOURCES.dtm.label}
                 sourceUrl={SOURCES.dtm.url}
+                dataRange={{ min: terrainSummary.slope?.min, max: terrainSummary.slope?.max, unit: "degrees", digits: 2 }}
                 compact
               />
             </div>
@@ -2537,12 +2815,12 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
               />
             </div>
 
-            {!rainSoil && <MonthlyRainfallTrend
+            <MonthlyRainfallTrend
               rows={climateMonthly}
-              note="Continuous monthly series with 3-month trailing moving average."
+              note="Continuous monthly series with 3-month trailing moving average. The seasonal rainfall and soil-moisture cycle is compared with surface water and groundwater in Section 7.3."
               source={SOURCES.era5.label}
               sourceUrl={SOURCES.era5.url}
-            />}
+            />
 
             {monthlyRainTable.length > 0 && (
               <div className="report-table-wrap">
@@ -2624,14 +2902,6 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
             ]} />
             <SoilMoistureHeatmapFigure soil={soil} />
 
-            {rainSoil && <>
-              <h4>4.5 Seasonal rainfall and soil-moisture cycle</h4>
-              <p className="report-runner-text">
-                Mean calendar-month rainfall and soil moisture at {soilLayersShown === 3 ? "three depths" : "the available depths"} are shown together to compare the timing of the seasonal wetting and drying cycle. These averages do not show changes between years.
-              </p>
-              <RainfallSoilMoistureTrend alignment={rainSoil} />
-            </>}
-
             <InsightBlock
               observation={monsoonShare != null ? `${pctText(monsoonShare, 0)} of mean annual rainfall falls in June–September${wettest ? `, ${pctText(wettest.share_pct, 0)} in ${MONTH_FULL[wettest.idx]} alone` : ""}; November–April supply ${pctText(dryShare, 0)}.` : undefined}
               interpretation={`Water availability in the area is strongly seasonal. ${completeYearCount ? `With ${completeYearCount} complete years of record, the data describe the seasonal cycle and year-to-year variation, not a long-term climate trend.` : ""}`}
@@ -2642,7 +2912,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
               <DecisionsBox lines={[
                 "Concentration of rainfall in a narrow monsoon window increases the value of rainwater harvesting, recharge structures and soil-moisture conservation.",
                 rainSoil?.lags[2] != null && rainSoil.lags[2] > 0
-                  ? `Mean deep soil moisture peaks ${rainSoil.lags[2]} month(s) after mean rainfall; field verification is needed before using this seasonal timing for planning.`
+                  ? `Mean deep soil moisture peaks ${rainSoil.lags[2]} month(s) after mean rainfall (Section 7.3); field verification is needed before using this seasonal timing for planning.`
                   : "Assess seasonal soil-moisture persistence using complete monthly records and field verification.",
               ]} />
 
@@ -2950,6 +3220,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
                 alt="Slope overview map"
                 source={SOURCES.dtm.label}
                 sourceUrl={SOURCES.dtm.url}
+                dataRange={{ min: terrainSummary.slope?.min, max: terrainSummary.slope?.max, unit: "degrees", digits: 2 }}
                 compact
               />
               {hasMultipleSoils && (
@@ -3007,42 +3278,78 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
               <p className="report-table-note">Joint slope–soil areas are not computed in this run; units are a screening framework, not a mapped classification.</p>
             </>}
 
-            <h4>{landscapeUnits.length ? "7.3" : "7.2"} Cross-indicator associations</h4>
-            {report.integrated_assessment && report.integrated_assessment.length > 0 ? (
-              <div className="report-table-wrap">
-                <table className="report-table report-table-text">
-                  <caption>Cross-indicator relationships evaluated for the assessment area</caption>
-                  <thead>
-                    <tr><th>Combination</th><th>What the data show</th><th>Analytical basis</th><th>Confidence</th></tr>
-                  </thead>
-                  <tbody>
-                    {report.integrated_assessment.map(row => (
-                      <tr key={row.combination}>
-                        <th>{row.combination}</th>
-                        <td>{row.what_data_show}</td>
-                        <td>{basisPhrase(row.evidence_type)}{row.spatial_reference ? ` · ${humanise(row.spatial_reference)}` : ""}</td>
-                        <td>{humanise(row.confidence) || "—"}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+            <h4>{landscapeUnits.length ? "7.3" : "7.2"} Water cycle and cross-indicator associations</h4>
+            <p className="report-runner-text">
+              Rainfall and soil moisture come from reanalysis grids larger than the area, and groundwater from regional wells, so none of them varies within the area. They are therefore compared with surface water and green cover over time: first as an average seasonal cycle, then as monthly and year-to-year tests. Each card separates what the data show from what can be inferred and what it means on the ground.
+            </p>
+
+            {report.water_cycle && report.water_cycle.variables.length > 1 && <>
+              <h5>Rainfall, soil moisture, surface water and groundwater compared</h5>
+              <p className="report-runner-text">
+                {(() => {
+                  const vars = report.water_cycle!.variables;
+                  const find = (key: string) => vars.find(v => v.key === key);
+                  const rain = find("rain"), deep = find("sm2") ?? find("sm1"), waterV = find("water_km2"), well = find("well_level_m"), green = find("green_km2");
+                  const lag = (v?: WaterCycleVariable) => v?.lag_after_rain_peak_months == null ? "" : v.lag_after_rain_peak_months === 0 ? " (same month)" : ` (${v.lag_after_rain_peak_months} month${v.lag_after_rain_peak_months === 1 ? "" : "s"} after rainfall)`;
+                  const parts = [
+                    rain && `Rainfall peaks in ${rain.peak_month}`,
+                    deep && `deep soil moisture in ${deep.peak_month}${lag(deep)}`,
+                    green && `green cover in ${green.peak_month}${lag(green)}`,
+                    waterV && `surface-water area in ${waterV.peak_month}${lag(waterV)}`,
+                    well && `well levels are highest in ${well.peak_month}${lag(well)}`,
+                  ].filter(Boolean);
+                  const lows = [deep && `deep soil moisture bottoms out in ${deep.trough_month}`, waterV && `surface water in ${waterV.trough_month}`, well && `wells are deepest in ${well.trough_month}`].filter(Boolean);
+                  return `${parts.join("; ")}.${lows.length ? ` At the other end of the cycle, ${lows.join(", ")}.` : ""} The gap between the rainfall peak and each later peak shows how long the landscape stores the monsoon.`;
+                })()}
+              </p>
+              <WaterCycleFigure cycle={report.water_cycle} />
+            </>}
+
+            {report.water_anomalies && report.water_anomalies.rows.length > 0 && report.water_anomalies.years.length >= 3 && <>
+              <h5>Year-to-year departures from the average</h5>
+              <p className="report-runner-text">
+                {(() => {
+                  const rows = report.water_anomalies!.rows;
+                  const find = (key: string) => rows.find(r => r.key === key);
+                  const rain = find("rain"), wellPre = find("well_pre"), waterRow = find("water_km2");
+                  const parts: string[] = [];
+                  if (rain) {
+                    parts.push(`Annual rainfall averaged ${fmt(rain.mean, 0)} mm; the wettest year was ${rain.highest_year} (${anomalyText(rain, rain.anomalies[String(rain.highest_year)])}) and the driest ${rain.lowest_year} (${anomalyText(rain, rain.anomalies[String(rain.lowest_year)])}).`);
+                    if (rain.trend_per_year != null) parts.push(`Across ${rain.n_years} years the rainfall trend is ${anomalyTrend(rain)}, ${Math.abs(rain.trend_per_year) < 1 ? "effectively flat" : rain.trend_per_year > 0 ? "an increase" : "a decrease"}; a record this short shows variability, not a climate trend.`);
+                  }
+                  if (waterRow) parts.push(`Surface water was most extensive in ${waterRow.highest_year} and least in ${waterRow.lowest_year}.`);
+                  if (wellPre && wellPre.trend_per_year != null) parts.push(`Pre-monsoon well levels ${wellPre.trend_per_year < -0.05 ? "fell" : wellPre.trend_per_year > 0.05 ? "rose" : "stayed broadly stable"} (${anomalyTrend(wellPre)}).`);
+                  parts.push("Reading down a column shows whether a wet or dry year carried through to soil, vegetation, open water and wells.");
+                  return parts.join(" ");
+                })()}
+              </p>
+              <WaterAnomalyFigure data={report.water_anomalies} />
+            </>}
+
+            <h5>Tested associations</h5>
+            {associations.length > 0 ? (
+              <div className="report-association-list">
+                {associations.map(row => <AssociationCard key={row.combination} row={row} />)}
               </div>
             ) : (
-              <p className="report-runner-text report-muted">No cross-indicator rules were evaluated in this run. Relationships described in this chapter are qualitative and have not been tested statistically.</p>
+              <p className="report-runner-text report-muted">No cross-indicator associations could be evaluated in this run. Relationships described in this chapter are qualitative and have not been tested.</p>
             )}
 
             <h4>{landscapeUnits.length ? "7.4" : "7.3"} Key uncertainties</h4>
             <ul className="report-limits-list report-runner-text">
               <li><b>Spatial resolution mismatch:</b> overlaying 10 m land cover, 15 m terrain and coarse regional soil and climate grids introduces boundary uncertainty.</li>
               {gwInsideCount === 0 && gwUnique.length > 0 && <li><b>Subsurface data gap:</b> without on-site wells, surface runoff corridors cannot be linked directly to local aquifer recharge.</li>}
-              <li><b>No causal testing:</b> co-occurring patterns (e.g. rainfall and green cover) are described, not statistically tested.</li>
+              <li><b>Association, not causation:</b> rank correlations show which indicators move together over time; most of them share the monsoon as a common driver, so moving together does not prove that one feeds the other.</li>
               <li><b>Indicative thresholds:</b> landscape units and vegetation masks rely on standard cut-offs rather than local field calibration.</li>
             </ul>
 
             <ChapterClose>
               <DecisionsBox lines={[
                 "Matching soil conservation, water harvesting and agricultural support to landscape units helps align interventions with local terrain and soil constraints.",
-                "Cross-indicator evidence is strongest for seasonal rainfall–moisture–vegetation dynamics and weakest for local groundwater recharge.",
+                supportedAssociations.length
+                  ? `The data support ${supportedAssociations.map(row => row.combination.toLowerCase()).join(" and ")}; use these links to target field checks, not as proof of cause.`
+                  : "None of the tested cross-indicator links is supported strongly enough to guide targeting on its own.",
+                untestedAssociations.length > 0 && `${untestedAssociations.map(row => row.combination).join(" and ")} could not be tested with the current data; see the steps in each card.`,
               ]} />
 
               <DataNoteBox
@@ -3161,6 +3468,29 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
                 <span>Indicative landscape units and seasonal vegetation masks rely on standard analytical thresholds without site-specific field calibration.</span>
               </li>
             </ul>
+
+            {(report.confidence_rules ?? []).length > 0 && <>
+              <h5>How confidence is rated</h5>
+              <p className="report-runner-text">
+                Each key finding in the executive summary carries a confidence rating set by the amount and quality of data behind it in this run, not by expert judgement. The rules below are applied automatically; the reason shown beside each rating states which limit was met or missed. A rating describes the record, not the accuracy of the underlying dataset: High climate confidence means a complete record of reanalysis estimates, not a local measurement. A chapter takes the lowest rating among its findings.
+              </p>
+              <div className="report-table-wrap">
+                <table className="report-table report-table-text report-confidence-rules">
+                  <caption>Confidence rules for key findings</caption>
+                  <thead>
+                    <tr><th>Finding</th><th>Based on</th><th>High</th><th>Moderate</th><th>Low</th></tr>
+                  </thead>
+                  <tbody>
+                    {(report.confidence_rules ?? []).map(rule => (
+                      <tr key={rule.rules}>
+                        <th>{rule.finding}<span className="report-cell-sub">{rule.rules}</span></th>
+                        <td>{rule.basis}</td><td>{rule.top}</td><td>{rule.moderate}</td><td>{rule.low}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>}
 
             {report.data_quality.not_assessed.length > 0 && (
               <>

@@ -69,14 +69,13 @@ vi.mock("./components/MapView", () => ({
     </div>;
   },
 }));
-vi.mock("./components/ResultsPanel", () => ({ default: ({ wetnessLegend, runoff, runId, selectedAreaProfileClass, groundwaterEnabled, reportReady }: {
+vi.mock("./components/ResultsPanel", () => ({ default: ({ wetnessLegend, runoff, runId, selectedAreaProfileClass, groundwaterEnabled }: {
   wetnessLegend?: { items: Array<{ label: string; color: string | null }> } | null;
   runoff?: { longest_corridor?: { aoi_length_km: number } | null } | null;
   runId?: string;
   selectedAreaProfileClass?: number | null;
   groundwaterEnabled?: boolean;
-  reportReady?: boolean;
-}) => <section className="results" data-testid="results-panel" data-run-id={runId} data-groundwater-enabled={groundwaterEnabled} data-report-ready={reportReady}><div data-testid="wetness-chart-legend">{wetnessLegend?.items[0]?.color ?? "missing"}</div>
+}) => <section className="results" data-testid="results-panel" data-run-id={runId} data-groundwater-enabled={groundwaterEnabled}><div data-testid="wetness-chart-legend">{wetnessLegend?.items[0]?.color ?? "missing"}</div>
   <div data-testid="runoff-summary">{runoff?.longest_corridor?.aoi_length_km ?? "missing"}</div>
   <div data-testid="profile-selection">{selectedAreaProfileClass ?? "none"}</div></section> }));
 vi.mock("./components/WorkspaceStatusBar", () => ({ default: ({ coverageVisible, onCoverageVisibleChange }: {
@@ -652,7 +651,6 @@ describe("ordered analysis batch", () => {
     await screen.findByText(/Ongoing process: .*Groundwater/, {}, { timeout: 5000 });
     await screen.findByText(/Groundwater groups 1\/2, API pages 3/, {}, { timeout: 5000 });
     expect(screen.getByTestId("results-panel").getAttribute("data-groundwater-enabled")).toBe("false");
-    expect(screen.getByTestId("results-panel").getAttribute("data-report-ready")).toBe("false");
     expect((screen.getByRole("button", { name: "Full report" }) as HTMLButtonElement).disabled).toBe(true);
     await screen.findByRole("checkbox", { name: "Elevation (m)" }, { timeout: 5000 });
     const landCover = await screen.findByRole("checkbox", { name: "Annual Land cover" }, { timeout: 5000 });
@@ -784,8 +782,7 @@ describe("ordered analysis batch", () => {
     expect(screen.getByText("4/5 finished · Ongoing process: Groundwater · Groundwater groups 1/2, API pages 3 · Queued: None")).toBeTruthy();
     await act(async () => { releaseGroundwater({ result: {}, observations_updated: 0, districts: 1, failed_requests: 0, elevation_sampling: { sampled: 0, missing: 0 } }); });
     expect(screen.getByTestId("results-panel").getAttribute("data-groundwater-enabled")).toBe("true");
-    await waitFor(() => expect(screen.getByTestId("results-panel").getAttribute("data-report-ready")).toBe("true"));
-    expect((screen.getByRole("button", { name: "Full report" }) as HTMLButtonElement).disabled).toBe(false);
+    await waitFor(() => expect((screen.getByRole("button", { name: "Full report" }) as HTMLButtonElement).disabled).toBe(false));
     const openReport = vi.spyOn(window, "open").mockReturnValue(null);
     fireEvent.click(screen.getByRole("button", { name: "Full report" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Site name" }), { target: { value: "Test site" } });

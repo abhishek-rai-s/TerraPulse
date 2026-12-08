@@ -1520,7 +1520,6 @@ export default function App() {
             activeProduct={analysisProduct} onProductChange={setAnalysisProduct}
             geometry={climateSelection?.geometry ?? geom} startYear={climateSelection?.startYear ?? y0} endYear={climateSelection?.endYear ?? y1}
             runId={analysisBatch?.run_id ?? undefined}
-            reportReady={!!reportReady}
             />
           </AnalysisPanelBoundary>
         </>}
