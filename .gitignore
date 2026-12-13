@@ -1,24 +1,55 @@
+# --- Python ---
 .venv/
+venv/
 __pycache__/
+*.py[cod]
 .pytest_cache/
-node_modules/
-frontend/dist/
+.ruff_cache/
+.mypy_cache/
 /.tmp-pytest-*/
 **/.tmp-pytest-*/
-/groundwater_spatial_results.csv
-/groundwater_all_retrieved.csv
+
+# --- Node / frontend build ---
+node_modules/
+frontend/dist/
+dist/
+.vite/
+.vitest-cache/
+.vercel/
+
+# --- OS / IDE ---
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# --- Secrets / local env ---
+.env
+.env.*
+!.env.example
+.cdsapirc
+.share/
+
+# --- Data, caches and run outputs (never committed) ---
 data/
 !data/
 data/*
 !data/rainfall/
 data/rainfall/*
 data/climate/
-.env
-.env.*
-!.env.example
-.share/
-.cdsapirc
+cache/
+tmp/
+/run_logs/
 *.sqlite*
 *.zarr/
 *.partial
-/run_logs/
+*.tif
+*.tiff
+*.vrt
+*.pkl
+*.npy
+*.pmtiles
+reports/*.pdf
+/groundwater_spatial_results.csv
+/groundwater_all_retrieved.csv

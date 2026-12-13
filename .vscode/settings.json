@@ -1,7 +1,0 @@
-{
-    "builder.serverUrl": "http://127.0.0.1:5173/report/view?batch_id=batch-dcecca3449f64474&chart_width=659",
-    "builder.command": "",
-    "builder.runDevServer": false,
-    "builder.autoDetectDevServer": true,
-    "builder.launchType": "editor"
-}
