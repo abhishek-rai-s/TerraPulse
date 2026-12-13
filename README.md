@@ -98,7 +98,7 @@ Dates beyond the archive publication window are labelled unavailable and remain 
 
 ## Google Earth Engine setup
 
-Set `data_source.gee_project_id` in `config/settings.toml` to your registered Cloud project ID. Authenticate the API and worker with ADC or a protected service-account credential. GEE generates monthly pixel-level metrics for missing grid windows; TerraPulse validates the GeoTIFF and caches the results in Zarr. See docs/india-grid-queue.md for processing and cache details.
+Copy `.env.example` to `.env` and set `GEE_PROJECT_ID` to your registered Cloud project ID (`data_source.gee_project_id` in `config/settings.toml` is left empty in the repository and is only a fallback). Authenticate the API and worker with ADC or a protected service-account credential. GEE generates monthly pixel-level metrics for missing grid windows; TerraPulse validates the GeoTIFF and caches the results in Zarr. See docs/india-grid-queue.md for processing and cache details.
 
 ## Sharing TerraPulse through a Public Link
 

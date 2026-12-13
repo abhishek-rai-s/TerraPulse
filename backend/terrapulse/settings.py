@@ -64,7 +64,7 @@ class Settings:
         need(self.grid.pixel_size > 0, "grid.pixel_size must be > 0")
         need(self.data_source.provider == "gee", "data_source.provider must be gee")
         need(bool(getattr(self.data_source, "gee_project_id", "") or os.getenv("GEE_PROJECT_ID")),
-             "GEE provider requires data_source.gee_project_id in settings.toml or GEE_PROJECT_ID")
+             "GEE provider requires GEE_PROJECT_ID (in .env or the environment) or data_source.gee_project_id")
         need(self.cache.mode == "sparse", "cache.mode must be sparse")
         need(self.grid.crs == "EPSG:7755", "grid.crs must be EPSG:7755 for the India processing grid")
         need(len(self.grid.origin_m) == 2 and all(math.isfinite(float(v)) for v in self.grid.origin_m), "grid.origin_m must contain two finite metre coordinates")

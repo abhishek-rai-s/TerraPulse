@@ -36,7 +36,7 @@ version = "india_epsg7755_10m_v1"  # bump to invalidate incompatible cached prod
 
 [data_source]                     # [STORE]
 provider = "gee"                 # GEE provider enabled
-gee_project_id = "abhi-project-1-513203"                # your registered Google Cloud project ID for Earth Engine
+gee_project_id = ""                # leave empty and set GEE_PROJECT_ID in .env (or the environment) to your Earth Engine Cloud project
 start_year = 2017
 max_cloud_percent = 60            # scenes with more scene-level cloud cover are not used
 valid_scl_classes = [4, 5, 6]     # 4 vegetation, 5 bare soil, 6 water. Everything else is masked

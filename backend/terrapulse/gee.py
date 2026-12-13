@@ -79,7 +79,7 @@ def _ee(S):
     global _initialized_project
     project = getattr(S.data_source, "gee_project_id", "") or os.getenv("GEE_PROJECT_ID")
     if not project:
-        raise GEEError("Set data_source.gee_project_id in config/settings.toml for the GEE provider")
+        raise GEEError("Set GEE_PROJECT_ID in .env (or data_source.gee_project_id in config/settings.toml) for the GEE provider")
     with _lock:
         if _initialized_project != project:
             try:

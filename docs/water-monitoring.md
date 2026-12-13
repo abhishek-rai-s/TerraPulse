@@ -18,7 +18,7 @@ No observations remain NoData. In particular, a valid month with zero water labe
 
 ## Running and backfilling
 
-1. Configure Earth Engine access using the existing GEE project and credentials (`data_source.gee_project_id` or `GEE_PROJECT_ID`, with ADC or `GOOGLE_APPLICATION_CREDENTIALS`).
+1. Configure Earth Engine access using the existing GEE project and credentials (`GEE_PROJECT_ID` in `.env`, with ADC or `GOOGLE_APPLICATION_CREDENTIALS`).
 2. Start the existing TerraPulse backend and durable worker.
 3. Choose **Water (Dynamic World)** in the analysis panel, select an AOI and year range, and run the analysis.
 
