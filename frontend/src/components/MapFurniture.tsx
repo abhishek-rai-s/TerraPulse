@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
 /** CSS pixels per millimetre (1 CSS px = 1/96 in, printed at true size). */
-export const PX_PER_MM = 96 / 25.4;
+const PX_PER_MM = 96 / 25.4;
 
 const SCALE_LENGTH_M = 1000;
 

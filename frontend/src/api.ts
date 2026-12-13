@@ -63,7 +63,3 @@ export async function downloadReportPdf(body: unknown): Promise<{ blob: Blob; fi
   return { blob: await response.blob(), filename };
 }
 
-export function vectorAreaProfile(id: string, dataset: "soil" | "aquifer", view: "principal" | "major" = "principal") {
-  return get<any>(`/api/area-profiles/${id}/vector-profile/${dataset}?view=${view}`);
-}
-

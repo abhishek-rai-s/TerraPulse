@@ -2,7 +2,7 @@
 import data from "../../../config/references.json";
 
 export type DatasetSource = { name: string; url?: string; data_url?: string; aliases?: string[]; attribution?: string; attribution_url?: string };
-export type LiteratureSource = { text: string; cite?: string; name?: string; url?: string };
+type LiteratureSource = { text: string; cite?: string; name?: string; url?: string };
 
 type DatasetId = keyof typeof data.datasets;
 

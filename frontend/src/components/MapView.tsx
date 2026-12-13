@@ -287,7 +287,7 @@ function ComparisonDivider({ position, leftPeriod, rightPeriod, onPositionChange
 }
 
 export interface Overlay { url: string; bounds: [[number, number], [number, number]]; opacity: number }
-export interface Basemap { id: string; url: string; subdomains: string; max_zoom: number; attribution: string; zoom_fallback?: string }
+interface Basemap { id: string; url: string; subdomains: string; max_zoom: number; attribution: string; zoom_fallback?: string }
 
 // MapContainer reads maxZoom only on mount, so keep the live map's limit in step with the basemap.
 // With a fallback basemap the map may zoom past this basemap's own limit; doing so hands over to it.
@@ -305,7 +305,7 @@ function BasemapZoom({ maxZoom, fallback, onFallback }: { maxZoom: number; fallb
   }, [map, maxZoom, fallback, !!onFallback]);
   return null;
 }
-export interface CoverageProperties {
+interface CoverageProperties {
   cell_id: string; year_count: number; years: number[];
   vegetation_years: number[]; water_years: number[]; lulc_years: number[]; groundwater_years: number[];
   months: number; aggregated: boolean; covered_cells: number; total_cells: number;
@@ -347,18 +347,18 @@ function CoverageGrid({ coverage, interactive }: { coverage: CoverageLayer; inte
       });
     }} />;
 }
-export interface ComparisonLayer { id: string; zIndex: number; left: Overlay | null; right: Overlay | null }
-export interface ComparisonOverlays { layers: ComparisonLayer[]; position: number }
+interface ComparisonLayer { id: string; zIndex: number; left: Overlay | null; right: Overlay | null }
+interface ComparisonOverlays { layers: ComparisonLayer[]; position: number }
 export interface TerrainOverlay { id: string; label: string; overlay: Overlay; legend: any; visible: boolean }
-export interface RunoffProperties { id: string; downstream_index: number; contributing_area_km2: number; length_km: number; aoi_length_km: number }
+interface RunoffProperties { id: string; downstream_index: number; contributing_area_km2: number; length_km: number; aoi_length_km: number }
 export type RunoffFeature = Feature<LineString | MultiLineString, RunoffProperties>;
-export interface FlowConfluenceProperties {
+interface FlowConfluenceProperties {
   downstream_index: number;
   downstream_value: number;
   significance: number;
   inflowing_cells: number;
 }
-export type FlowConfluenceFeature = Feature<Point, FlowConfluenceProperties>;
+type FlowConfluenceFeature = Feature<Point, FlowConfluenceProperties>;
 export type CatchmentFeature = Feature<GeoJSONPolygon | MultiPolygon, {
   feature_id: string; downstream_index: number; area_km2: number; aoi_area_km2: number;
   aoi_share_pct: number | null; mean_elevation_m: number | null; mean_slope_degrees: number | null;
@@ -366,13 +366,13 @@ export type CatchmentFeature = Feature<GeoJSONPolygon | MultiPolygon, {
   natural_boundary: Geometry | null; clipped_boundary: Geometry | null;
   full_corridor: LineString;
 }>;
-export interface ContributingAreaDistribution {
+interface ContributingAreaDistribution {
   binning?: string;
   min: number; max: number; count: number;
   mean: number; q1: number; median: number; q3: number; p90: number;
   bins: Array<{ start: number; end: number; count: number }>;
 }
-export interface CorridorLengthDistribution {
+interface CorridorLengthDistribution {
   binning: string;
   length_basis: string;
   corridor_count: number;

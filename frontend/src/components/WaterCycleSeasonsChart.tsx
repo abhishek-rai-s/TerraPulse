@@ -13,7 +13,7 @@ type Indicator = {
   key: string; name: string; unit: string; short: string; color: string; digits: number;
   dash?: string; cap?: "butt" | "round"; band?: boolean;
 };
-export const WATER_CYCLE_INDICATORS: Indicator[] = [
+const WATER_CYCLE_INDICATORS: Indicator[] = [
   { key: "rain", name: "Rainfall", unit: "mm", short: "Rain", color: rgb(WATER_CYCLE_COLORS.rain), digits: 0 },
   { key: "sm_root", name: "Soil moisture", unit: "m³/m³", short: "Soil", color: rgb(WATER_CYCLE_COLORS.soil), digits: 2, band: true },
   { key: "green_km2", name: "Green cover", unit: "km²", short: "Green", color: rgb(WATER_CYCLE_COLORS.green), digits: 2, dash: "10 5" },

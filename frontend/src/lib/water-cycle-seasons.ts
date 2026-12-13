@@ -119,7 +119,7 @@ export const CROP_SEASONS: CropSeason[] = [
 /** Month positions run 0–11 at column centres; the plot edges are at −0.5 and 11.5 (the Dec→Jan wrap). */
 export const YEAR_EDGE = 11.5;
 
-export type LanePiece = { stage: CropStage; from: number; to: number };
+type LanePiece = { stage: CropStage; from: number; to: number };
 export type LaneGeometry = {
   pieces: LanePiece[];
   labels: Array<{ stage: CropStage; at: number }>;

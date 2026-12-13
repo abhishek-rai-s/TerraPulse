@@ -8,7 +8,7 @@ import { Protocol } from "pmtiles";
 import { useMap } from "react-leaflet";
 import { BOUNDARY_HIGHLIGHT, BOUNDARY_LEVELS, BOUNDARY_STYLES, DASH_ARRAYS, WIDTH_ZOOM_STOPS } from "../boundaryStyles";
 
-export interface BoundaryTileLayer {
+interface BoundaryTileLayer {
   id: string;
   fields: string[];
   key_fields: string[];

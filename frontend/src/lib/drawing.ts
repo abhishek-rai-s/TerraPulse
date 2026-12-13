@@ -13,8 +13,8 @@ export type DrawEvent =
   | { t: "pointerUp"; p: Pt } | { t: "pointerCancel" } | { t: "click"; p: Pt } | { t: "dblClick"; p: Pt }
   | { t: "finish" } | { t: "cancel" } | { t: "consume" };
 
-export const MIN_RECT_DEG = 1e-5;       // smaller drags are treated as accidental clicks
-export const DUP_CLICK_PX = 4;          // the 2nd click of a double-click lands within this distance
+const MIN_RECT_DEG = 1e-5;       // smaller drags are treated as accidental clicks
+const DUP_CLICK_PX = 4;          // the 2nd click of a double-click lands within this distance
 export const initial: DrawState = { tool: "none", phase: "idle", vertices: [] };
 
 const segInt = (a: number[], b: number[], c: number[], d: number[]) => {

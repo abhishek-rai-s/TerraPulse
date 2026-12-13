@@ -256,7 +256,7 @@ function plural(count: number | null | undefined, singular: string, pluralForm =
 }
 
 /** Area text with a unit shift: m² below AREA_M2_BELOW_KM2, km² above; never a misleading "0 km²". */
-export const AREA_M2_BELOW_KM2 = 0.5;
+const AREA_M2_BELOW_KM2 = 0.5;
 export function areaText(value: number | null | undefined, digits = 2, signed = false): string {
   if (value == null || !Number.isFinite(value)) return "Not available";
   if (value === 0) return "0 km²";

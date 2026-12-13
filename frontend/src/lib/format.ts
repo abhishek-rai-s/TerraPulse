@@ -123,10 +123,6 @@ export function reportNumber(value: number, digits = 2): string {
 }
 
 /** Formats a value with its unit, keeping the unit on the same line. */
-export function reportMeasure(value: number, unit: string, digits = 2): string {
-  return `${reportNumber(value, digits)}${UNIT_SPACE}${unit}`;
-}
-
 const axisLabelStyle = { fontSize: 11, fill: "#506057" };
 export const chartXAxisLabel = (value: string) => ({ value, position: "insideBottom" as const, style: axisLabelStyle });
 export const chartYAxisLabel = (value: string) => ({ value, angle: -90, position: "insideLeft" as const,

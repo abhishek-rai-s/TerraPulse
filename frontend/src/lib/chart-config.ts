@@ -13,5 +13,3 @@ export const SOIL_MOISTURE_DEPTH_SERIES = [
   { key: "soil_moisture_28_100cm", label: "28–100 cm", color: "#01665e" },
 ] as const;
 
-export const REPORT_CHART_TICKS = { fontSize: 11, fill: "#69756f" } as const;
-export const REPORT_CHART_GRID = "#dfe6e0";

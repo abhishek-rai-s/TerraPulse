@@ -42,5 +42,4 @@ export const CLIMATE_CHART_COLORS = {
   temperatureMinimum: "#5486b3",
   soilMoisture: "#5b8f61",
 } as const;
-export const SOIL_MOISTURE_SERIES_COLOR = "#33928a";
 export const groundwaterStationColor = (index: number) => `hsl(${(index * 67) % 360} 42% 52%)`;
