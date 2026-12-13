@@ -39,14 +39,11 @@ def test_ndvi_values_and_nodata():
     assert np.isnan(ndvi(np.array([[1000]]), np.array([[1000]]))[0, 0])             # zero denominator
     out = ndvi(np.array([[0, 2000]]), np.array([[0, 4000]]), red_nodata=0, nir_nodata=0); assert np.isnan(out[0, 0]) and np.isfinite(out[0, 1])
 
-def test_scl_mask_uses_configured_classes():
-    scl = np.array([4, 5, 6, 3, 8, 9, 10, 11, 0, 1, 7])
-    assert scl_valid_mask(scl, (4, 5, 6)).tolist() == [1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]
-    assert scl_valid_mask(scl, (4,)).sum() == 1
 
-def test_i16_roundtrip_keeps_nan():
-    v = np.array([0.5, -0.1234, np.nan, 1.0], np.float32); r = from_i16(to_i16(v))
-    assert np.allclose(r[[0, 1, 3]], v[[0, 1, 3]], atol=1e-4) and np.isnan(r[2])
+def test_from_i16_decodes_scaled_ndvi_and_nodata():
+    # the store keeps NDVI as int16 scaled by 1e-4 (written by GEE, gee.py) with NODATA_I16 for missing values
+    r = from_i16(np.array([5000, -1234, NODATA_I16, 10000], np.int16))
+    assert np.allclose(r[[0, 1, 3]], [0.5, -0.1234, 1.0], atol=1e-4) and np.isnan(r[2])
 
 def test_classification_rules():
     th = Thresholds(); f = lambda mx, mn, n, h, t=th: classify(np.array([mx], np.float32), np.array([mn], np.float32), np.array([n]), np.array([h]), t)

@@ -401,15 +401,6 @@ class CellRasterStore:
                 warnings, time.time()-t0, product=self.product)
         return status
 
-    def coverage_signature(self, geometry, labels):
-        cells = self.request_cells(geometry); rows = []
-        for label in labels:
-            for ix, iy, _, requested in cells:
-                cid = self.grid.cell_id(ix, iy); row = self.db.get_cell_product(self.S.grid.version, cid, label, self.product_hash)
-                rows.append([label, cid, int(requested.sum()), row["covered_pixels"] if row else 0, row["processed_at"] if row else None,
-                             row["status"] if row else None])
-        import hashlib
-        return hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()[:20]
 
     def analysis_signature(self, geometry, labels):
         cells = self.request_cells(geometry)

@@ -6,7 +6,7 @@ from shapely.geometry import mapping, box
 
 from terrapulse.report import (build_report, chapter_page_numbers,
                                local_playwright_chromium, slope_landcover_area_matrix,
-                               validate_report_language, _references)
+                               _references)
 
 
 def test_local_playwright_browser_uses_matching_revision_and_respects_override(tmp_path, monkeypatch):
@@ -309,20 +309,6 @@ def test_integrated_assessment_and_sector_priorities_are_rule_supported():
     assert all(row["evidence"] for row in report["sector_priorities"])
     assert all(row["status"] == "Potential intervention requiring assessment"
                for row in report["sector_priorities"])
-
-
-def test_report_language_validator_rejects_risk_labels_and_untraced_priorities():
-    report = {
-        "findings": [],
-        "sector_priorities": [
-            {"sector": "Agriculture", "status": "Potential intervention requiring assessment"},
-            {"sector": "Water", "status": "Potential intervention requiring assessment",
-             "suggested_response": "The result is caused by rainfall", "rule_ids": ["CLM-02"]},
-        ],
-    }
-    violations = validate_report_language(report)
-    assert any("rule ID" in violation for violation in violations)
-    assert any("caused by" in violation for violation in violations)
 
 
 def test_sector_priority_rows_have_rule_ids():

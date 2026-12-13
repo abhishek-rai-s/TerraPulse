@@ -15,21 +15,17 @@ from terrapulse.area_profile import (
     _area_by_class,
     _transition_areas,
 )
-from terrapulse.lulc_source import GEE_COLLECTION, LULCItem, LULCProvider, LULCSourceError, SOURCE_VALUES, remap_source_values
+from terrapulse.lulc_source import GEE_COLLECTION, LULCItem, LULCProvider, LULCSourceError, SOURCE_VALUES
 from terrapulse.run_logging import collect_timings, timed_operation
 
 
-def test_source_codes_remap_to_stable_nine_class_schema():
-    source = np.array([[1, 2, 4, 5, 7, 8, 9, 10, 11, 0, 255]], dtype=np.uint8)
-    assert remap_source_values(source).tolist() == [[1, 2, 3, 4, 5, 6, 7, 8, 9, 255, 255]]
+def test_stable_nine_class_schema_names_and_colors():
     assert list(CLASS_NAMES.values()) == [
         "Water", "Trees", "Flooded Vegetation", "Crops", "Built Area",
         "Bare Ground", "Snow/Ice", "Clouds", "Rangeland",
     ]
     assert CLASS_COLORS[1] == "#1a5bab"
     assert CLASS_COLORS[9] == "#c6ad8d"
-    with pytest.raises(LULCSourceError, match="Unexpected native LULC class"):
-        remap_source_values(np.array([[12]], dtype=np.uint8))
 
 
 @pytest.mark.parametrize("year", [2020, 2024, 2025])

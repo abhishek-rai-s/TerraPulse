@@ -116,13 +116,11 @@ def test_on_demand_cell_month_cache_fills_touched_cells_for_later_aoi_reuse(tmp_
     expanded = mapping(box(lon - .0007, lat - .0007, lon + .0014, lat + .0007))
 
     assert cache.ensure_request(initial, ["2020-01"])["2020-01"] == "valid"
-    initial_signature = cache.coverage_signature(initial, ["2020-01"])
     assert cache.ensure_request(initial, ["2020-01"])["2020-01"] == "valid"
     assert len(discover_calls) == 1  # an identical request reads the cache without a catalogue query
 
     assert cache.ensure_request(expanded, ["2020-01"])["2020-01"] == "valid"
     assert len(discover_calls) == 1
-    assert cache.coverage_signature(expanded, ["2020-01"]) != initial_signature
 
     win = grid.window_for_bounds(grid.to_grid(box(lon - .0007, lat - .0007, lon + .0014, lat + .0007)).bounds)
     merged = cache.read_all("2020-01", win)

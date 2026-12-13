@@ -136,13 +136,3 @@ class LULCProvider:
             raise LULCSourceError(f"Could not read Earth Engine LULC item {item.item_id}: {exc}") from exc
 
 
-def remap_source_values(raw: np.ndarray) -> np.ndarray:
-    """Map native ESRI values to the stable internal 1–9 class IDs."""
-    unexpected = ~np.isin(raw, (*SOURCE_VALUES, 0, 255))
-    if unexpected.any():
-        values = np.unique(raw[unexpected]).tolist()
-        raise LULCSourceError(f"Unexpected native LULC class values: {values[:8]}.")
-    output = np.full(raw.shape, 255, dtype=np.uint8)
-    for source, internal in zip(SOURCE_VALUES, INTERNAL_VALUES):
-        output[raw == source] = internal
-    return output

@@ -9,7 +9,6 @@ from datetime import datetime, timezone
 import os
 import math
 import statistics
-import json
 from pathlib import Path
 import re
 import sys
@@ -146,29 +145,6 @@ CHAPTER_MARKERS = {
     **{f"ch-{number}": f"CHAPTER {number}" for number in range(1, 9)},
     "annex": "ANNEXES",
 }
-
-
-def validate_report_language(report: dict) -> list[str]:
-    violations: list[str] = []
-
-    def without_ratings(value: Any) -> Any:
-        # "High / moderate / low" confidence ratings are labels, not narrative wording: skip those values.
-        if isinstance(value, dict):
-            return {k: ("" if k == "confidence" else without_ratings(v)) for k, v in value.items()}
-        if isinstance(value, list):
-            return [without_ratings(v) for v in value]
-        return value
-
-    serialized = json.dumps(without_ratings(report), ensure_ascii=False).casefold()
-    prohibited = ("high", "critical", "severe", "vulnerable", "caused by")
-    for phrase in prohibited:
-        pattern = rf'(^|[^a-z]){re.escape(phrase)}([^a-z]|$)'
-        if re.search(pattern, serialized):
-            violations.append(f"Prohibited language: {phrase}")
-    for priority in report.get("sector_priorities") or []:
-        if not priority.get("rule_ids"):
-            violations.append(f"Priority without rule ID: {priority.get('sector')}")
-    return sorted(set(violations))
 
 
 def chapter_page_numbers(page_texts, required_ids=None):
