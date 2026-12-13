@@ -21,6 +21,7 @@ India-wide vegetation monitoring from Sentinel-2 imagery. AOIs are processed on 
 
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass
+copy .env.example .env               # then set GEE_PROJECT_ID (see "Configuration and environment variables")
 .\scripts\setup.ps1                  # venv + dependencies + checks config\settings.toml  (safe to re-run)
 .\scripts\run-tests.ps1              # backend and frontend tests
 
@@ -94,7 +95,34 @@ Dates beyond the archive publication window are labelled unavailable and remain 
 
 ## Where data lives
 
-`data\store\vegetation\<grid_version>\<product_hash>\<cell_id>\<year>\<month>.zarr` (on-demand cell products) · `data\database\terrapulse.sqlite` (analyses, durable jobs, scene metadata, and sparse-cache index) · `data\analyses\<id>\` (results, ZIPs) · `data\logs\terrapulse.log`. Climate cache data is also stored in SQLite. Source imagery itself is streamed and not kept. `.\scripts\inspect.ps1` shows cache sizes and queued jobs. Saved analyses are historical outputs; delete them only if you no longer need those results; deleting `data\store\vegetation` clears the on-demand raster cache.
+`data\store\vegetation\<grid_version>\<product_hash>\<cell_id>\<year>\<month>.zarr` (on-demand cell products) · `data\database\terrapulse.sqlite` (analyses, durable jobs, scene metadata, and sparse-cache index) · `data\analyses\<id>\` (results, ZIPs) · `data\logs\terrapulse.log` · `data\cache\` (rebuildable caches) · `data\tmp\` (short-lived staging) · `data\reports\` (cached report PDFs). All of these follow `DATA_DIR` (see below). Climate cache data is also stored in SQLite. Source imagery itself is streamed and not kept. `.\scripts\inspect.ps1` shows cache sizes and queued jobs. Saved analyses are historical outputs; delete them only if you no longer need those results; deleting `data\store\vegetation` clears the on-demand raster cache.
+
+## Configuration and environment variables
+
+`config\settings.toml` holds the fixed settings. Machine-specific values go in `.env` (copy `.env.example`; it is git-ignored) or the process environment, which takes precedence:
+
+| Variable | Purpose | Default |
+|---|---|---|
+| `GEE_PROJECT_ID` | Earth Engine Cloud project (required) | none |
+| `GOOGLE_APPLICATION_CREDENTIALS` | Service-account key file, if not using ADC | ADC |
+| `DATA_DIR` | Analyses, store, database, tiles, logs, `tmp\` | `data` (`[paths] data_dir`) |
+| `CACHE_DIR` | Rebuildable caches (repaired soil/aquifer polygons) | `<DATA_DIR>\cache` |
+| `RUN_LOGS_DIR` | Run performance reports | `run_logs` |
+| `OPEN_METEO_API_BASE_URL`, `OPEN_METEO_API_KEY` | Climate endpoint and key | public endpoint |
+| `PLAYWRIGHT_BROWSERS_PATH`, `TERRAPULSE_PRINT_FRONTEND_URL` | PDF export (environment only, not read from `.env`) | see PDF export above |
+
+Source GeoPackages (`data\Shapefiles`) are inputs and stay at the paths configured in `settings.toml` and `backend\config\soil_aquifer_classification.json`.
+
+## Cleaning caches and temporary files
+
+```powershell
+.\scripts\clean.ps1 --dry-run        # list what would be removed
+.\scripts\clean.ps1                  # code caches, frontend build, <DATA_DIR>\tmp, cached report PDFs
+.\scripts\clean.ps1 --exports --run-logs-older-than 30   # also export ZIPs and old run reports
+cd frontend; npm run clean           # frontend dist and Vite/Vitest caches only
+```
+
+Opt-in flags: `--exports` (users press *Prepare download* again), `--repair-cache` (rebuilt at the next start, takes minutes), `--boundary-build-cache` (`<DATA_DIR>\boundaries\cache`, only needed to rebuild tiles), `--run-logs-older-than DAYS`. Analysis results, the Zarr store, the database, source data and served tiles are never touched. The server also removes `<DATA_DIR>\tmp` leftovers older than 6 hours at startup and keeps the 20 most recent report PDFs.
 
 ## Google Earth Engine setup
 
