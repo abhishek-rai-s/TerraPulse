@@ -155,12 +155,6 @@ class DB:
         with self.tx() as c: c.execute(f"UPDATE analyses SET {','.join(k+'=?' for k in kw)} WHERE id=?", (*kw.values(), aid))
     def find_analysis(self, h, signature):
         r = self.q("SELECT * FROM analyses WHERE hash=? AND signature=? AND status IN ('completed','queued','running') ORDER BY rowid DESC LIMIT 1", (h, signature)); return r[0] if r else None
-    def interrupt_stale_analyses(self):
-        """Recover abandoned jobs. The worker claims them transactionally after it restarts."""
-        with self.tx() as c:
-            stamp = now()
-            c.execute("UPDATE processing_jobs SET status='queued',locked_at=NULL,worker_id=NULL,available_at=?,updated=? WHERE status='running'", (stamp, stamp))
-            return c.execute("UPDATE analyses SET status='queued',stage='queued',error=NULL WHERE status='running'").rowcount
 
     def enqueue_job(self, job_id, kind, max_attempts=4):
         stamp = now()

@@ -433,26 +433,6 @@ def compute_water(settings, grid, store, geometry, y0, y1, progress=lambda *args
     }, ctx
 
 
-def annual_intensity_in_memory(settings, store, ctx, year, statuses):
-    """Annual water intensity (0-4 seasons, 255 no data) for one year, built from the cached
-    monthly metrics exactly as the map layer and the export do. Nothing is written to disk.
-
-    ctx is the same prepared context the water map layer uses (api.py: ctx_of(row)).
-    Returns (intensity uint8 array clipped to the AOI, ctx) - ctx carries .crs and .transform.
-    """
-    thresholds = water_thresholds(settings)
-    usable = ("valid", "partial", "all_invalid")
-    seasonal_classes = []
-    for season in SEASON_MONTHS:
-        selected = [store.read_all(f"{year}-{month:02d}", ctx.window) for month in SEASON_MONTHS[season]
-                    if statuses.get(f"{year}-{month:02d}") in usable]
-        seasonal_classes.append(
-            aggregate_season(selected, thresholds)["water_class"]
-            if selected else np.full(ctx.mask.shape, CLASS_NODATA, dtype=np.uint8)
-        )
-    intensity, _ = annual_intensity(seasonal_classes, thresholds["min_annual_valid_seasons"])
-    return np.where(ctx.mask, intensity, CLASS_NODATA).astype(np.uint8), ctx
-
 def water_export_path(settings, row):
     analysis_id = row["id"]
     return settings.analyses_dir / analysis_id / (

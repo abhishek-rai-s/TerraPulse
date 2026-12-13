@@ -131,8 +131,3 @@ def _validate(g):
     if not (-180 <= w and e <= 180 and -90 <= s and n <= 90): raise AOIError("Coordinates outside lon/lat range; is this WGS84?")
     return g
 
-def admin_boundaries(path):
-    """Optional admin boundary list from a user-supplied GeoJSON (TERRAPULSE_BOUNDARIES). Not bundled."""
-    if not path: return {}
-    fc = json.load(open(path, encoding="utf8"))
-    return {str(f["properties"].get("name") or i): f["geometry"] for i, f in enumerate(fc["features"])}

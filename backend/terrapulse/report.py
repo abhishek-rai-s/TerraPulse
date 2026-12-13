@@ -1004,12 +1004,6 @@ def _status(rho: float | None) -> str:
     return "established" if rho >= t["coupling_clear_rho"] else "weak" if rho >= t["coupling_weak_rho"] else "not_established"
 
 
-def _lead_text(lag: int | None) -> str:
-    if lag is None:
-        return ""
-    return "in the same month" if lag == 0 else f"when the driver leads by {lag} month{'s' if lag != 1 else ''}"
-
-
 # ---- water-cycle timing (calendar-month comparison of all water indicators) ----
 
 def water_cycle_timing(*, climate: dict | None, water: dict, vegetation: dict, groundwater_data: dict) -> dict:
@@ -1809,12 +1803,6 @@ def build_report(*, batch: dict, analyses: dict[str, dict], results: dict[str, d
             flags.append({"id": "DQ-02", "severity": "caution", "modules": ["water", "area_profile"],
                           "message": "Surface-water change disagrees in direction with the land-cover water class; the statistic is withheld."})
 
-    elevation_values = (terrain_result if False else {}).get("summary") or {}
-    if isinstance(elevation_values, dict) and elevation_values.get("datum"):
-        for flag_id in ("DQ-07",):
-            flags.append({"id": flag_id, "severity": "caution", "modules": ["terrain"],
-                          "message": "Elevation-derived percentages are removed; use elevation units only."})
-
     missing_sources = []
     for name, module in module_data.items():
         if module["status"] == "completed" and not module["source"]:
@@ -1855,7 +1843,6 @@ def build_report(*, batch: dict, analyses: dict[str, dict], results: dict[str, d
                       "period": dq11_period,
                       "message": "Incomplete current-year December period is excluded from annual statistics."})
 
-    climate_summary = (climate or {}).get("summary") or {}
     grid_resolution = (climate or {}).get("resolution_km")
     aoi_area_km2 = next((module_result.get("aoi", {}).get("area_km2") for module_result in
                          (results.get("area_profile"), results.get("vegetation"), results.get("water"))

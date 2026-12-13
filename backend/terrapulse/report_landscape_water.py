@@ -9,10 +9,13 @@ api.py needs two things (see the integration notes):
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
 from .landscape_water import cached_landscape_water, cropped_transform, display_scale, landscape_water_rgba
+
+log = logging.getLogger("terrapulse.report")
 
 LAYERS = ("wet", "slope", "soil", "combined", "candidates")
 
@@ -60,7 +63,7 @@ def landscape_water_for_report(*, batch_id: str, **kwargs) -> dict | None:
         summary["preview_url"] = f"/api/reports/{batch_id}/landscape-water/preview"
         return summary
     except Exception as exc:  # the report must still build
-        print(f"[report] landscape water skipped: {exc}", flush=True)
+        log.warning("Landscape water skipped for the report: %s", exc)
         return None
 
 

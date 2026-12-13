@@ -253,7 +253,7 @@ class CellRasterStore:
     def request_cells(self, geometry):
         geom = shape(geometry); projected = self.grid.to_grid(geom)
         r0, r1, c0, c1 = self.grid.window_for_bounds(projected.bounds)
-        res, cell = self.grid.pixel_size, self.grid.cell_size_m
+        cell = self.grid.cell_size_m
         ox, oy = self.grid.grid_origin
         xlo = self.grid.transform.c + c0*self.grid.transform.a
         xhi = self.grid.transform.c + c1*self.grid.transform.a

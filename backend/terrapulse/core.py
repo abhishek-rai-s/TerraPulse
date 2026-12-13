@@ -35,8 +35,6 @@ def ndvi(red, nir, *, scale=1e-4, offset=-0.1, red_nodata=None, nir_nodata=None)
 def scl_valid_mask(scl, valid_classes=(4, 5, 6)):
     return np.isin(np.asarray(scl), tuple(valid_classes))
 
-def apply_mask(a, valid):
-    out = a.copy(); out[~valid] = np.nan; return out
 
 def to_i16(v):
     v = np.asarray(v, dtype=np.float32); out = np.full(v.shape, NODATA_I16, dtype=np.int16); ok = np.isfinite(v)

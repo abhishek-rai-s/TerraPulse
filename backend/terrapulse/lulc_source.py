@@ -81,12 +81,6 @@ class LULCProvider:
         except (KeyError, TypeError, ValueError, ee.EEException) as exc:
             raise LULCSourceError(f"Could not discover {year} land cover in Earth Engine: {exc}") from exc
 
-    def available_years(self, bounds: tuple[float, float, float, float]) -> dict[int, list[LULCItem]]:
-        return {
-            year: items
-            for year in YEAR_RANGE
-            if (items := self.search(bounds, year))
-        }
 
     def read_cell(self, items: list[LULCItem], grid) -> np.ndarray:
         output = np.full((grid.height, grid.width), 255, dtype=np.uint8)

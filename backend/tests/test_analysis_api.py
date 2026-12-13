@@ -4,10 +4,9 @@ from pyproj import Transformer
 from shapely.geometry import box, mapping, Polygon, Point
 from shapely.ops import transform as transform_geometry
 from terrapulse.api import create_app
-from terrapulse.grid import build_grid
 from terrapulse.analysis import prepare
 from terrapulse.db import DB
-from terrapulse.spatial_cache import CellRasterStore, SpatialCacheError
+from terrapulse.spatial_cache import SpatialCacheError
 from helpers import *
 
 D = dt.date; TODAY = D(2020, 12, 15)

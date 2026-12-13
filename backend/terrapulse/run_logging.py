@@ -585,11 +585,6 @@ class RunLogger:
 
         self._mutate(run_id, update)
 
-    @staticmethod
-    def _elapsed_between(start: str, end: str) -> float:
-        first = dt.datetime.fromisoformat(start.replace("Z", "+00:00"))
-        last = dt.datetime.fromisoformat(end.replace("Z", "+00:00"))
-        return max(0.0, (last - first).total_seconds())
 
     def finish_run(self, run_id: str, status: str, error: str | None = None) -> None:
         finished_at = _iso(_utcnow())

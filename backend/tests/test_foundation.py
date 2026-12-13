@@ -1,6 +1,5 @@
-import datetime as dt, math, sqlite3, numpy as np, pytest, rasterio
+import math, sqlite3, numpy as np, pytest
 from pyproj import Proj
-from shapely.geometry import box
 from terrapulse.settings import load, SettingsError
 from terrapulse.grid import build_grid, GridError
 from terrapulse.core import *

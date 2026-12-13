@@ -56,7 +56,7 @@ class Settings:
     def _validate(self):
         def need(cond, msg):
             if not cond: raise SettingsError("settings.toml: " + msg)
-        try: crs = CRS.from_user_input(self.grid.crs)
+        try: CRS.from_user_input(self.grid.crs)
         except Exception: raise SettingsError(f"settings.toml: grid.crs '{self.grid.crs}' is not a valid CRS")
         need(self.grid.pixel_size > 0, "grid.pixel_size must be > 0")
         need(self.data_source.provider == "gee", "data_source.provider must be gee")

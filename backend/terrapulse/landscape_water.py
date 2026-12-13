@@ -375,11 +375,6 @@ def compute_landscape_water(*, slope_degrees_path: str, twi_class_path: str, soi
             "layers": layers, "summary": summary}
 
 
-def _outline(mask: np.ndarray) -> np.ndarray:
-    from scipy import ndimage as ndi
-    return mask & ~ndi.binary_erosion(mask, iterations=2)
-
-
 def _draw_spots(rgba: np.ndarray, spots: list[dict]) -> np.ndarray:
     """Numbered navy discs with a white ring, burned in so they stay in place on any map."""
     from PIL import Image, ImageDraw, ImageFont
@@ -539,7 +534,6 @@ def landscape_water_rgba(result: dict, layer: str, *, upscale: int | None = None
     vectors (burned-in marks go through the nearest-neighbour Mercator warp and come out jagged).
     Georeference it with cropped_transform(result, upscale).
     """
-    from scipy import ndimage as ndi
     L = result["layers"]
     aoi, valid = L["aoi"], L["valid"]
     soil = np.nan_to_num(L["soil"], nan=0.0)
@@ -574,7 +568,7 @@ def landscape_water_rgba(result: dict, layer: str, *, upscale: int | None = None
 
     rgba = np.dstack([np.clip(rgb, 0, 1) * 255, alpha * 255]).astype("uint8")
     r0, r1, c0, c1 = aoi_window(result)
-    rgba, aoi_crop = rgba[r0:r1, c0:c1], aoi[r0:r1, c0:c1]
+    rgba = rgba[r0:r1, c0:c1]
     factor = upscale or display_scale(result)
 
     # colour classes -> smooth upsampling -> colours (transparent pixels are one class like any other)

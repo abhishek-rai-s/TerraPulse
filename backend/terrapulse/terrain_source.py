@@ -118,11 +118,6 @@ class TerrainWindow:
     cache_hit: bool
 
 
-def load_gem15_item(item_url: str, timeout_seconds: float = 30) -> Gem15Item:
-    document = _fetch_stac_json(item_url, timeout_seconds)
-    return Gem15Item.from_stac(item_url, document)
-
-
 def _fetch_stac_json(url: str, timeout_seconds: float) -> dict:
     request = Request(url, headers={"Accept": "application/geo+json, application/json"})
     try:

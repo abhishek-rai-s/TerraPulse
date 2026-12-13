@@ -1038,7 +1038,7 @@ class AnalysisService:
             self.db.finish_job(job["id"], False, str(exc), retryable=False)
         except SpatialCacheError as exc:
             self.db.finish_job(job["id"], False, str(exc), retryable=False)
-        except Exception as exc:
+        except Exception:
             log.exception("%s job %s failed", job["kind"], job["id"])
             message = f"The {job['kind']} failed unexpectedly (reference {aid}; see the log file)."
             self.db.finish_job(job["id"], False, message, retry_delay=min(300, 2 ** job["attempts"]))

@@ -165,17 +165,6 @@ def _union(items):
     return unary_union(valid) if valid else None
 
 
-def _overlap_area(items):
-    geometries = [item for item in items if item is not None and not item.is_empty]
-    overlaps = []
-    for index, first in enumerate(geometries):
-        for second in geometries[index + 1:]:
-            overlap = first.intersection(second)
-            if not overlap.is_empty and overlap.area > 0:
-                overlaps.append(overlap)
-    return _union(overlaps)
-
-
 def _shade(base_color, index, count):
     base = tuple(int(base_color[offset:offset + 2], 16) for offset in (1, 3, 5))
     if count <= 1:
@@ -286,8 +275,7 @@ def analyze_soil(aoi):
             "color": config["soil"]["unmapped"]["color"],
         },
         "ambiguous_overlap": _area_stats(
-            _overlap_area([geometry for _, geometry in records]) - unmapped_sqm if False else
-            (ambiguous.area if ambiguous is not None else 0.0),
+            ambiguous.area if ambiguous is not None else 0.0,
             total_sqm,
         ) | {"color": "#a855f7", "name": "Ambiguous Overlap"},
         "source": {

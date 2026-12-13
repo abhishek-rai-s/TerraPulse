@@ -673,7 +673,7 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
             run_logger.finish_stage(run_id, validation_stage, "Failed", str(exc))
             run_logger.finish_run(run_id, "Failed", str(exc))
             err(422, "invalid_request", str(exc))
-        except Exception as exc:
+        except Exception:
             log.exception("Could not queue analysis batch %s", run_id)
             run_logger.finish_stage(
                 run_id, validation_stage, "Failed", "Unexpected error while queueing the analysis."

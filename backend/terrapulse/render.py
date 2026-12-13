@@ -59,17 +59,6 @@ def annual_category_layer(categories, title):
         items.append({"label": item["label"], "color": item["color"]})
     return rgba, {"title": title, "type": "classes", "items": items + [{"label": "No data", "color": None}]}
 
-def ndvi_layer(v, title):
-    rgba = ramp(np.nan_to_num(v), RAMP_NDVI); rgba[~np.isfinite(v)] = 0
-    return rgba, {"title": title, "type": "ramp", "min": -0.1, "max": 0.9, "unit": "NDVI", "stops": [[a, hexc(c)] for a, c in RAMP_NDVI]}
-
-def frequency_layer(f, title):
-    rgba = ramp(np.nan_to_num(f) * 12, RAMP_INT); rgba[~np.isfinite(f)] = 0
-    return rgba, {"title": title, "type": "ramp", "min": 0, "max": 1, "unit": "share of valid months with vegetation", "stops": [[a / 12, hexc(c)] for a, c in RAMP_INT]}
-
-def intensity_layer(v, title):
-    rgba = ramp(np.clip(v, 0, 12).astype(float), RAMP_INT); rgba[v < 0] = 0
-    return rgba, {"title": title, "type": "ramp", "min": 0, "max": 12, "unit": "months with vegetation", "stops": [[a, hexc(c)] for a, c in RAMP_INT]}
 
 def to_png_mercator(rgba, crs, transform: Affine, max_side=1600):
     """Warp to EPSG:3857 so a Leaflet ImageOverlay aligns exactly -> (png bytes, [[south, west], [north, east]])."""

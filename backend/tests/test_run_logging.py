@@ -1,8 +1,6 @@
 import concurrent.futures
 import datetime as dt
 import re
-import sys
-from types import SimpleNamespace
 
 from terrapulse.run_logging import RunLogger, collect_timings, timed_operation
 

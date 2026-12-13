@@ -214,7 +214,6 @@ def wait_for_eecu_metrics(
             text = str(exc).lower()
             try:
                 from google.api_core.exceptions import (
-                    GoogleAPICallError,
                     PermissionDenied,
                     Unauthenticated,
                 )
