@@ -20,7 +20,6 @@ from . import references
 
 CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "soil_aquifer_classification.json"
 ROOT = Path(__file__).resolve().parents[2]
-REPAIR_CACHE_DIR = ROOT / "data" / "cache" / "soil_aquifer"
 REPAIR_CACHE_VERSION = 1
 log = logging.getLogger(__name__)
 SQM_TO_KM2 = 1e-6
@@ -34,8 +33,20 @@ def load_classification():
     return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
 
 
-@lru_cache(maxsize=3)
+@lru_cache(maxsize=1)
+def _repair_cache_dir() -> Path:
+    """<cache_dir>/soil_aquifer: CACHE_DIR or [paths] cache_dir, default data/cache/soil_aquifer."""
+    from .settings import SettingsError, load
+    try:
+        return load().cache_dir / "soil_aquifer"
+    except (SettingsError, OSError) as exc:
+        log.warning("Using the default soil/aquifer cache folder (settings unavailable: %s)", exc)
+        return ROOT / "data" / "cache" / "soil_aquifer"
+
+
 def load_source(dataset):
+    """Read the raw national layer. Not memoised: only the builders below call it, and their repaired or
+    projected results are what stay cached, so keeping the raw frame too would hold a third copy in memory."""
     config = load_classification()
     settings = config["source"][dataset]
     path = Path(__file__).resolve().parents[2] / settings["path"]
@@ -50,7 +61,7 @@ def _repair_cache_path(dataset, kind, extra=None):
     stat = (ROOT / settings["path"]).stat()
     key = json.dumps([REPAIR_CACHE_VERSION, kind, settings, extra, stat.st_size, stat.st_mtime_ns,
                       shapely.__version__, shapely.geos_version], sort_keys=True, default=str)
-    return REPAIR_CACHE_DIR / f"{dataset}-{kind}-{hashlib.sha256(key.encode()).hexdigest()[:16]}.pkl"
+    return _repair_cache_dir() / f"{dataset}-{kind}-{hashlib.sha256(key.encode()).hexdigest()[:16]}.pkl"
 
 
 def _disk_cached(dataset, kind, build, extra=None):
@@ -67,16 +78,18 @@ def _disk_cached(dataset, kind, build, extra=None):
         except Exception as exc:  # corrupt or incompatible cache: rebuild it
             log.warning("Ignoring unreadable repair cache %s: %s", path.name, exc)
     value = build()
+    temporary = path.with_name(f"{path.stem}.{os.getpid()}.partial")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         for old in path.parent.glob(f"{dataset}-{kind}-*.pkl"):
             old.unlink(missing_ok=True)
-        temporary = path.with_name(f"{path.stem}.{os.getpid()}.partial")
         with temporary.open("wb") as handle:
             pickle.dump(value, handle, protocol=pickle.HIGHEST_PROTOCOL)
         os.replace(temporary, path)
     except OSError as exc:
         log.warning("Could not save repair cache %s: %s", path.name, exc)
+    finally:
+        temporary.unlink(missing_ok=True)  # no-op after a successful replace
     return value
 
 

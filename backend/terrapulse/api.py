@@ -143,6 +143,17 @@ class LulcAvailability(TypedDict):
 
 def err(http_status, code, msg, **extra) -> NoReturn: raise HTTPException(http_status, {"code": code, "message": msg, **extra})
 
+REPORT_PDF_CACHE_SIZE = 20  # rendered report PDFs kept in <data_dir>/reports; older ones are re-rendered on request
+
+def _prune_pdf_cache(directory: Path, keep: int) -> None:
+    """Keep only the `keep` most recently written PDFs (each key is unique per batch, width and site name)."""
+    try:
+        pdfs = sorted(directory.glob("*.pdf"), key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return
+    for stale in pdfs[keep:]:
+        stale.unlink(missing_ok=True)
+
 def _filename_part(text: str | None, limit: int = 80) -> str:
     """Make free text safe as part of a download file name: drop path/shell-unsafe characters, hyphenate spaces.
     Letters of any script (including Devanagari vowel signs) are kept."""
@@ -163,7 +174,7 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
     if india_bounds is None:
         raise RuntimeError("India boundary bounds were not initialized")
     svc = AnalysisService(S, db, grid, store, today)
-    run_logger = RunLogger(S.root)
+    run_logger = RunLogger(S.root, S.run_logs_dir)
     climatology = None
     climate_config = S.raw.get("climatology", {})
     try:
@@ -1385,6 +1396,7 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
                                     log.exception("pypdf is required to add page references to the report contents")
                                     raise RuntimeError("Install backend requirements to enable numbered report contents.")
                                 pdf_path.write_bytes(final_pdf)
+                                _prune_pdf_cache(export_dir, keep=REPORT_PDF_CACHE_SIZE)
                             finally:
                                 await browser.close()
                     except Exception as exc:

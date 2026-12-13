@@ -8,6 +8,8 @@ def main():
     server = {**({"serve_frontend": True} if a.with_frontend else {}), **({"port": a.port} if a.port else {})}
     try: S = load(overrides={"server": server} if server else None)
     except SettingsError as e: print(f"ERROR: {e}"); raise SystemExit(2)
+    swept = S.sweep_tmp()  # staging leftovers of interrupted downloads / GEE requests
+    if swept: print(f"Removed {swept} stale item(s) from {S.tmp_dir}")
     from .api import create_app
     import threading
     from .soil_aquifer import warm_sources

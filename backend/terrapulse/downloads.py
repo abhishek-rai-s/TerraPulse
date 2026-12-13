@@ -269,9 +269,12 @@ def _groundwater_shapefile(archive, work, directory):
 
 def build_bundle(S, grid, db, svc, climatology, provider_factory, selections, analyses, climate, groundwater):
     """Write the selected datasets to a temporary ZIP and return its path."""
-    handle = tempfile.NamedTemporaryFile(prefix="terrapulse_download_", suffix=".zip", delete=False)
+    # Staged under <data_dir>/tmp (not the system temp folder) so leftovers of an interrupted request are
+    # swept at the next startup (Settings.sweep_tmp); the ZIP is deleted after it has been sent.
+    S.tmp_dir.mkdir(parents=True, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile(prefix="terrapulse_download_", suffix=".zip", delete=False, dir=S.tmp_dir)
     handle.close()
-    work = Path(tempfile.mkdtemp(prefix="terrapulse_download_"))
+    work = Path(tempfile.mkdtemp(prefix="terrapulse_download_", dir=S.tmp_dir))
     rows = {name: db.get_analysis(aid) if aid else None for name, aid in analyses.items()}
     try:
         with zipfile.ZipFile(handle.name, "w", zipfile.ZIP_DEFLATED) as archive:

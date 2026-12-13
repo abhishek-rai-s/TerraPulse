@@ -375,7 +375,7 @@ class AnalysisService:
         from .spatial_cache import CellRasterStore
         self.water_store = CellRasterStore(S, db, grid, product="water")
         self.futures = {}
-        self.run_logger = RunLogger(S.root)
+        self.run_logger = RunLogger(S.root, S.run_logs_dir)
         self._active_run_id = None
         self._active_batch_stage_id = None
         self._active_gee_operations = 0

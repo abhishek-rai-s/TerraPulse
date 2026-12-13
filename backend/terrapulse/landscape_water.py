@@ -602,7 +602,7 @@ def upscaled_transform(transform, upscale: int = 3):
 _LOADERS: dict[str, object] = {}
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=2)   # each entry holds ~13 full-grid layers (10-100 MB); keep only the latest reports
 def _cached(key: str) -> dict:
     args = json.loads(key)
     landcover = args.get("landcover")

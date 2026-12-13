@@ -133,8 +133,9 @@ def _profile_seconds(profile: str) -> float | None:
 
 
 class RunLogger:
-    def __init__(self, project_root: Path):
-        self.root = Path(project_root) / "run_logs"
+    def __init__(self, project_root: Path, directory: Path | None = None):
+        """Run reports go to `directory` (settings.run_logs_dir) or, by default, <project_root>/run_logs."""
+        self.root = Path(directory) if directory else Path(project_root) / "run_logs"
         self._monotonic_starts: dict[tuple[str, str], float] = {}
 
     @contextmanager

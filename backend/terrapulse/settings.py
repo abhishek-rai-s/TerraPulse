@@ -8,6 +8,9 @@ from pyproj import CRS
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PATH = ROOT / "config" / "settings.toml"
+# Environment variables (or .env entries) that override [paths] in settings.toml
+PATH_ENV = {"DATA_DIR": "data_dir", "CACHE_DIR": "cache_dir", "RUN_LOGS_DIR": "run_logs_dir"}
+TMP_MAX_AGE_SECONDS = 6 * 3600   # leftovers in <data_dir>/tmp older than this are removed at startup
 
 class SettingsError(ValueError): pass
 
@@ -100,7 +103,7 @@ class Settings:
 
     # ---- paths
     @property
-    def data_dir(self) -> Path:
+    def data_dir(self) -> Path:   # [paths] data_dir, or the DATA_DIR environment variable
         p = Path(self.paths.data_dir); return p if p.is_absolute() else (self.root / p)
     @property
     def db_path(self): return self.data_dir / "database" / "terrapulse.sqlite"
@@ -115,6 +118,35 @@ class Settings:
             west, south, east, north = self.india_geometry.bounds
             self.india_bounds_lonlat = (west, south, east, north)
         return self.india_geometry
+    def _path_setting(self, key: str, default: Path) -> Path:
+        value = getattr(self.paths, key, None)
+        if not value: return default
+        p = Path(value); return p if p.is_absolute() else (self.root / p)
+    @property
+    def cache_dir(self) -> Path:
+        """Rebuildable caches (e.g. repaired soil/aquifer polygons). Default <data_dir>/cache."""
+        return self._path_setting("cache_dir", self.data_dir / "cache")
+    @property
+    def tmp_dir(self) -> Path:
+        """Short-lived staging files (GEE downloads, download ZIPs). Swept at startup."""
+        return self.data_dir / "tmp"
+    @property
+    def run_logs_dir(self) -> Path:
+        """Per-run markdown reports. Default <project>/run_logs."""
+        return self._path_setting("run_logs_dir", self.root / "run_logs")
+    def sweep_tmp(self, max_age_seconds: float = TMP_MAX_AGE_SECONDS) -> int:
+        """Delete files in tmp_dir older than max_age_seconds (leftovers of killed processes). Returns the count."""
+        import shutil, time
+        cutoff, removed = time.time() - max_age_seconds, 0
+        if not self.tmp_dir.is_dir(): return 0
+        for entry in self.tmp_dir.iterdir():
+            try:
+                if entry.stat().st_mtime >= cutoff: continue
+                shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
+                removed += 1
+            except OSError:
+                pass
+        return removed
     @property
     def analyses_dir(self): return self.data_dir / "analyses"
     @property
@@ -193,10 +225,15 @@ def load(path: Path | None = None, overrides: dict | None = None) -> Settings:
     if env_path.is_file():
         for line in env_path.read_text(encoding="utf8").splitlines():
             key, sep, value = line.strip().partition("=")
-            if sep and key.strip() in ("GEE_PROJECT_ID", "GOOGLE_APPLICATION_CREDENTIALS"):
+            if sep and key.strip() in ("GEE_PROJECT_ID", "GOOGLE_APPLICATION_CREDENTIALS", *PATH_ENV):
                 os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
     try: raw = tomllib.loads(path.read_text(encoding="utf8"))
     except tomllib.TOMLDecodeError as e: raise SettingsError(f"settings.toml has a syntax error: {e}")
+    # Deployment overrides for where TerraPulse writes. An explicit `overrides` path still wins (tests use it).
+    explicit = (overrides or {}).get("paths") or {}
+    for env_name, key in PATH_ENV.items():
+        if os.getenv(env_name) and key not in explicit:
+            raw.setdefault("paths", {})[key] = os.environ[env_name]
     if overrides: _merge(raw, copy.deepcopy(overrides))
     missing = [k for k in ("paths", "region", "grid", "cache", "data_source", "ndvi", "classification", "seasons", "processing", "limits", "export", "server", "map", "basemaps") if k not in raw]
     if missing: raise SettingsError("settings.toml is missing section(s): " + ", ".join(missing))

@@ -280,7 +280,7 @@ def read_month_gee(S, scenes, grid, valid_classes, retries=0):
                 if tif_name is None:
                     raise GEEError("Earth Engine ZIP response contains no GeoTIFF")
                 payload = archive.read(tif_name)
-        staging = S.data_dir / "tmp"
+        staging = S.tmp_dir
         staging.mkdir(parents=True, exist_ok=True)
         stage_path = None
         try:
@@ -469,7 +469,7 @@ def read_month_dynamic_world(S, scenes, grid, retries=0):
                 if tif_name is None:
                     raise GEEError("Earth Engine ZIP response contains no GeoTIFF")
                 payload = archive.read(tif_name)
-        staging = S.data_dir / "tmp"
+        staging = S.tmp_dir
         staging.mkdir(parents=True, exist_ok=True)
         stage_path = None
         try:

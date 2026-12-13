@@ -33,8 +33,26 @@ from pyogrio.raw import write_arrow
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE_DIR = ROOT / "data" / "Shapefiles"
-BOUNDARY_DIR = ROOT / "data" / "boundaries"
+
+
+def _data_dir() -> Path:
+    """Same resolution as the app (terrapulse.settings): DATA_DIR (environment or .env), else [paths] data_dir."""
+    import tomllib
+    value = os.getenv("DATA_DIR")
+    env_file = ROOT / ".env"
+    if not value and env_file.is_file():
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            key, sep, raw = line.strip().partition("=")
+            if sep and key.strip() == "DATA_DIR":
+                value = raw.strip().strip("\"'")
+    if not value:
+        value = tomllib.loads((ROOT / "config" / "settings.toml").read_text(encoding="utf-8"))["paths"]["data_dir"]
+    path = Path(value)
+    return path if path.is_absolute() else ROOT / path
+
+
+SOURCE_DIR = ROOT / "data" / "Shapefiles"   # bundled source GeoPackages (inputs, not affected by DATA_DIR)
+BOUNDARY_DIR = _data_dir() / "boundaries"   # where the app reads tiles (boundary_tiles.py)
 TILE_DIR = BOUNDARY_DIR / "tiles"
 MANIFEST_DIR = BOUNDARY_DIR / "manifests"
 CACHE_DIR = BOUNDARY_DIR / "cache"
