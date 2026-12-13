@@ -11,7 +11,7 @@ Run:
 Focused report tests:
 
 ```powershell
-$env:PYTHONPATH="D:\Sattva\TESTs\terrapulse\backend"
+$env:PYTHONPATH="$PWD\backend"   # run from the project folder
 .venv\Scripts\python.exe -m pytest backend/tests/test_report.py -q
 
 cd frontend
