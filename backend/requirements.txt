@@ -13,7 +13,10 @@ fastapi==0.162.0
 uvicorn==0.54.0
 python-multipart==0.0.32
 pyshp==3.1.6
-pillow==12.1.1
+pillow==13.0.0
 pyogrio==0.11.1
+geopandas==1.2.0                  # pyogrio.read_dataframe (soil_aquifer.py) needs it
+pandas==3.1.0                     # imported directly by soil_aquifer.py
+affine==3.0.1                     # imported directly by terrain_processing.py / terrain_source.py
 playwright>=1.45,<2
 pypdf>=5,<7
