@@ -19,8 +19,8 @@ import numpy as np
 
 
 REPORT_SCHEMA_VERSION = "4"
-REPORT_TEMPLATE_VERSION = "8"
-PDF_TEMPLATE_VERSION = "30"
+REPORT_TEMPLATE_VERSION = "10"
+PDF_TEMPLATE_VERSION = "38"
 MODULES = ("area_profile", "terrain", "vegetation", "water", "groundwater", "climate")
 
 EDITORIAL_TOLERANCES = {
@@ -51,6 +51,22 @@ EDITORIAL_TOLERANCES = {
 }
 
 CONFIDENCE_ORDER = {"high": 3, "moderate": 2, "low": 1, "n/a": 0}
+
+
+AREA_M2_BELOW_KM2 = 0.5
+
+
+def area_text(value_km2: float, signed: bool = False) -> str:
+    """Area with a unit shift (matches the report frontend): m² below AREA_M2_BELOW_KM2, km² above."""
+    value = float(value_km2)
+    if value == 0: return "0 km²"
+    sign = "+" if signed and value > 0 else ""
+    if abs(value) < AREA_M2_BELOW_KM2:
+        m2 = value * 1_000_000
+        if abs(m2) < 1: return f"{'-' if value < 0 else sign}<1 m²"
+        m2 = round(m2, -1) if abs(m2) >= 1000 else round(m2)
+        return f"{sign}{m2:,.0f} m²"
+    return f"{sign}{value:,.2f} km²"
 
 
 def _tier(value: float | None, limits: dict) -> str:
@@ -88,6 +104,10 @@ def confidence_rules() -> list[dict]:
          "basis": f"Months with ≥{cov:.0f}% clear-sky coverage: share of all months and number",
          "top": f"≥{share['high']:.0f}% and ≥{months['high']} months", "moderate": f"≥{share['moderate']:.0f}% and ≥{months['moderate']} months",
          "low": "Below the moderate limits"},
+        {"rules": "CRP-01", "finding": "Crop intensity",
+         "basis": "Lower of the VEG-01 and LUC-01 ratings, since it combines both inputs",
+         "top": "VEG-01 and LUC-01 both at the top rating", "moderate": "The lower of the two is Moderate",
+         "low": "The lower of the two is Low"},
         {"rules": "GWR-01", "finding": "Groundwater",
          "basis": "Distance of the nearest quality-approved well and years of readings there",
          "top": f"≤{km['high']:.0f} km and ≥{yrs['high']} years", "moderate": f"≤{km['moderate']:.0f} km and ≥{yrs['moderate']} years",
@@ -336,13 +356,24 @@ def _groundwater_metrics(result: dict, geometry: dict, start_year: int, end_year
 
 def _references(results: dict[str, dict | None], climate: dict | None,
                 groundwater: dict | None) -> list[dict]:
+    from . import references
+
     found: dict[tuple[str, str | None], dict] = {}
 
     def add(value: Any) -> None:
         if isinstance(value, dict):
             name = value.get("name") or value.get("provider") or value.get("dataset")
             url = value.get("url")
-            if isinstance(name, str) and name.strip():
+            if not (isinstance(name, str) and name.strip()):
+                return
+            # a source listed in references.json is keyed by its id there, so one dataset reported
+            # under different names (or with and without a link) is listed once, with its canonical name and link
+            known = references.find(value["id"] if isinstance(value.get("id"), str) else name.strip())
+            if known:
+                source_id, item = known
+                found[(source_id, None)] = {"id": source_id, "name": item["name"],
+                                            "url": item.get("url") or (url if isinstance(url, str) else None)}
+            else:
                 found[(name.strip(), url if isinstance(url, str) else None)] = {
                     "name": name.strip(), "url": url if isinstance(url, str) else None}
 
@@ -368,6 +399,14 @@ def _references(results: dict[str, dict | None], climate: dict | None,
     for source in ((climate or {}).get("sources") or {}).values():
         add(source)
     add((groundwater or {}).get("source") or {})
+    # every dataset credited under a report figure is listed: credits carry the module whose figures use them,
+    # and map credits (boundaries, basemaps) appear in every report
+    present = {name for name, result in results.items() if result} | {"maps"}
+    present |= {"climate"} if climate else set()
+    present |= {"groundwater"} if groundwater else set()
+    for credit in references.load()["report_credits"].values():
+        if credit["module"] in present:
+            add({"id": credit["source"], "name": references.name(credit["source"]), "url": references.url(credit["source"])})
     return sorted(found.values(), key=lambda ref: (ref["name"].casefold(), ref["url"] or ""))
 
 
@@ -413,6 +452,35 @@ def _satellite_confidence(rows: list[dict], key: str, ok_status: tuple, product:
             "high": ""}[tier]
     return tier, (f"{product}; {valid} of {total} months ({share:.0f}%) had ≥{t['minimum_valid_observation_share']:.0f}% "
                   f"clear-sky coverage{need}.")
+
+
+def crop_intensity_finding(crop_intensity: dict | None, findings: list[dict]) -> dict | None:
+    """CRP-01: share of cropland green in two or more seasons; rated the lower of VEG-01 and LUC-01."""
+    summary = (crop_intensity or {}).get("summary") or {}
+    if not summary.get("has_cropland") or summary.get("multi_season_pct") is None:
+        return None
+    by_rule = {finding["rule_id"]: finding for finding in findings}
+    inputs = [by_rule[rule] for rule in ("VEG-01", "LUC-01") if rule in by_rule]
+    if inputs:
+        limiting = min(inputs, key=lambda finding: CONFIDENCE_ORDER.get(finding["confidence"], 0))
+        confidence = limiting["confidence"]
+        reason = (f"Combines VEG-01 and LUC-01; rated by the lower, {limiting['rule_id']}: "
+                  f"{limiting.get('confidence_reason') or 'reason unavailable.'}")
+    else:
+        confidence, reason = "low", "Combines vegetation and land-cover inputs whose ratings are unavailable."
+    year, mask_year = summary.get("map_year"), summary.get("map_mask_year")
+    mask_note = f" ({mask_year} land-cover mask)" if summary.get("map_mask_fallback") else ""
+    return _finding(
+        "CRP-01", "observed_rule_based", confidence,
+        f"{summary['multi_season_pct']:.0f}% of cropland ({area_text(summary['multi_season_km2'])}) was green in two or "
+        f"more seasons in {year}{mask_note}.",
+        "Repeated green seasons on cropland suggest more than one crop cycle or long-duration crops; NDVI seasons are "
+        "not confirmed crop cycles.",
+        "Multi-season cropland marks where water demand runs beyond the monsoon.",
+        "Confirm with field crop calendars and irrigation sources before targeting.",
+        "Crop intensity", "Seasonal NDVI persistence (0-4 seasons) masked to the land-cover Crops class",
+        reason,
+    )
 
 
 def _rule_findings(*, climate: dict | None, groundwater_data: dict,
@@ -521,7 +589,7 @@ def _rule_findings(*, climate: dict | None, groundwater_data: dict,
                                       "dominates.")}[luc1])
             findings.append(_finding(
                 "LUC-01", "observed", luc1,
-                f"{largest['name']} covers {largest['area_km2']:.2f} km² "
+                f"{largest['name']} covers {area_text(largest['area_km2'])} "
                 f"({largest.get('share_of_aoi_percent', 0):.1f}% of the AOI) in {row['year']}.",
                 "The mapped annual product identifies the largest represented class.",
                 "It provides a baseline for land and ecosystem planning.",
@@ -549,7 +617,7 @@ def _rule_findings(*, climate: dict | None, groundwater_data: dict,
                 luc2 = _tier(share, change_limits)
                 findings.append(_finding(
                     "LUC-02", "observed", luc2,
-                    f"{item['name']} changed by {change:+.2f} km² between {first['year']} and {last['year']}.",
+                    f"{item['name']} changed by {area_text(change, signed=True)} between {first['year']} and {last['year']}.",
                     "The net class change is above the report minimum and may be spatially concentrated.",
                     "It may warrant land-use review in the affected location.",
                     "Assess spatial distribution before intervention.",
@@ -572,7 +640,7 @@ def _rule_findings(*, climate: dict | None, groundwater_data: dict,
         max_row = max(usable_vegetation, key=lambda row: float(row["vegetation_km2"]))
         findings.append(_finding(
             "VEG-01", "rule_based", veg_conf,
-            f"Mean seasonal vegetation area is {mean_area:.2f} km²; the maximum is "
+            f"Mean seasonal vegetation area is {area_text(mean_area)}; the maximum is "
             f"{max_row['year']} {max_row['season']}.",
             "Vegetation area is relatively higher in the more extensively classified season.",
             "Seasonal patterns may indicate likely cropping periods.",
@@ -591,7 +659,7 @@ def _rule_findings(*, climate: dict | None, groundwater_data: dict,
         driest = min(usable_water, key=lambda row: float(row["water_km2"]))
         findings.append(_finding(
             "WAT-01", "rule_based", wat_conf,
-            f"Mean seasonal surface-water area is {mean_area:.2f} km²; "
+            f"Mean seasonal surface-water area is {area_text(mean_area)}; "
             f"{wettest['year']} {wettest['season']} is highest and "
             f"{driest['year']} {driest['season']} is lowest.",
             "The pattern describes classified water area, not a field-observed surface extent.",
@@ -778,8 +846,9 @@ def rainfall_vegetation_coupling(climate_monthly: list[dict], vegetation_monthly
 
 # ---- shared series helpers -------------------------------------------------
 
-SOIL_LAYER_PATTERNS = (r"(^|_)0_7(cm)?(_|$)", r"(^|_)7_28(cm)?(_|$)", r"(^|_)28_100(cm)?(_|$)")
-SOIL_LAYER_LABELS = ("0–7 cm", "7–28 cm", "28–100 cm")
+# layers 0-2 are the ERA5-Land depth layers; index 3 is the 0-100 cm root-zone column (water-cycle chart only)
+SOIL_LAYER_PATTERNS = (r"(^|_)0_7(cm)?(_|$)", r"(^|_)7_28(cm)?(_|$)", r"(^|_)28_100(cm)?(_|$)", r"(^|_)0_100(cm)?(_|$)")
+SOIL_LAYER_LABELS = ("0–7 cm", "7–28 cm", "28–100 cm", "0–100 cm")
 MONTH_NAMES = ("January", "February", "March", "April", "May", "June", "July", "August",
                "September", "October", "November", "December")
 MONSOON_MONTHS = (6, 7, 8, 9)
@@ -975,6 +1044,7 @@ def water_cycle_timing(*, climate: dict | None, water: dict, vegetation: dict, g
         ("rain", "Rainfall", "mm/month", climatology(_rain_series(climate))),
         *[(f"sm{layer}", f"Soil moisture {SOIL_LAYER_LABELS[layer]}", "m³/m³", climatology(_soil_series(climate, layer)))
           for layer in range(3)],
+        ("sm_root", f"Soil moisture {SOIL_LAYER_LABELS[3]}", "m³/m³", climatology(_soil_series(climate, 3))),
         ("water_km2", "Surface-water area", "km²", climatology(water_series)),
         ("green_km2", "Green cover", "km²", climatology(green_series)),
         ("well_level_m", "Well water level (regional mean)", "m", well_cycle),
@@ -1350,7 +1420,7 @@ def _soil_moisture_association(climate: dict | None, water: dict, vegetation: di
         "established": ("Stored soil water carries the monsoon into the dry season: "
                         + ("green cover persists while the deeper soil stays wet and fades as it dries"
                            if green_rho >= water_rho else "open water shrinks as the soil profile dries")
-                        + ", so the length of the dry-season stress period is set by how long the profile holds water."),
+                        + ", so the length of the dry-season stress period is set by how long the profile holds moisture."),
         "weak": "Soil moisture explains part of the dry-season decline; irrigation or stored surface water keep some "
                 "cover or water in place after the soil dries.",
         "not_established": "Water and green cover do not track soil moisture, which points to irrigation or managed "
@@ -1537,10 +1607,15 @@ def build_report(*, batch: dict, analyses: dict[str, dict], results: dict[str, d
                  geometry: dict, climate: dict | None, groundwater: dict | None,
                  runoff: dict | None = None,
                  climate_error: str | None = None, groundwater_error: str | None = None,
-                 generated_at: str | None = None, spatial: dict | None = None) -> dict:
+                 generated_at: str | None = None, spatial: dict | None = None,
+                 landscape_water: dict | None = None, crop_intensity: dict | None = None) -> dict:
     """Build a report object. `results` contains only completed saved module outputs.
 
     `spatial` is accepted for backward compatibility and ignored (the terrain x water overlay was removed).
+    `landscape_water` is the "summary" from landscape_water.compute_landscape_water plus a
+    "preview_url" for its map layers (section 7.2); omit it and the report falls back to the
+    indicative slope x soil table.
+    `crop_intensity` is crop_intensity.compute_crop_intensity output plus a "preview_url" (section 5.2).
     """
     start_year, end_year = int(batch["start_year"]), int(batch["end_year"])
     selected = set(batch.get("selected_analyses") or [])
@@ -1796,6 +1871,10 @@ def build_report(*, batch: dict, analyses: dict[str, dict], results: dict[str, d
         water=results.get("water") or {}, terrain_result=results.get("terrain") or {},
         groundwater=groundwater, flags=flags,
     )
+    crop_finding = crop_intensity_finding(crop_intensity, findings)
+    if crop_finding:
+        after = next((index for index, finding in enumerate(findings) if finding["rule_id"] == "VEG-01"), len(findings) - 1)
+        findings.insert(after + 1, crop_finding)
 
     # V1 does not infer cross-dataset relationships until the missing specification
     # defines a minimum paired-sample rule. The inputs remain available for chapters.
@@ -1819,7 +1898,7 @@ def build_report(*, batch: dict, analyses: dict[str, dict], results: dict[str, d
         for name, module in module_data.items():
             if ((rule_id.startswith("CLM") and name == "climate")
                     or (rule_id.startswith("LUC") and name == "area_profile")
-                    or (rule_id.startswith("VEG") and name == "vegetation")
+                    or (rule_id.startswith(("VEG", "CRP")) and name == "vegetation")
                     or (rule_id.startswith("WAT") and name == "water")
                     or (rule_id.startswith("GWR") and name == "groundwater")
                     or (rule_id.startswith("TER") and name == "terrain")
@@ -1874,6 +1953,8 @@ def build_report(*, batch: dict, analyses: dict[str, dict], results: dict[str, d
         "integrated_assessment": integrated_assessment,
         "water_cycle": water_cycle,
         "confidence_rules": confidence_rules(),
+        "landscape_water": landscape_water,
+        "crop_intensity": crop_intensity,
         "water_anomalies": water_anomalies,
         "sector_priorities": sector_priorities,
         "insight_catalogue": insight_catalogue,

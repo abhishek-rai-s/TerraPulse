@@ -1,3 +1,4 @@
+import { DATASETS, REPORT_CREDITS } from "../lib/references";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
@@ -182,7 +183,7 @@ function SoilSources({ soilTypeProfile, soilProfile }: { soilTypeProfile: any; s
   const textureSources: any[] = soilProfile?.categories?.[0]?.sources ?? [];
   if (!soilTypeProfile && textureSources.length === 0) return null;
   return <div className="climate-method"><b>Source</b>
-    {soilTypeProfile && <p>Soil type: ICAR agro-ecological sub-regions (INDIA_AESR), soil type field.</p>}
+    {soilTypeProfile && <p>Soil type: {DATASETS.icar_aesr.name}, soil type field.</p>}
     {textureSources.length > 0 && <p>Soil texture: {textureSources.map((item: any, index: number) =>
       <span key={item.url}>{index > 0 ? " · " : ""}<a href={item.url} target="_blank" rel="noreferrer">{item.name}</a></span>)}</p>}
   </div>;
@@ -667,7 +668,7 @@ export default function AreaProfilePanel({ result, year, selectedClass, onSelect
     {hoveredClass && <ClassHoverDetails result={result} hover={hoveredClass} id={tooltipId} />}
     <div className="climate-method"><b>Source and method</b><p>{result.source?.collection && result.source.collection !== "projects/sat-io/open-datasets/landcover/ESRI_Global-LULC_10m_TS"
       ? "This saved profile uses an older land-cover source."
-      : <a href="https://gee-community-catalog.org/projects/S2TSLULC/" target="_blank" rel="noopener noreferrer">ESRI 10m Annual Land Cover (2017-2025)</a>
+      : <a href={REPORT_CREDITS.lulc.url} target="_blank" rel="noopener noreferrer">{REPORT_CREDITS.lulc.label}</a>
        }. Net gains and losses compare first and last year class areas and may include changes in missing classification.</p></div>
     </div>
     <div role="tabpanel" id={`${tabsId}-soil-profile-panel`} aria-labelledby={`${tabsId}-soil-profile-tab`} hidden={section !== "soil-profile"}>

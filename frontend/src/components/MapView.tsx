@@ -17,6 +17,35 @@ const toPt = (map: L.Map, e: MouseEvent | PointerEvent): Pt => { const cp = map.
 const fromLeaflet = (e: L.LeafletMouseEvent): Pt => ({ lat: e.latlng.lat, lng: e.latlng.lng, x: e.containerPoint.x, y: e.containerPoint.y });
 export interface SearchLocation { lat: number; lon: number; name: string; inside_region: boolean; exactCoordinate?: boolean }
 export type ProfileVector = FeatureCollection<Geometry, { name: string; color: string; principal_name?: string | null; major_name?: string | null }>;
+/** A display-only vector layer the user loaded from a file; it is not an AOI. */
+export interface VectorOverlay {
+  id: string; name: string; color: string; visible: boolean; featureCount: number;
+  geometryTypes: ("point" | "line" | "polygon")[]; bounds: Box; simplified: boolean;
+  data: FeatureCollection<Geometry, Record<string, unknown> | null>;
+}
+
+const escapeHtml = (value: string) => value.replace(/[&<>"']/g, char => `&#${char.charCodeAt(0)};`);
+export function vectorOverlayPopup(layerName: string, properties: Record<string, unknown> | null | undefined) {
+  const rows = Object.entries(properties ?? {}).filter(([, value]) => value != null && value !== "").slice(0, 40)
+    .map(([key, value]) => `<tr><th scope="row">${escapeHtml(key)}</th><td>${escapeHtml(typeof value === "object" ? JSON.stringify(value) : String(value))}</td></tr>`);
+  return `<div class="vector-overlay-popup"><strong>${escapeHtml(layerName)}</strong>${rows.length ? `<table>${rows.join("")}</table>` : `<p>No attributes</p>`}</div>`;
+}
+
+function VectorOverlayLayer({ layer, zIndex, interactive }: { layer: VectorOverlay; zIndex: number; interactive: boolean }) {
+  const pane = `vector-overlay-${layer.id}`;
+  // Canvas keeps large uploaded layers responsive; it must live in the same pane as the features.
+  const renderer = useMemo(() => L.canvas({ pane, padding: 0.5 }), [pane]);
+  return <Pane name={pane} style={{ zIndex, pointerEvents: interactive ? undefined : "none" }}>
+    <GeoJSON key={`${layer.id}-${interactive}`} data={layer.data} interactive={interactive}
+      {...{ renderer, bubblingMouseEvents: false } as object}
+      style={feature => {
+        const polygon = /Polygon/.test(feature?.geometry?.type ?? "");
+        return { color: layer.color, weight: polygon ? 1.6 : 2.2, opacity: 0.95, fillColor: layer.color, fillOpacity: polygon ? 0.18 : 0 };
+      }}
+      pointToLayer={(_, latlng) => L.circleMarker(latlng, { renderer, radius: 5, color: "#ffffff", weight: 1.4, fillColor: layer.color, fillOpacity: 0.95, interactive, bubblingMouseEvents: false })}
+      onEachFeature={(feature, leafletLayer) => { if (interactive) leafletLayer.bindPopup(() => vectorOverlayPopup(layer.name, feature.properties), { maxWidth: 320, maxHeight: 260 }); }} />
+  </Pane>;
+}
 
 /** Keep navigation within configured bounds except when navigating to an outside coordinate. */
 function Limits({ nav, region, searchLocation }: { nav: Box; region: Box; searchLocation: SearchLocation | null }) {
@@ -258,7 +287,24 @@ function ComparisonDivider({ position, leftPeriod, rightPeriod, onPositionChange
 }
 
 export interface Overlay { url: string; bounds: [[number, number], [number, number]]; opacity: number }
-export interface Basemap { id: string; url: string; subdomains: string; max_zoom: number; attribution: string }
+export interface Basemap { id: string; url: string; subdomains: string; max_zoom: number; attribution: string; zoom_fallback?: string }
+
+// MapContainer reads maxZoom only on mount, so keep the live map's limit in step with the basemap.
+// With a fallback basemap the map may zoom past this basemap's own limit; doing so hands over to it.
+function BasemapZoom({ maxZoom, fallback, onFallback }: { maxZoom: number; fallback?: Basemap | null; onFallback?: (id: string) => void }) {
+  const map = useMap();
+  const limit = fallback && onFallback ? Math.max(maxZoom, fallback.max_zoom) : maxZoom;
+  const onFallbackRef = useRef(onFallback);
+  onFallbackRef.current = onFallback;
+  useEffect(() => { map.setMaxZoom(limit); }, [map, limit]);
+  useEffect(() => {
+    if (!fallback || !onFallback) return;
+    const check = () => { if (map.getZoom() > maxZoom) onFallbackRef.current?.(fallback.id); };
+    map.on("zoomend", check);
+    return () => { map.off("zoomend", check); };
+  }, [map, maxZoom, fallback, !!onFallback]);
+  return null;
+}
 export interface CoverageProperties {
   cell_id: string; year_count: number; years: number[];
   vegetation_years: number[]; water_years: number[]; lulc_years: number[]; groundwater_years: number[];
@@ -266,7 +312,7 @@ export interface CoverageProperties {
   coverage_pct: number; cached_bounds?: [number, number, number, number];
 }
 export type CoverageLayer = FeatureCollection<GeoJSONPolygon, CoverageProperties> & { aggregated?: boolean; resolution_km?: number };
-const coverageColor = (years: number) => years >= 7 ? "#087f5b" : years >= 4 ? "#34a47b" : years >= 2 ? "#f2b84b" : "#f6e7a6";
+const coverageColor = (years: number) => years >= 8 ? "#087f5b" : years >= 4 ? "#ef8624" : years >= 2 ? "#e4b04f" : "#b4a76b";
 const coverageShareColor = (percent: number) => percent >= 80 ? "#087f5b" : percent >= 50 ? "#34a47b" : percent >= 20 ? "#f2b84b" : percent >= 5 ? "#f6e7a6" : "#f3f1de";
 function CoverageGrid({ coverage, interactive }: { coverage: CoverageLayer; interactive: boolean }) {
   const map = useMap();
@@ -402,7 +448,7 @@ function GroundwaterStationLayer({ stations }: { stations: GroundwaterStationPoi
     })}</Fragment>;
   })}</Pane>;
 }
-interface Props { nav: Box; region: Box; basemap: Basemap; aoi: any | null; vegetationOverlay: Overlay | null; waterOverlay: Overlay | null; areaProfileOverlay?: Overlay | null; profileVectors?: { id: string; data: ProfileVector; opacity: number }[]; groundwaterStations?: GroundwaterStationPoint[] | null; onAreaProfileClick?: (point: { lat: number; lng: number }) => void; terrainOverlays?: TerrainOverlay[]; terrainContours?: any | null; terrainContoursVisible?: boolean; onContourLabelError?: (message: string) => void; runoff?: RunoffNetwork | null; runoffVisible?: boolean; flowSymbolsVisible?: boolean; catchment?: CatchmentFeature | null; runoffKey?: string; selectedRunoffId?: string | null; onSelectRunoff?: (feature: RunoffFeature) => void; onClearRunoff?: () => void; comparison?: ComparisonOverlays | null; onComparisonPositionChange?: (position: number) => void; compareLeftPeriod?: string; compareRightPeriod?: string; boundaryTiles?: BoundaryTileManifest | null; boundariesVisible?: boolean; boundariesInteractive?: boolean; onBoundaryTileError?: (message: string) => void; coverage?: CoverageLayer | null; draw: DrawState; dispatch: (e: DrawEvent) => void; onMap: (m: L.Map) => void; searchLocation?: SearchLocation | null; markerVisible?: boolean }
+interface Props { nav: Box; region: Box; basemap: Basemap; zoomFallback?: Basemap | null; onBasemapChange?: (id: string) => void; aoi: any | null; vegetationOverlay: Overlay | null; waterOverlay: Overlay | null; areaProfileOverlay?: Overlay | null; profileVectors?: { id: string; data: ProfileVector; opacity: number }[]; vectorOverlays?: VectorOverlay[]; groundwaterStations?: GroundwaterStationPoint[] | null; onAreaProfileClick?: (point: { lat: number; lng: number }) => void; terrainOverlays?: TerrainOverlay[]; terrainContours?: any | null; terrainContoursVisible?: boolean; onContourLabelError?: (message: string) => void; runoff?: RunoffNetwork | null; runoffVisible?: boolean; flowSymbolsVisible?: boolean; catchment?: CatchmentFeature | null; runoffKey?: string; selectedRunoffId?: string | null; onSelectRunoff?: (feature: RunoffFeature) => void; onClearRunoff?: () => void; comparison?: ComparisonOverlays | null; onComparisonPositionChange?: (position: number) => void; compareLeftPeriod?: string; compareRightPeriod?: string; boundaryTiles?: BoundaryTileManifest | null; boundariesVisible?: boolean; boundariesInteractive?: boolean; onBoundaryTileError?: (message: string) => void; coverage?: CoverageLayer | null; draw: DrawState; dispatch: (e: DrawEvent) => void; onMap: (m: L.Map) => void; searchLocation?: SearchLocation | null; markerVisible?: boolean }
 
 interface PreparedFlowPath {
   feature: RunoffFeature;
@@ -507,7 +553,7 @@ function FlowSymbolLayer({ network, range }: { network: RunoffNetwork; range: { 
   })}</>;
 }
 
-export default function MapView({ nav, region, basemap, aoi, vegetationOverlay, waterOverlay, areaProfileOverlay = null, profileVectors = [], groundwaterStations = null, onAreaProfileClick, terrainOverlays = [], terrainContours = null, terrainContoursVisible = false, onContourLabelError, runoff = null, runoffVisible = true, flowSymbolsVisible = false, catchment = null, runoffKey = "", selectedRunoffId = null, onSelectRunoff, onClearRunoff, comparison = null, onComparisonPositionChange, compareLeftPeriod = "", compareRightPeriod = "", boundaryTiles = null, boundariesVisible = true, boundariesInteractive = true, onBoundaryTileError, coverage = null, draw, dispatch, onMap, searchLocation = null, markerVisible = true }: Props) {
+export default function MapView({ nav, region, basemap, zoomFallback = null, onBasemapChange, aoi, vegetationOverlay, waterOverlay, areaProfileOverlay = null, profileVectors = [], vectorOverlays = [], groundwaterStations = null, onAreaProfileClick, terrainOverlays = [], terrainContours = null, terrainContoursVisible = false, onContourLabelError, runoff = null, runoffVisible = true, flowSymbolsVisible = false, catchment = null, runoffKey = "", selectedRunoffId = null, onSelectRunoff, onClearRunoff, comparison = null, onComparisonPositionChange, compareLeftPeriod = "", compareRightPeriod = "", boundaryTiles = null, boundariesVisible = true, boundariesInteractive = true, onBoundaryTileError, coverage = null, draw, dispatch, onMap, searchLocation = null, markerVisible = true }: Props) {
   const ring = draw.vertices.map(v => [v.lat, v.lng] as [number, number]);
   const live = draw.hover && draw.phase === "drawing" ? [...ring, [draw.hover.lat, draw.hover.lng] as [number, number]] : ring;
   const rect = draw.phase === "dragging" && draw.start && draw.current ? rectPolygon(draw.start, draw.current).coordinates[0].map(([x, y]) => [y, x] as [number, number]) : null;
@@ -517,6 +563,7 @@ export default function MapView({ nav, region, basemap, aoi, vegetationOverlay, 
   return (
     <MapContainer center={[(region[1] + region[3]) / 2, (region[0] + region[2]) / 2]} zoom={9} maxZoom={basemap.max_zoom} zoomSnap={0.5} style={{ height: "100%" }}>
       <TileLayer key={basemap.id} attribution={basemap.attribution} url={basemap.url} subdomains={sub.length ? sub : "abc"} maxZoom={basemap.max_zoom} />
+      <BasemapZoom maxZoom={basemap.max_zoom} fallback={zoomFallback} onFallback={onBasemapChange} />
       <Limits nav={nav} region={region} searchLocation={searchLocation} /><DrawController state={draw} dispatch={dispatch} /><Expose onMap={onMap} /><InvalidateOnResize />
       <ClearRunoffOnMapClick enabled={draw.tool === "none" && !!selectedRunoffId} onClear={onClearRunoff} />
       <AreaProfileMapClick enabled={draw.tool === "none" && (!!areaProfileOverlay || !!comparison?.layers.some(layer => layer.id === "area_profile" && (layer.left || layer.right)))} onClick={onAreaProfileClick} />
@@ -597,7 +644,13 @@ export default function MapView({ nav, region, basemap, aoi, vegetationOverlay, 
           data={catchment?.properties.feature_id === selectedRunoffId ? catchment.properties.full_corridor : selectedRunoff.geometry}
           interactive={false} style={{ color: "#ffe44d", weight: 3, opacity: 0.95 }} />
       </Pane>}
-      {coverage && <CoverageGrid coverage={coverage} interactive={draw.tool === "none"} />}
+      {vectorOverlays.filter(layer => layer.visible).map(layer => <VectorOverlayLayer key={layer.id} layer={layer}
+        zIndex={430 + vectorOverlays.indexOf(layer)} interactive={draw.tool === "none"} />)}
+      {/* Vector overlays draw on a <canvas>, which swallows pointer events for everything beneath it,
+          so the coverage grid needs its own pane above them for its hover tooltips to fire. */}
+      {coverage && <Pane name="dataCoverage" style={{ zIndex: 430 + vectorOverlays.length }}>
+        <CoverageGrid coverage={coverage} interactive={draw.tool === "none"} />
+      </Pane>}
       {comparison && <>
         {comparison.layers.map(layer => <Fragment key={layer.id}>
           {layer.left && <Pane name={`compare-${layer.id}-left`} style={{ zIndex: layer.zIndex }}><ImageOverlay key={layer.left.url} url={layer.left.url} bounds={layer.left.bounds} opacity={layer.left.opacity} /></Pane>}

@@ -82,7 +82,17 @@ def test_admin_names_mark_missing_boundary_files_unavailable(tmp_path):
     assert "missing" in warnings[0]
 
 
-def test_report_map_context_pads_half_kilometre_and_selects_crossing_regions(tmp_path):
+def test_report_map_padding_scales_with_the_aoi():
+    from terrapulse.boundaries import report_map_padding_m
+    geod = Geod(ellps="WGS84")
+    small = box(75.0, 20.0, 75.003, 20.002)          # ~310 m x 220 m
+    large = box(75.0, 20.0, 75.2, 20.1)              # ~21 km x 11 km
+    assert report_map_padding_m(small) == pytest.approx(0.1 * geod.inv(75.0, 20.001, 75.003, 20.001)[2])
+    assert report_map_padding_m(large) == pytest.approx(0.1 * geod.inv(75.0, 20.05, 75.2, 20.05)[2])
+    assert report_map_padding_m(box(75.0, 20.0, 75.00001, 20.00001)) == 25.0
+
+
+def test_report_map_context_pads_by_share_of_aoi_and_selects_crossing_regions(tmp_path):
     source = tmp_path / "Shapefiles"
     source.mkdir()
     layers = [
@@ -102,10 +112,13 @@ def test_report_map_context_pads_half_kilometre_and_selects_crossing_regions(tmp
     result = report_map_context(tmp_path, aoi)
     west, south, east, north = result["bounds"]
     geod = Geod(ellps="WGS84")
-    assert geod.inv(west, 20.51, 75.99, 20.51)[2] == pytest.approx(500, abs=0.1)
-    assert geod.inv(76.01, 20.51, east, 20.51)[2] == pytest.approx(500, abs=0.1)
-    assert geod.inv(75.99, south, 75.99, 20.49)[2] == pytest.approx(500, abs=0.1)
-    assert geod.inv(75.99, 20.51, 75.99, north)[2] == pytest.approx(500, abs=0.1)
+    pad = 0.1 * geod.inv(75.99, 20.5, 76.01, 20.5)[2]   # AOI is ~2.1 km wide, 2.2 km tall
+    pad = max(pad, 0.1 * geod.inv(75.99, 20.49, 75.99, 20.51)[2])
+    assert pad == pytest.approx(221, abs=2)
+    assert geod.inv(west, 20.51, 75.99, 20.51)[2] == pytest.approx(pad, abs=0.1)
+    assert geod.inv(76.01, 20.51, east, 20.51)[2] == pytest.approx(pad, abs=0.1)
+    assert geod.inv(75.99, south, 75.99, 20.49)[2] == pytest.approx(pad, abs=0.1)
+    assert geod.inv(75.99, 20.51, 75.99, north)[2] == pytest.approx(pad, abs=0.1)
     assert not result["warnings"]
     for level in ("state", "district", "subdistrict"):
         selected = {f["properties"]["name"] for f in result["insets"][level] if f["properties"]["selected"]}

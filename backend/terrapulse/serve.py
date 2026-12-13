@@ -9,6 +9,10 @@ def main():
     try: S = load(overrides={"server": server} if server else None)
     except SettingsError as e: print(f"ERROR: {e}"); raise SystemExit(2)
     from .api import create_app
+    import threading
+    from .soil_aquifer import warm_sources
+    # Pre-load the national soil/aquifer polygons in the background so the first report does not wait for them.
+    threading.Thread(target=warm_sources, name="warm-soil-aquifer", daemon=True).start()
     print(f"TerraPulse API on http://{S.server.host}:{S.server.port}   (docs: /api/docs)   data: {S.data_dir}")
     uvicorn.run(create_app(S), host=S.server.host, port=int(S.server.port), log_level="info")
 if __name__ == "__main__": main()

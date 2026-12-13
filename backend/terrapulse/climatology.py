@@ -18,9 +18,13 @@ from shapely.geometry import Polygon, shape
 from shapely.ops import transform as transform_geometry
 
 from .climate_config import OpenMeteoConfig
+from . import references
 
-SOURCE_URL = "https://open-meteo.com/en/docs/historical-weather-api"
-ATTRIBUTION_URL = "https://open-meteo.com/en/licence"
+_OPEN_METEO = references.entry("open_meteo")
+SOURCE_NAME = _OPEN_METEO["name"]
+SOURCE_URL = _OPEN_METEO["url"]
+ATTRIBUTION = _OPEN_METEO["attribution"]
+ATTRIBUTION_URL = _OPEN_METEO["attribution_url"]
 MODEL_RESOLUTION_DEGREES = 0.25
 MODEL_RESOLUTION_KM = 25
 MODEL_VERSION = "ERA5 reanalysis"
@@ -213,7 +217,7 @@ class OpenMeteoService:
         with self._connect() as db:
             row = db.execute("SELECT MAX(observed_on) AS latest,COUNT(DISTINCT cell_id) AS points,COUNT(*) AS days FROM openmeteo_daily").fetchone()
         return {
-            "source": "Open-Meteo Historical Weather API",
+            "source": SOURCE_NAME,
             "dataset": self.model,
             "dataset_version": self.model_version,
             "api_base_url": self.config.api_base_url,
@@ -776,8 +780,8 @@ class OpenMeteoService:
             },
             "selected_month": selected_month,
             "spatial_distribution": {"type": "FeatureCollection", "features": spatial_features},
-            "source": {"name": f"Open-Meteo Historical Weather API · {self.model_version}",
-                "dataset": self.model, "resource": SOURCE_URL, "attribution": "Open-Meteo, CC BY 4.0",
+            "source": {"name": f"{SOURCE_NAME} · {self.model_version}",
+                "dataset": self.model, "resource": SOURCE_URL, "attribution": ATTRIBUTION,
                 "attribution_url": ATTRIBUTION_URL, "resolution_km": self.resolution_km,
                 "crs": "EPSG:4326", "timezone": self.config.timezone,
                 "sampling_spacing_degrees": self.grid_spacing_degrees,
@@ -800,7 +804,7 @@ class OpenMeteoClimateService:
         rain, temp = self.precipitation.status(), self.temperature.status()
         latests = [value for value in (rain["latest_data"], temp["latest_data"]) if value]
         return {
-            "source": "Open-Meteo Historical Weather API",
+            "source": SOURCE_NAME,
             "available_through": min(rain["available_through"], temp["available_through"]),
             "latest_available_date": min(rain["available_through"], temp["available_through"]),
             "latest_data": max(latests) if latests else None,

@@ -56,7 +56,10 @@ export async function downloadReportPdf(body: unknown): Promise<{ blob: Blob; fi
     body: JSON.stringify(body),
   }));
   const disposition = response.headers.get("Content-Disposition") ?? "";
-  const filename = disposition.match(/filename="?([^";]+)"?/i)?.[1] ?? null;
+  // Non-ASCII names (e.g. Hindi site names) arrive only in the RFC 5987 filename* form.
+  const encoded = disposition.match(/filename\*=utf-8''([^;]+)/i)?.[1];
+  let filename = disposition.match(/filename="?([^";]+)"?/i)?.[1] ?? null;
+  if (encoded) { try { filename = decodeURIComponent(encoded); } catch { /* keep plain filename */ } }
   return { blob: await response.blob(), filename };
 }
 

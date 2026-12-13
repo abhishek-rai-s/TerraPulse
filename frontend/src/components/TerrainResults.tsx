@@ -1,3 +1,4 @@
+import { DATASETS } from "../lib/references";
 import { useId, useState } from "react";
 import {
   Bar, BarChart, CartesianGrid, Cell, Rectangle, ReferenceDot, ReferenceLine, ResponsiveContainer,
@@ -573,8 +574,8 @@ export default function TerrainResults({
     {error && <div className="err terrain-error" role="alert">{error}</div>}
     <div className="climate-method terrain-method">
       <b>Source</b>
-      <p><a href="https://storage.googleapis.com/climate-and-sustainability/gem-15/stac/catalog.json"
-        target="_blank" rel="noopener noreferrer">Google GEM-15 v1 Digital Terrain Model</a>, native 15 m resolution.
+      <p><a href={DATASETS.gem15.data_url}
+        target="_blank" rel="noopener noreferrer">{DATASETS.gem15.name}</a>, native 15 m resolution.
         Produced by Google under CC BY 4.0. Elevation is referenced to EGM96 (EPSG:5773); built from sub-meter optical stereo imagery captured between 2022 and 2024.
         published India-specific vertical offsets are not corrected.<br /><br />
         Elevation and TWI histograms and slope-class areas are weighted by pixel area and summarized within the AOI.

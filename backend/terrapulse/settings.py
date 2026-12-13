@@ -91,6 +91,12 @@ class Settings:
         need(self.limits.max_aoi_km2 > 0, "limits.max_aoi_km2 must be > 0")
         ids = [b["id"] for b in self.basemaps]
         need(ids and self.map.default_basemap in ids, "map.default_basemap must match a [[basemaps]] id")
+        zooms = {b["id"]: b.get("max_zoom") for b in self.basemaps}
+        for b in self.basemaps:
+            fb = b.get("zoom_fallback")
+            if fb is not None:
+                need(fb in ids and fb != b["id"] and zooms[fb] > b["max_zoom"],
+                     f"basemaps.{b['id']}.zoom_fallback must name another [[basemaps]] id with a higher max_zoom")
 
     # ---- paths
     @property

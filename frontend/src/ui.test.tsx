@@ -81,7 +81,7 @@ describe("workspace dataset status", () => {
     expect(screen.getByText("<2 years")).toBeTruthy();
     expect(screen.getByText("2–<4")).toBeTruthy();
     expect(screen.getByText("4–<7")).toBeTruthy();
-    expect(screen.getByText("7+")).toBeTruthy();
+    expect(screen.getByText("8+")).toBeTruthy();
     fireEvent.click(screen.getByRole("switch", { name: "Data coverage" }));
     expect(onChange).toHaveBeenCalledWith(false);
     view.unmount();

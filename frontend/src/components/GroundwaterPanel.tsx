@@ -1,3 +1,4 @@
+import { DATASETS } from "../lib/references";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Bar, BarChart, CartesianGrid, Cell, Line, LineChart, ResponsiveContainer, XAxis, YAxis } from "recharts";
 import type { YAxisTickContentProps } from "recharts";
@@ -7,7 +8,7 @@ import ExpandableChart from "./ExpandableChart";
 import ChartTooltip from "./ChartTooltip";
 import type { GroundwaterStationPoint } from "./MapView";
 import { SEASON_PALETTES, groundwaterStationColor } from "../lib/report-palette";
-import { groundwaterAxis } from "../lib/groundwater-axis";
+import { groundwaterAxis, monthIndex, monthLabel, monthTimeAxis, splitSeriesAtGaps } from "../lib/groundwater-axis";
 export { dataExtent, groundwaterAxis } from "../lib/groundwater-axis";
 
 type Row = { month: string; groundwater_elevation_idw: number | null; stations_used: number; selection_radius_km: number | null; confidence: string };
@@ -79,7 +80,7 @@ export default function GroundwaterPanel({ geometry, refresh, onMapDataChange }:
   const selectedSeason = (highest: boolean) => seasonal.filter((row): row is { season: string; value: number; months: number } => row.value != null).reduce<any>((best, row) => !best || (highest ? row.value > best.value : row.value < best.value) ? row : best, null);
   const driest = selectedSeason(false), wettest = selectedSeason(true);
   const stationChart = monthly.map(row => {
-    const output: Record<string, any> = { month: row.month, "AOI IDW average": valueFor(row) };
+    const output: Record<string, any> = { month: row.month, t: monthIndex(row.month), "AOI IDW average": valueFor(row) };
     for (const station of stationRows) if (station.month === row.month) output[`station:${station.station_id}`] = stationValue(station);
     return output;
   });
@@ -92,12 +93,20 @@ export default function GroundwaterPanel({ geometry, refresh, onMapDataChange }:
       const recordYears = records.map(row => Number(row.month.slice(0,4)));
       return { station_id, station_code: first.station_code, color: groundwaterStationColor(index), station_name: first.station_name || first.station_code, agency: first.agency, latitude: first.latitude, longitude: first.longitude, distance_km: first.distance_km,
         first_year: Math.min(...recordYears), last_year: Math.max(...recordYears), monthly_records: records.length };
-    }).sort((a,b) => a.station_name.localeCompare(b.station_name));
+    }).sort((a,b) => a.distance_km - b.distance_km || a.station_name.localeCompare(b.station_name));
   }, [stationRows]);
-  const chartValues = stationChart.flatMap(row => Object.entries(row).filter(([key]) => key !== "month").map(([, value]) => value as number | null));
+  const time = monthTimeAxis(monthly.map(row => row.month));
+  const chartValues = stationChart.flatMap(row => Object.entries(row).filter(([key]) => key !== "month" && key !== "t").map(([, value]) => value as number | null));
   const axis = groundwaterAxis([...chartValues, ...seasonalTrend.map(row => row.value)]);
   const plottedStations = stationChart.map(row => Object.fromEntries(Object.entries(row).map(([key, value]) =>
-    [key, key !== "month" && typeof value === "number" ? axis.encode(value) : value])));
+    [key, key !== "month" && key !== "t" && typeof value === "number" ? axis.encode(value) : value])));
+  const lineStyle: Record<string, { name: string; stroke: string; strokeOpacity?: number; strokeWidth: number }> = {
+    "AOI IDW average": { name: "AOI IDW average", stroke: AOI_LINE_COLOR, strokeOpacity: AOI_LINE_OPACITY, strokeWidth: AOI_LINE_WIDTH },
+    ...Object.fromEntries(stationIds.map((id, index) => { const station = stationRows.find(row => row.station_id === id)!;
+      return [`station:${id}`, { name: station.station_name || station.station_code, stroke: groundwaterStationColor(index), strokeWidth: 1 }]; })),
+  };
+  // lines bridge gaps of up to 6 months between readings; longer gaps are left open
+  const split = splitSeriesAtGaps(plottedStations, Object.keys(lineStyle), 6);
   const plottedSeasons = seasonalTrend.map(row => ({ ...row, value: row.value == null ? null : axis.encode(row.value) }));
   const tick = ({ x, y, payload }: YAxisTickContentProps) =>
     axis.broken && payload.value === 0.1
@@ -141,16 +150,18 @@ export default function GroundwaterPanel({ geometry, refresh, onMapDataChange }:
       <ExpandableChart className="chartbox" title="Monthly Groundwater Elevation — Monitoring Stations">
         <h4>Monthly Groundwater Elevation — Monitoring Stations</h4>
         <div className="chart-expandable-plot" style={{height:300,width:"100%"}}><ResponsiveContainer>
-          <LineChart data={plottedStations} margin={{right:18,top:8,bottom:12}}>
+          <LineChart data={split.rows} margin={{right:18,top:8,bottom:12}}>
             <CartesianGrid stroke="#dfe6e0" strokeDasharray="3 3" vertical={false}/>
-            <XAxis dataKey="month" tick={{fontSize:10,fill:"#69756f"}} minTickGap={18}/>
+            <XAxis dataKey="t" type="number" domain={time.domain} ticks={time.ticks} tickFormatter={monthLabel} interval={0} tick={{fontSize:10,fill:"#69756f"}}/>
             <YAxis width={85} domain={axis.domain} ticks={axis.ticks} interval={0} allowDataOverflow tick={tick} label={chartYAxisLabel("Groundwater elevation (m AMSL)")}/>
-            <ChartTooltip formatter={value => fmt(typeof value === "number" ? axis.decode(value) : null)}/>
-            <Line dataKey="AOI IDW average" isAnimationActive={false} hide={hiddenLines.has("AOI IDW average")} stroke={AOI_LINE_COLOR} strokeOpacity={AOI_LINE_OPACITY} strokeWidth={AOI_LINE_WIDTH} dot={false} connectNulls={false}/>
-            {stationIds.map((id,index) => { const station=stationRows.find(row => row.station_id===id)!; return <Line key={id} dataKey={`station:${id}`} isAnimationActive={false} hide={hiddenLines.has(`station:${id}`)} name={station.station_name || station.station_code} stroke={groundwaterStationColor(index)} strokeWidth={1} dot={false} connectNulls={false}/>; })}
+            <ChartTooltip labelFormatter={label => typeof label === "number" ? monthLabel(label) : label} formatter={value => fmt(typeof value === "number" ? axis.decode(value) : null)}/>
+            {split.segments.map(segment => { const style = lineStyle[segment.base];
+              // a reading with no neighbouring month gets a dot so it stays visible without a line
+              const dot = segment.points === 1 ? { r: Math.max(2, style.strokeWidth / 2), fill: style.stroke, fillOpacity: style.strokeOpacity ?? 1, stroke: "none" } : false;
+              return <Line key={segment.key} dataKey={segment.key} {...style} isAnimationActive={false} hide={hiddenLines.has(segment.base)} dot={dot} activeDot={false} connectNulls={false}/>; })}
           </LineChart>
         </ResponsiveContainer></div>
-        <div className="groundwater-chart-legend"><button type="button" aria-pressed={!hiddenLines.has("AOI IDW average")} onClick={() => toggleLine("AOI IDW average")}><i style={{background:AOI_LINE_COLOR, opacity:AOI_LINE_OPACITY, height:AOI_LINE_WIDTH}}/>AOI IDW average</button>{stationIds.map((id,index) => { const station=stationRows.find(row => row.station_id===id)!; const key = `station:${id}`; return <button type="button" key={id} aria-pressed={!hiddenLines.has(key)} onClick={() => toggleLine(key)}><i style={{background:groundwaterStationColor(index)}}/>{station.station_name || station.station_code}</button>; })}</div>
+        <div className="groundwater-chart-legend"><button type="button" aria-pressed={!hiddenLines.has("AOI IDW average")} onClick={() => toggleLine("AOI IDW average")}><i style={{background:AOI_LINE_COLOR, opacity:AOI_LINE_OPACITY, height:AOI_LINE_WIDTH}}/>AOI IDW average</button>{stationSummaries.map(station => { const key = `station:${station.station_id}`; return <button type="button" key={station.station_id} aria-pressed={!hiddenLines.has(key)} onClick={() => toggleLine(key)}><i style={{background:station.color}}/>{station.station_name}</button>; })}</div>
         {axis.broken && <p className="muted">An axis break compresses the unused lower elevation range.</p>}
       </ExpandableChart>
       <div className="chartbox"><h4>Groundwater Stations</h4><div className="groundwater-stations">
@@ -164,7 +175,7 @@ export default function GroundwaterPanel({ geometry, refresh, onMapDataChange }:
         </table>
         {!stationSummaries.length&&<p className="muted">No stations within 10 km of this AOI centroid.</p>}
       </div></div>
-      <div className="climate-method"><b>Source and method</b><p><a href={result?.source.url ?? "https://indiawris.gov.in"} target="_blank" rel="noreferrer">India-WRIS Ground Water Level</a>. Records are cached in TerraPulse SQLite. HGZ values are retained, GGZ values are sign-converted, and contradictory signs and other datatype codes are excluded. Station elevation uses a 3×3 pixel median; stations without a valid DEM sample are excluded.</p>
+      <div className="climate-method"><b>Source and method</b><p><a href={result?.source.url ?? DATASETS.india_wris_groundwater.url} target="_blank" rel="noreferrer">{DATASETS.india_wris_groundwater.name}</a>. Records are cached in TerraPulse SQLite. HGZ values are retained, GGZ values are sign-converted, and contradictory signs and other datatype codes are excluded. Station elevation uses a 3×3 pixel median; stations without a valid DEM sample are excluded.</p>
         <p>Elevation model: GEM-15 DTM. Vertical datum: EGM96.</p>
         <p>All cached months are shown in chronological order. Hover for station code and month. Station gaps are kept disconnected. The AOI line uses 5 km selection, falling back to 10 km when fewer than three stations are within 5 km. Change compares AOI IDW estimates for matching seasons; stations may differ between years, which can affect the result. Negative means a drop and positive a rise. The percentage uses the absolute baseline elevation.</p></div>
     </>}

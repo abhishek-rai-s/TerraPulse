@@ -1,4 +1,4 @@
-import datetime as dt, io, json, zipfile, numpy as np, pytest, rasterio, shapefile
+import datetime as dt, io, json, re, zipfile, numpy as np, pytest, rasterio, shapefile
 from fastapi.testclient import TestClient
 from pyproj import Transformer
 from shapely.geometry import box, mapping, Polygon, Point
@@ -355,6 +355,7 @@ def test_pdf_endpoint_uses_local_chromium_without_environment_configuration(tmp_
         response = client.post("/api/reports/pdf", json=payload)
         assert response.status_code == 200, response.text
         assert response.content.startswith(b"%PDF-")
+        assert re.search(r'filename="TerraPulse_River-Hills_\d{4}-\d{2}-\d{2}\.pdf"', response.headers["content-disposition"])
         assert "/report/print?batch_id=report-api&chart_width=480&site_name=River+%26+Hills" in requests
         pdf = PdfReader(io.BytesIO(response.content))
         assert len(pdf.pages) == len(entries) + 1
@@ -643,7 +644,7 @@ def test_logged_analysis_records_earth_engine_profiles(tmp_path, monkeypatch):
         return {}
 
     monkeypatch.setattr(service.store, "ensure_request", ensure_request)
-    monkeypatch.setattr("terrapulse.analysis.compute", lambda *_args: ({}, None))
+    monkeypatch.setattr("terrapulse.analysis.compute", lambda *_args, **_kwargs: ({}, None))
     monkeypatch.setattr("terrapulse.analysis.metadata_doc", lambda *_args: {})
     service._run(aid)
 
@@ -758,6 +759,18 @@ def test_full_region_results_match_hand_calculation(world):
     assert s["PM"]["status_reason"] == "Some imagery for this period has not been processed."
     assert res["coverage"]["months_expected"] == 12 and res["coverage"]["months_with_data"] == 6 and "2020-12" in res["coverage"]["months_not_downloaded"]
 
+def test_vegetation_run_saves_annual_categories_matching_the_store_rebuild(world):
+    """Crop intensity reuses these maps instead of re-reading every month from the store."""
+    from terrapulse.analysis import annual_categories_from_store, load_annual_categories
+    S, grid = world["S"], world["grid"]; aid, a = run(world, region_geom(S)); assert a["status"] == "completed", a["error"]
+    ctx = prepare(S, grid, region_geom(S))
+    statuses = {m["month"]: m["status"] for m in a["result"]["monthly"]}
+    saved = load_annual_categories(S, aid, 2020, ctx.mask.shape)
+    assert saved is not None
+    rebuilt = annual_categories_from_store(S, world["store"], S.thresholds(), 2020, statuses, ctx.mask.shape, ctx, TODAY)
+    assert np.array_equal(saved, rebuilt)
+    assert load_annual_categories(S, aid, 2020, (1, 1)) is None          # wrong window: not reused
+
 def test_polygon_clipping_and_area(world):
     S = world["S"]; w, s, e, n = S.bounds_lonlat; tri = mapping(Polygon([(w, s), ((w + e) / 2, s), (w, (s + n) / 2)]))
     aid, a = run(world, tri); full = run(world, region_geom(S))[1]["result"]["aoi"]["area_km2"]
@@ -846,6 +859,18 @@ def test_uploads_use_region_validation(world):
     assert c.post("/api/aoi/upload", files={"file": ("a.geojson", b"0" * 6_000_000)}).status_code == 413
     far = json.dumps({"type": "Feature", "properties": {}, "geometry": mapping(box(10, 10, 11, 11))}).encode()
     assert c.post("/api/aoi/upload", files={"file": ("a.geojson", far)}).status_code == 422
+
+def test_overlay_upload_is_not_limited_to_the_region(world):
+    c = world["client"]
+    far = json.dumps({"type": "FeatureCollection", "features": [
+        {"type": "Feature", "properties": {"id": 1}, "geometry": mapping(box(10, 10, 40, 40))},
+        {"type": "Feature", "properties": {"id": 2}, "geometry": {"type": "Point", "coordinates": [12, 12]}}]}).encode()
+    r = c.post("/api/overlays/upload", files={"file": ("basins.geojson", far)})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["name"] == "basins" and body["feature_count"] == 2 and body["geometry_types"] == ["point", "polygon"]
+    assert c.post("/api/overlays/upload", files={"file": ("a.txt", b"x")}).status_code == 415
+    assert c.post("/api/overlays/upload", files={"file": ("a.geojson", b"{")}).json()["detail"]["code"] == "invalid_overlay"
 
 def test_api_without_cache_accepts_on_demand_request(tmp_path):
     S = make_settings(tmp_path); app = create_app(S); c = TestClient(app); cfg = c.get("/api/config").json()

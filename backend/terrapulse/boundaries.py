@@ -127,16 +127,32 @@ def report_site_name(data_dir: Path, geometry):
         return {"largest_intersecting_village": None, "warnings": [f"Village boundaries unavailable: {exc}"]}
 
 
+REPORT_MAP_PAD_FRACTION = 0.10  # padding on each side, as a share of the AOI's longer side
+REPORT_MAP_PAD_MIN_M = 25.0      # keeps a visible margin around very small AOIs
+
+
+def report_map_padding_m(geometry) -> float:
+    """Padding (m) added on every side of the report map frame: scales with the AOI so small sites
+    are not lost in a fixed margin and large ones are not cramped."""
+    west, south, east, north = geometry.bounds
+    geod = Geod(ellps="WGS84")
+    mid_lat = (south + north) / 2
+    width_m = geod.inv(west, mid_lat, east, mid_lat)[2]
+    height_m = geod.inv(west, south, west, north)[2]
+    return max(REPORT_MAP_PAD_MIN_M, REPORT_MAP_PAD_FRACTION * max(width_m, height_m))
+
+
 def report_map_context(data_dir: Path, geometry):
-    """Return a 500-metre-padded frame and geographically selected locator outlines."""
+    """Return a frame padded by report_map_padding_m and geographically selected locator outlines."""
     west, south, east, north = geometry.bounds
     geod = Geod(ellps="WGS84")
     edge_lat = max((south, north), key=abs)
+    pad = report_map_padding_m(geometry)
     padded = [
-        geod.fwd(west, edge_lat, 270, 500)[0],
-        geod.fwd(west, south, 180, 500)[1],
-        geod.fwd(east, edge_lat, 90, 500)[0],
-        geod.fwd(east, north, 0, 500)[1],
+        geod.fwd(west, edge_lat, 270, pad)[0],
+        geod.fwd(west, south, 180, pad)[1],
+        geod.fwd(east, edge_lat, 90, pad)[0],
+        geod.fwd(east, north, 0, pad)[1],
     ]
     frame = box(*padded)
     warnings = []

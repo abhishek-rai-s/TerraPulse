@@ -6,7 +6,7 @@ from shapely.geometry import mapping, box
 
 from terrapulse.report import (build_report, chapter_page_numbers,
                                local_playwright_chromium, slope_landcover_area_matrix,
-                               validate_report_language)
+                               validate_report_language, _references)
 
 
 def test_local_playwright_browser_uses_matching_revision_and_respects_override(tmp_path, monkeypatch):
@@ -51,6 +51,16 @@ def test_pdf_chapter_pages_match_current_mixed_case_headings_without_using_conte
     assert numbers["ch-1"] == 3
     assert numbers["ch-8"] == 10
     assert numbers["annex"] == 11
+
+
+def test_report_references_include_survey_of_india_admin_boundaries():
+    references = _references({}, None, None)
+
+    assert {
+        "id": "survey_of_india",
+        "name": "Survey of India",
+        "url": "https://surveyofindia.gov.in/",
+    } in references
 
 
 def test_slope_landcover_cross_tab_uses_percent_thresholds_and_row_ground_area():
@@ -379,3 +389,15 @@ def test_ten_aoi_acceptance_matrix_builds(case_name, area_km2, climate_available
     assert isinstance(report["data_quality"]["flags"], list)
     if area_km2 < 1:
         assert any(flag["id"] == "DQ-12" for flag in report["data_quality"]["flags"])
+
+
+def test_area_text_shifts_to_square_metres_below_half_a_square_kilometre():
+    from terrapulse.report import area_text
+    assert area_text(0) == "0 km²"
+    assert area_text(0.03) == "30,000 m²"
+    assert area_text(0.4321) == "432,100 m²"
+    assert area_text(0.0000004) == "<1 m²"
+    assert area_text(0.5) == "0.50 km²"
+    assert area_text(12.345) == "12.35 km²"
+    assert area_text(0.2, signed=True) == "+200,000 m²"
+    assert area_text(-0.2, signed=True) == "-200,000 m²"

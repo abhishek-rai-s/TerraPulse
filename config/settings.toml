@@ -107,6 +107,8 @@ name = "Light"
 url = "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}"
 subdomains = "abcd"
 max_zoom = 16
+# Zooming in past max_zoom switches to this basemap (must have a higher max_zoom)
+zoom_fallback = "satellite"
 attribution = "Esri, HERE, Garmin, &copy; OpenStreetMap contributors, and the GIS user community"
 
 [[basemaps]]

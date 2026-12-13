@@ -1,3 +1,4 @@
+import { DATASETS } from "../lib/references";
 import { useEffect, useRef, useState, type CSSProperties, type ReactElement, type ReactNode } from "react";
 import { Bar, BarChart, Cell, CartesianGrid, ComposedChart, ReferenceArea, ResponsiveContainer, XAxis, YAxis } from "recharts";
 import { isUnobserved, unobservedWindows } from "../lib/monthly-observation";
@@ -251,7 +252,7 @@ function WaterResults({ result }: { result: any }) {
     <ExpandableChart className="chartbox" title="Monthly | Surface Water Area (km²)"><h4>Monthly | Surface Water Area (km²)</h4>
       <MonthlyAreaChart rows={rows} keyName="water_km2" palette={WATER_MONTHLY_COVERAGE} yLabel="Water area (km²)" height={210} tooltip={<MonthlyWaterTooltip />} />
     </ExpandableChart>
-    <div className="climate-method"><b>Source</b><p>Monthly water Mask is calculated based on water probability and observation frequency from <a href="https://developers.google.com/earth-engine/datasets/catalog/GOOGLE_DYNAMICWORLD_V1" target="_blank" rel="noopener noreferrer">Google Dynamic World V1</a>. This is a rule-based vegetation indicator, not a validated land-cover map.</p></div>
+    <div className="climate-method"><b>Source</b><p>Monthly water Mask is calculated based on water probability and observation frequency from <a href={DATASETS.dynamic_world.url} target="_blank" rel="noopener noreferrer">{DATASETS.dynamic_world.name}</a>. This is a rule-based vegetation indicator, not a validated land-cover map.</p></div>
   </div>;
 }
 
@@ -350,7 +351,7 @@ export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaPr
     <ExpandableChart className="chartbox" title="Monthly | Area under Vegetation (km²)"><h4>Monthly | Area under Vegetation (km²)</h4>
       <MonthlyAreaChart rows={rows} keyName="vegetation_km2" palette={VEGETATION_MONTHLY_COVERAGE} yLabel="Vegetation area (km²)" height={200} tooltip={<MonthlyVegetationTooltip />} />
       </ExpandableChart>
-    <div className="climate-method vegetation-method"><b>Source</b><p><a href="https://developers.google.com/earth-engine/datasets/catalog/COPERNICUS_S2_SR_HARMONIZED" target="_blank" rel="noreferrer">Sentinel-2 Level-2A</a> surface-reflectance imagery (red/B4 and near-infrared/B8 bands), accessed through Google Earth Engine. <br /><br />Monthly NDVI is cloud-masked using the Sentinel-2 Scene Classification Layer and classified using the configured vegetation thresholds. This is a rule-based vegetation indicator, not a validated land-cover map.</p></div>
+    <div className="climate-method vegetation-method"><b>Source</b><p><a href={DATASETS.sentinel2.url} target="_blank" rel="noreferrer">{DATASETS.sentinel2.name}</a> surface-reflectance imagery (red/B4 and near-infrared/B8 bands), accessed through Google Earth Engine. <br /><br />Monthly NDVI is cloud-masked using the Sentinel-2 Scene Classification Layer and classified using the configured vegetation thresholds. This is a rule-based vegetation indicator, not a validated land-cover map.</p></div>
     </> : <div className="climate-placeholder"><h4>Analysis results</h4><p>Run the vegetation analysis to view its charts. Climatology can be used independently.</p></div>}
     <div hidden={tab !== "climatology"}><ClimatologyPanel geometry={geometry} startYear={startYear} endYear={endYear} runId={runId} /></div>
   </section>);

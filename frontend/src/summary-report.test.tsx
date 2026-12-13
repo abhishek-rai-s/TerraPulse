@@ -49,7 +49,7 @@ describe("Summary report view", () => {
     cleanup(); vi.mocked(post).mockReset(); vi.mocked(get).mockReset();
     vi.mocked(downloadReportPdf).mockReset();
     vi.mocked(renderReportMap).mockReset();
-    vi.mocked(renderReportMap).mockResolvedValue({ image: "data:image/png;base64,dGVzdA==", legend: null, extentWidthM: 2200, warnings: [] });
+    vi.mocked(renderReportMap).mockResolvedValue({ image: "data:image/png;base64,dGVzdA==", overlay: "", legend: null, extentWidthM: 2200, warnings: [] });
     window.history.replaceState({}, "", "/");
     vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
     vi.stubGlobal("URL", { createObjectURL: vi.fn(() => "blob:report"), revokeObjectURL: vi.fn() });
@@ -136,7 +136,7 @@ describe("Summary report view", () => {
     vi.mocked(post).mockImplementation(async path => path === "/api/reports/map-context"
       ? { bounds: [75, 12, 77, 14], outlines: {}, insets: {}, warnings: [] } as any : report as any);
     vi.mocked(renderReportMap).mockImplementation(async options => ({
-      image: "data:image/png;base64,dGVzdA==", legend: null, extentWidthM: 2200,
+      image: "data:image/png;base64,dGVzdA==", overlay: "", legend: null, extentWidthM: 2200,
       warnings: options.hillshadeSrc ? ["Hillshade unavailable: preview failed"] : [],
     }));
     render(<SummaryReport batchId="batch-1" />);
@@ -325,9 +325,60 @@ describe("Summary report view", () => {
       const yTicks = () => Array.from(figure.querySelectorAll(".recharts-yAxis-tick-labels .recharts-cartesian-axis-tick-value"))
         .map(tick => Number(tick.textContent));
       await waitFor(() => expect(yTicks()).toEqual([0, 2, 4, 6, 8, 10, 12]));
-      fireEvent.click(within(figure).getByRole("button", { name: "Single season" }));
+      // Section 5.2 charts share one legend, so only the water chart has its own toggles.
+      const toggle = within(figure).queryByRole("button", { name: /Single season|1 season/ });
+      if (toggle) fireEvent.click(toggle);
       expect(yTicks()).toEqual([0, 2, 4, 6, 8, 10, 12]);
     }
+  });
+
+  it("lays out section 5.2 as two maps, one shared legend and two charts on a shared axis", async () => {
+    const annual = [
+      { year: 2025, no_season_km2: 4, single_season_km2: 3, double_seasons_km2: 3, triple_seasons_km2: 1, all_year_km2: 1 },
+      { year: 2026, no_season_km2: 3, single_season_km2: 4, double_seasons_km2: 3, triple_seasons_km2: 1, all_year_km2: 1 },
+    ];
+    const cropAnnual = [
+      { year: 2025, mask_year: 2025, mask_fallback: false, no_season_km2: 1, single_season_km2: 2, double_seasons_km2: 2, triple_seasons_km2: 0, all_year_km2: 0, no_data_km2: 0, cropland_km2: 5 },
+      { year: 2026, mask_year: 2025, mask_fallback: true, no_season_km2: 1, single_season_km2: 1, double_seasons_km2: 3, triple_seasons_km2: 0, all_year_km2: 0, no_data_km2: 0, cropland_km2: 5 },
+    ];
+    const report = {
+      ...sampleReport, aoi: { ...sampleReport.aoi, area_km2: 12 },
+      modules: {
+        ...sampleReport.modules,
+        vegetation: { ...sampleReport.modules.vegetation, analysis_id: "veg-1", data: { ...sampleReport.modules.vegetation.data, annual } },
+      },
+      crop_intensity: {
+        annual: cropAnnual, preview_url: "/api/reports/batch-1/crop-intensity/preview",
+        summary: {
+          has_cropland: true, map_year: 2026, map_mask_year: 2025, map_mask_fallback: true, fallback_years: [2026],
+          land_cover_years: [2025], cropland_km2: 5, cropped_km2: 4, multi_season_km2: 3, fallow_km2: 1,
+          cropping_intensity_pct: 175, vegetation_multi_season_km2: 5, multi_season_on_cropland_pct: 60,
+          change: { start_year: 2017, end_year: 2025, cropland_km2: -0.5, multi_season_km2: 0.2 },
+        },
+      },
+    };
+    vi.mocked(post).mockImplementation(async path => path === "/api/reports/map-context"
+      ? { bounds: [75, 12, 77, 14], outlines: {}, insets: {}, warnings: [] } as any
+      : report as any);
+    render(<SummaryReport batchId="batch-1" />);
+
+    await screen.findByRole("img", { name: /Vegetation intensity, 2026, static map/ });
+    await screen.findByRole("img", { name: /Crop intensity, 2026 \(cropland only\), static map/ });
+    expect(renderReportMap).toHaveBeenCalledWith(expect.objectContaining({ src: "/api/reports/batch-1/crop-intensity/preview?year=2026" }));
+    expect(screen.getAllByText("Number of seasons classified as vegetated (0–4)")).toHaveLength(1);
+    expect(screen.getByText("Not cropland (crop map only): basemap shown")).toBeTruthy();
+    for (const title of [
+      "Annual vegetation persistence by number of vegetated seasons (km²)",
+      "Annual crop intensity by number of vegetated seasons (km²)",
+    ]) {
+      const figure = (await screen.findByText(title, { selector: "figcaption" })).closest("figure")!;
+      expect(figure.querySelector(".report-chart-legend")).toBeNull();
+      await waitFor(() => expect(Array.from(figure.querySelectorAll(".recharts-yAxis-tick-labels .recharts-cartesian-axis-tick-value"))
+        .map(tick => Number(tick.textContent)).at(-1)).toBe(12));
+    }
+    expect(screen.getByText(/Within cropland \(5(\.0+)? km²\), 3(\.0+)? km² \(60%\) was green in two or more seasons/)).toBeTruthy();
+    expect(screen.getByText(/Cropland decreased by 0\.50? km² between 2017 and 2025/)).toBeTruthy();
+    expect(screen.getAllByText(/2026 uses the 2025 land-cover mask/).length).toBeGreaterThan(0);
   });
 
   it("labels report chart axes and omits the heatmap hover instruction", async () => {
@@ -385,7 +436,6 @@ describe("Summary report view", () => {
       ["Monthly groundwater elevation (m AMSL)", "Year-Month", "Elevation (m AMSL)"],
       ["Seasonal groundwater elevation (m AMSL)", "Year-Season", "Elevation (m AMSL)"],
       ["Annual mean 2 m temperature (°C)", "Year", "Temperature (°C)"],
-      ["Vegetation: mean clear-sky observations per pixel (obs/pixel)", "Year-Month", "Observations per pixel"],
     ];
     for (const [title, ...labels] of expected) {
       const figure = (await screen.findByText(title, { selector: "figcaption" })).closest("figure")!;
@@ -712,8 +762,8 @@ describe("Summary report view", () => {
       : report as any);
     render(<SummaryReport batchId="batch-1" />);
 
-    await screen.findByRole("img", { name: /Vegetation annual intensity · 2025, static map/ });
-    await screen.findByRole("img", { name: /Surface-water annual intensity · 2024, static map/ });
+    await screen.findByRole("img", { name: /Vegetation intensity, 2025, static map/ });
+    await screen.findByRole("img", { name: /Surface-water persistence, 2024, static map/ });
     for (const [id, year] of [["veg-1", 2025], ["water-1", 2024]]) {
       expect(renderReportMap).toHaveBeenCalledWith(expect.objectContaining({
         src: `/api/analyses/${id}/preview?layer=annual:${year}`,

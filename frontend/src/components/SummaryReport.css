@@ -28,7 +28,7 @@
   --sattva-secondary:#79badd;     /* TODO: confirm Sattva secondary/neutral */
 
   /* ---- Type (brand guide) ---- */
-  --font-head:Tahoma,"Noto Sans",Verdana,"Segoe UI",sans-serif;
+  --font-head:Poppins, Tahoma,"Noto Sans",Verdana,"Segoe UI",sans-serif;
   --font-body:Roboto,"Helvetica Neue",Arial,sans-serif;
   --report-sans:var(--font-body);
   --serif:var(--font-head);       /* legacy token: headings now use Tahoma */
@@ -83,6 +83,11 @@
   padding:var(--sp-3) 0;color:var(--report-blue);border-bottom:1px solid var(--report-line);
 }
 .report-message.is-error{color:var(--report-alert)}
+.report-progress{flex-wrap:wrap}
+.report-progress-detail{display:flex;align-items:center;gap:var(--sp-2);flex:1 1 320px;justify-content:flex-end;font-size:12px;color:#4b5d55}
+.report-progress-bar{flex:0 0 120px;height:4px;border-radius:2px;background:var(--report-line);overflow:hidden}
+.report-progress-bar span{display:block;height:100%;background:var(--report-blue);transition:width .3s ease}
+.report-progress-time{font-variant-numeric:tabular-nums;color:#7a8a83}
 .report-message button,.report-export-actions button{
   padding:8px 13px;border:1px solid #cbd6cf;border-radius:4px;background:#f7f9f7;color:#23483a;
   font:500 12px var(--font-body);cursor:pointer;
@@ -104,6 +109,10 @@
 .report-sticky-nav a:hover{color:var(--report-navy);background:var(--report-surface)}
 .report-sticky-nav a.is-active{color:var(--report-navy);box-shadow:inset 0 -2px 0 var(--sattva-accent)}
 .report-sticky-nav .report-back-top{margin-left:auto;color:var(--report-blue)}
+/* export buttons ride in the sticky bar so they stay reachable while scrolling */
+.report-sticky-nav .report-export-actions{flex:none;flex-wrap:nowrap;margin:0 0 0 var(--sp-2);padding-left:var(--sp-2);border-left:1px solid var(--report-line)}
+.report-sticky-nav .report-export-actions button{padding:5px 10px}
+.report-sticky-nav .report-export-actions p{white-space:nowrap}
 
 /* ---------- Cover ---------- */
 .report-cover{
@@ -160,7 +169,52 @@
 .report-confidence-rules td:nth-child(n+3){min-width:110px}
 @media print{.report-confidence-rules{font-size:7.5pt}.report-confidence-rules th:first-child{min-width:30mm}.report-confidence-rules td:nth-child(n+3){min-width:22mm}}
 
+/* ---------- 7.2 Where water collects and which structures fit ---------- */
+.report-lw-trio-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--sp-4)}
+.report-lw-trio-grid h6{margin:0 0 var(--sp-2);font:600 14px/1.3 var(--font-body);color:var(--report-navy)}
+.report-lw-trio-grid img{display:block;width:100%;height:auto;max-height:420px;object-fit:contain;object-position:left top}
+.report-lw-trio-grid p{margin:var(--sp-2) 0 0;font-size:var(--fs-small);line-height:1.5;color:var(--report-ink)}
+.report-lw-ramp{display:flex;align-items:center;gap:4px;margin-top:6px;font-size:var(--fs-meta);color:var(--report-muted)}
+.report-lw-ramp i{width:22px;height:10px;border-radius:2px;box-shadow:inset 0 0 0 1px var(--report-line)}
+.report-lw-ramp span{margin-left:4px}
+.report-lw-combo{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:var(--sp-5);align-items:start}
+.report-lw-combo>.report-map-figure{margin:0;width:100%;max-width:none}
+.report-lw-combo>.report-map-figure .report-map-frame,.report-lw-combo>.report-map-figure .report-static-map-image{width:100%;max-width:none}
+.report-lw-read h6{margin:0 0 var(--sp-2);font:600 14px/1.3 var(--font-body);color:var(--report-navy)}
+.report-lw-howto{background:var(--report-surface);border-radius:6px;padding:var(--sp-3) var(--sp-4);margin-bottom:var(--sp-4)}
+.report-lw-howto-grid{display:grid;grid-template-columns:200px minmax(0,1fr);gap:var(--sp-3);align-items:center}
+.report-lw-howto ol{margin:0;padding-left:18px;font-size:var(--fs-small);line-height:1.55;color:var(--report-ink)}
+.report-lw-triangle{width:100%;height:auto;display:block;font-family:var(--font-body)}
+.report-lw-triangle .is-head{font-size:30px;font-weight:600}
+.report-lw-key,.report-lw-cands{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--sp-2)}
+.report-lw-key li,.report-lw-cands li{display:flex;gap:var(--sp-3);align-items:flex-start}
+.report-lw-key i{flex:none;width:30px;height:20px;border-radius:4px;box-shadow:inset 0 0 0 1px rgba(0,0,0,.08);print-color-adjust:exact;-webkit-print-color-adjust:exact}
+.report-lw-cands i{flex:none;width:18px;height:13px;margin-top:3px;border-radius:2px;print-color-adjust:exact;-webkit-print-color-adjust:exact}
+.report-lw-cands i.is-line{height:4px;margin-top:8px}
+.report-lw-key b,.report-lw-cands b{display:block;font-size:13px;font-weight:600;color:var(--report-navy)}
+.report-lw-key span,.report-lw-cands span{font-size:12.5px;line-height:1.45;color:var(--report-muted)}
+.report-lw-key em{font-style:normal;font-weight:500;color:var(--report-teal)}
+.report-lw-absent{margin:var(--sp-2) 0 0;font-size:var(--fs-meta);color:var(--report-muted)}
+.report-lw-spots{list-style:none;margin:0 0 var(--sp-4);padding:0;display:flex;flex-direction:column;gap:var(--sp-2);max-width:var(--measure)}
+.report-lw-spots li b{font-weight:600;color:var(--report-navy)}
+.report-lw-spots li{font-size:var(--fs-small);line-height:1.55;color:var(--report-ink)}
+.report-lw-read .report-box{margin-top:var(--sp-4)}
+@media (max-width:860px){
+  .report-lw-trio-grid,.report-lw-combo{grid-template-columns:1fr}
+}
+
 /* ---------- Water-cycle calendar (7.3) ---------- */
+/* Water-cycle indicators and crop seasons (line chart above the calendar) */
+.report-wcs-svg{display:block;width:100%;height:auto;overflow:visible;font-family:var(--font-body)}
+.report-wcs-axis{fill:var(--report-muted);font-size:11.5px}
+.report-wcs-peak{fill:var(--report-muted);font-size:11px}
+.report-wcs-stage{fill:#8a959c;font-size:10.5px}
+.report-wcs-lane{font-size:12px;font-weight:700}
+.report-wcs-continue{font-size:15px;font-weight:700}
+.report-wcs-legend{align-items:center}
+.report-wcs-legend+.report-wcs-legend{margin-top:4px}
+.report-wcs-sample{width:30px;height:12px;flex:none;overflow:visible}
+.report-wcs-continue-key{color:#5f6b73;font-size:14px;line-height:1;width:30px;text-align:center}
 .report-cycle-scroll{overflow-x:auto}
 .report-cycle-grid{width:100%;min-width:720px;border-collapse:separate;border-spacing:2px;table-layout:fixed;font-size:12px}
 .report-cycle-grid thead th{padding:0 0 4px;color:var(--report-muted);font:400 11.5px/1.2 var(--font-body);text-align:center}
@@ -424,6 +478,11 @@
 .report-map-legend-note[aria-label] i{width:12px;height:12px;border:1px solid #0002}
 .report-map-legend-note[aria-label] .report-village-boundary-key{width:30px;height:1.5px;border:0;background:repeating-linear-gradient(90deg,#111 0 6px,#fff 6px 10px);box-shadow:0 0 0 1px #777}
 .report-map-legend-note[aria-label] .report-map-ramp{width:min(260px,55%);height:12px}
+.report-map-legend-note[aria-label] .report-hollow-key{background:transparent;border:1.5px dashed #5c6861}
+.report-map-legend-note[aria-label] .report-aoi-key{background:transparent;border:2px solid var(--report-aoi)}
+.report-shared-legend{margin:calc(-1 * var(--sp-3)) 0 var(--sp-4)}
+.report-shared-legend .report-map-legend-note{font-size:11px}
+.report-combined-notes{margin:calc(-1 * var(--sp-3)) 0 var(--sp-4)}
 
 .report-locators{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--sp-2);margin-top:var(--sp-3)}
 .report-locators>div{min-width:0;font-size:11px;text-transform:capitalize}
@@ -567,6 +626,17 @@
   .report-cover-meta>div{grid-template-columns:34mm 1fr;font-size:8.5pt;padding:1.8mm 0}
   .report-overview-note{font-size:8pt}
   .report-cycle{break-inside:avoid}
+  .report-wcs-sample{width:7mm;height:2.8mm}
+  .report-wcs-continue-key{width:7mm;font-size:9pt}
+  .report-lw-trio,.report-lw-combo{break-inside:avoid}
+  .report-lw-trio-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:4mm}
+  .report-lw-trio-grid h6,.report-lw-read h6{font-size:8.5pt}
+  .report-lw-trio-grid p,.report-lw-howto ol,.report-lw-spots li{font-size:7.8pt}
+  .report-lw-combo{grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:5mm}
+  .report-lw-howto-grid{grid-template-columns:40mm minmax(0,1fr)}
+  .report-lw-key b,.report-lw-cands b{font-size:7.8pt}
+  .report-lw-key span,.report-lw-cands span,.report-lw-ramp{font-size:7pt}
+  .report-lw-key i{width:7mm;height:4.5mm}
   .report-cycle-grid{min-width:0;font-size:7pt;border-spacing:1.2px}
   .report-cycle-grid thead th{font-size:6.8pt}
   .report-cycle-grid th.report-cycle-label{width:44mm}
@@ -626,6 +696,9 @@
     break-inside:avoid;page-break-inside:avoid;
   }
   .report-panel-pair{break-inside:avoid;page-break-inside:avoid;gap:5mm;margin:3mm 0 4mm}
+  .report-keep-together{break-inside:avoid;page-break-inside:avoid}
+  .report-keep-together .report-panel-pair{margin-bottom:2mm}
+  .report-shared-legend,.report-combined-notes{margin:0 0 3mm}
   .report-chart{width:min(132mm,100%);margin:3.5mm auto}
   .report-chart-wide,.report-panel-pair,.report-glance-grid{width:100%}
   .report-map-figure{width:calc(50% - 3mm);margin:3mm 0 3mm auto}
@@ -694,3 +767,11 @@
   .report-association dt{font-size:8pt;letter-spacing:0}
   .report-association dd{font-size:8.5pt}
 }
+/* 7.2 thumbnails: PNG layer with the AOI outline as an SVG path on top */
+.report-lw-trio-grid .report-lw-thumb{display:block;width:100%;height:auto;max-height:420px}
+.report-lw-thumb-placeholder{width:100%;aspect-ratio:1;background:var(--report-line, #eee);opacity:.35}
+
+/* Report maps: raster capture underneath, vector SVG (outlines, lines, symbols, labels) on top */
+.report-map-layers{position:relative;overflow:hidden}
+.report-map-layers>img{position:absolute;inset:0;display:block;width:100%;height:100%}
+.report-map-layers>.report-map-vector{pointer-events:none}

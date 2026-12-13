@@ -1,6 +1,7 @@
 import { flowArrowCandidates, placeFlowSymbols } from "./flow-symbol-placement";
 import { runoffAreaColor, runoffAreaRange, runoffAreaWidth } from "./runoff";
 import type { CatchmentFeature, RunoffNetwork } from "../components/MapView";
+import { SvgContext } from "./svg-context";
 
 type Row = Record<string, any>;
 export type ReportMapContext = {
@@ -10,6 +11,7 @@ export type ReportMapContext = {
   warnings: string[];
 };
 type Basemap = { url: string; attribution: string; max_zoom?: number; subdomains?: string };
+export type ReportMapMarker = { lon: number; lat: number; label: string };
 type Point = [number, number];
 
 const WIDTH = 1280, HEIGHT = 1280, TILE = 256;
@@ -168,7 +170,9 @@ function visibleVillage(feature: Row, project: (point: Point) => Point) {
 export async function renderReportMap(options: {
   geometry: Row; context: ReportMapContext; basemap: Basemap; src?: string; hillshadeSrc?: string;
   opacity: number; stations: Row[]; vector?: Row; contours?: Row; runoff?: RunoffNetwork; catchment?: CatchmentFeature | null; overview?: boolean;
-}): Promise<{ image: string; legend: any; extentWidthM: number; warnings: string[] }> {
+  /** Numbered discs (navy with a white ring) drawn as vectors on top of everything. */
+  markers?: ReportMapMarker[];
+}): Promise<{ image: string; overlay: string; legend: any; extentWidthM: number; warnings: string[] }> {
   const { geometry, context, basemap, stations, vector, runoff, catchment, overview } = options;
   const canvas = document.createElement("canvas"); canvas.width = WIDTH; canvas.height = HEIGHT;
   const ctx = canvas.getContext("2d");
@@ -232,37 +236,41 @@ export async function renderReportMap(options: {
       warnings.push(`Hillshade unavailable: ${reason instanceof Error ? reason.message : "The hillshade layer could not be loaded."}`);
     }
   }
+  // Rasters end here. Everything below is a vector and goes to an SVG stacked over the raster image,
+  // so outlines, lines, symbols and labels stay sharp at any size and in the PDF.
+  ctx.restore();
+  const vctx = new SvgContext(WIDTH, HEIGHT) as unknown as CanvasRenderingContext2D;
   if (options.contours) {
-    ctx.save();
+    vctx.save();
     try {
-      ctx.globalAlpha = 0.85;
-      paint(ctx, options.contours, project, "#ffffff", 8);
-      ctx.globalAlpha = 0.75;
-      paint(ctx, options.contours, project, "#5e470e", 4.4);
-    } finally { ctx.restore(); }
+      vctx.globalAlpha = 0.85;
+      paint(vctx, options.contours, project, "#ffffff", 8);
+      vctx.globalAlpha = 0.75;
+      paint(vctx, options.contours, project, "#5e470e", 4.4);
+    } finally { vctx.restore(); }
   }
-  if (vector) for (const feature of vector.features ?? []) paint(ctx, feature, project, "#ffffff", 1, feature.properties?.color || "#668866");
+  if (vector) for (const feature of vector.features ?? []) paint(vctx, feature, project, "#ffffff", 1, feature.properties?.color || "#668866");
   if (runoff) {
     const scale = 4;
     const displayZoom = zoom - Math.log2(scale);
     const range = runoffAreaRange(runoff);
     if (catchment) {
-      ctx.beginPath(); pathGeometry(ctx, catchment, project);
-      ctx.fillStyle = "rgba(245,164,58,0.3)"; ctx.fill("evenodd");
+      vctx.beginPath(); pathGeometry(vctx, catchment, project);
+      vctx.fillStyle = "rgba(245,164,58,0.3)"; vctx.fill("evenodd");
       if (catchment.properties.natural_boundary)
-        paint(ctx, catchment.properties.natural_boundary, project, "#b65e13", 1.3 * scale);
+        paint(vctx, catchment.properties.natural_boundary, project, "#b65e13", 1.3 * scale);
       if (catchment.properties.clipped_boundary) {
-        ctx.setLineDash([6 * scale, 4 * scale]);
-        paint(ctx, catchment.properties.clipped_boundary, project, "#b606d9", 2 * scale);
-        ctx.setLineDash([]);
+        vctx.setLineDash([6 * scale, 4 * scale]);
+        paint(vctx, catchment.properties.clipped_boundary, project, "#b606d9", 2 * scale);
+        vctx.setLineDash([]);
       }
     }
     for (const feature of runoff.features) {
       const value = feature.properties.contributing_area_km2;
-      paint(ctx, feature, project, runoffAreaColor(value, range),
+      paint(vctx, feature, project, runoffAreaColor(value, range),
         runoffAreaWidth(value, runoff.threshold_km2, displayZoom) * scale * 0.55);
     }
-    if (catchment) paint(ctx, catchment.properties.full_corridor, project, "#ffe44d", 2 * scale);
+    if (catchment) paint(vctx, catchment.properties.full_corridor, project, "#ffe44d", 2 * scale);
     const viewport = { minX: 0, minY: 0, maxX: WIDTH / scale, maxY: HEIGHT / scale };
     const arrows = runoff.features.flatMap(feature => {
       const paths = feature.geometry.type === "LineString" ? [feature.geometry.coordinates] : feature.geometry.coordinates;
@@ -283,31 +291,31 @@ export async function renderReportMap(options: {
     for (const symbol of placeFlowSymbols(arrows, confluences, viewport)) {
       const color = runoffAreaColor(symbol.value, range);
       if (symbol.kind === "confluence") {
-        ctx.beginPath(); ctx.arc(symbol.x * scale, symbol.y * scale, symbol.radius * scale, 0, Math.PI * 2);
-        ctx.fillStyle = "#fff"; ctx.fill();
-        ctx.strokeStyle = color; ctx.lineWidth = Math.max(0.3, symbol.radius * 0.3) * scale; ctx.stroke();
+        vctx.beginPath(); vctx.arc(symbol.x * scale, symbol.y * scale, symbol.radius * scale, 0, Math.PI * 2);
+        vctx.fillStyle = "#fff"; vctx.fill();
+        vctx.strokeStyle = color; vctx.lineWidth = Math.max(0.3, symbol.radius * 0.3) * scale; vctx.stroke();
       } else {
         const cosine = Math.cos(symbol.angle), sine = Math.sin(symbol.angle);
         const point = (x: number, y: number) => {
           const dx = (x - 8) * symbol.size / 8, dy = (y - 6) * symbol.size / 6;
           return [(symbol.x + dx * cosine - dy * sine) * scale, (symbol.y + dx * sine + dy * cosine) * scale] as Point;
         };
-        ctx.beginPath();
+        vctx.beginPath();
         for (const offset of [2, 8]) {
           const start = point(offset, 2), middle = point(offset + 4, 6), end = point(offset, 10);
-          ctx.moveTo(...start); ctx.lineTo(...middle); ctx.lineTo(...end);
+          vctx.moveTo(...start); vctx.lineTo(...middle); vctx.lineTo(...end);
         }
-        ctx.lineCap = "round"; ctx.lineJoin = "round";
-        ctx.strokeStyle = "#fff"; ctx.lineWidth = symbol.size * scale / 2; ctx.stroke();
-        ctx.strokeStyle = color; ctx.lineWidth = symbol.size * scale / 4; ctx.stroke();
+        vctx.lineCap = "round"; vctx.lineJoin = "round";
+        vctx.strokeStyle = "#fff"; vctx.lineWidth = symbol.size * scale / 2; vctx.stroke();
+        vctx.strokeStyle = color; vctx.lineWidth = symbol.size * scale / 4; vctx.stroke();
       }
     }
   }
   if (overview) {
     for (const level of ["subdistrict", "district", "state"]) {
-      for (const feature of context.outlines[level] ?? []) paint(ctx, feature, project, "#ffffff", level === "state" ? 3 : 1.5);
+      for (const feature of context.outlines[level] ?? []) paint(vctx, feature, project, "#ffffff", level === "state" ? 3 : 1.5);
     }
-    for (const feature of context.outlines.village ?? []) paintVillageBoundary(ctx, feature, project);
+    for (const feature of context.outlines.village ?? []) paintVillageBoundary(vctx, feature, project);
     const villageNames = new Set<string>();
     const occupiedLabels: Array<{ left: number; top: number; right: number; bottom: number }> = [];
     for (const feature of context.outlines.village ?? []) {
@@ -317,15 +325,15 @@ export async function renderReportMap(options: {
       const visible = visibleVillage(feature, project);
       if (!visible) continue;
 
-      ctx.save();
-      ctx.font = "700 30px sans-serif";
+      vctx.save();
+      vctx.font = "700 30px sans-serif";
       const maxLabelWidth = 300;
       const words = name.split(/\s+/);
       const lines: string[] = [];
       let line = "";
       for (const word of words) {
         const next = line ? `${line} ${word}` : word;
-        const width = typeof ctx.measureText === "function" ? ctx.measureText(next).width : next.length * 11;
+        const width = typeof vctx.measureText === "function" ? vctx.measureText(next).width : next.length * 11;
         if (line && width > maxLabelWidth) {
           lines.push(line);
           line = word;
@@ -337,7 +345,7 @@ export async function renderReportMap(options: {
 
       const lineHeight = 34;
       const labelWidth = Math.max(...lines.map(text =>
-        typeof ctx.measureText === "function" ? ctx.measureText(text).width : text.length * 11)) + 18;
+        typeof vctx.measureText === "function" ? vctx.measureText(text).width : text.length * 11)) + 18;
       const labelHeight = lines.length * lineHeight + 14;
       const ring = visible.clipped[0];
       const minY = Math.min(...ring.map(item => item[1])), maxY = Math.max(...ring.map(item => item[1]));
@@ -394,49 +402,59 @@ export async function renderReportMap(options: {
         if (overlap === 0) break;
       }
       if (!best) best = candidates[0] ?? null;
-      if (!best) { ctx.restore(); continue; }
+      if (!best) { vctx.restore(); continue; }
       villageNames.add(name);
       const [x, y] = best;
       const rectangle = { left: x - labelWidth / 2, top: y - labelHeight / 2, right: x + labelWidth / 2, bottom: y + labelHeight / 2 };
       occupiedLabels.push(rectangle);
 
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.lineJoin = "round";
-      ctx.strokeStyle = "rgba(255,255,255,0.95)";
-      ctx.lineWidth = 12;
+      vctx.textAlign = "center";
+      vctx.textBaseline = "middle";
+      vctx.lineJoin = "round";
+      vctx.strokeStyle = "rgba(255,255,255,0.95)";
+      vctx.lineWidth = 12;
       const startY = y - ((lines.length - 1) * lineHeight) / 2;
       for (let index = 0; index < lines.length; index++) {
         const labelY = startY + index * lineHeight;
-        if (typeof ctx.strokeText === "function") ctx.strokeText(lines[index], x, labelY);
-        ctx.fillStyle = "#17324d";
-        ctx.fillText(lines[index], x, labelY);
+        if (typeof vctx.strokeText === "function") vctx.strokeText(lines[index], x, labelY);
+        vctx.fillStyle = "#17324d";
+        vctx.fillText(lines[index], x, labelY);
       }
-      ctx.restore();
+      vctx.restore();
     }
   }
-  paint(ctx, geometry, project, "#ffdb45", 4, "rgba(242,206,57,0.08)");
+  paint(vctx, geometry, project, "#ffdb45", 4);  // outline only: a fill would tint the data layer underneath
   for (const station of stations) {
     if (!isMappableStation(station)) continue;
     const [x, y] = project([station.longitude, station.latitude]);
-    ctx.beginPath(); ctx.arc(x, y, 14, 0, Math.PI * 2);
-    ctx.fillStyle = station.color ?? (station.inside_aoi ? "#176b45" : "#c27736"); ctx.fill();
-    ctx.strokeStyle = "#fff"; ctx.lineWidth = 3; ctx.stroke();
+    vctx.beginPath(); vctx.arc(x, y, 14, 0, Math.PI * 2);
+    vctx.fillStyle = station.color ?? (station.inside_aoi ? "#176b45" : "#c27736"); vctx.fill();
+    vctx.strokeStyle = "#fff"; vctx.lineWidth = 3; vctx.stroke();
   }
-  ctx.restore();
+  for (const marker of options.markers ?? []) {
+    if (!Number.isFinite(marker.lon) || !Number.isFinite(marker.lat)) continue;
+    const radius = 24, ring = 5, pad = radius + ring + 2;
+    const [px, py] = project([marker.lon, marker.lat]);
+    const x = Math.min(Math.max(px, pad), WIDTH - pad), y = Math.min(Math.max(py, pad), HEIGHT - pad);
+    vctx.beginPath(); vctx.arc(x, y, radius + ring, 0, Math.PI * 2); vctx.fillStyle = "#fff"; vctx.fill();
+    vctx.beginPath(); vctx.arc(x, y, radius, 0, Math.PI * 2); vctx.fillStyle = "#17324d"; vctx.fill();
+    vctx.save();
+    vctx.font = "700 30px sans-serif"; vctx.textAlign = "center"; vctx.textBaseline = "middle";
+    vctx.fillStyle = "#fff"; vctx.fillText(marker.label, x, y + 1);
+    vctx.restore();
+  }
   // Map furniture (scale bar, north arrow) is rendered by the separate
   // <MapFurniture/> overlay at a fixed physical size, driven by this extent.
   const centerY = f.top + f.height / 2;
   const centerLat = Math.atan(Math.sinh(Math.PI * (1 - 2 * centerY))) * 180 / Math.PI;
   const extentWidthM = EQUATOR_M * Math.cos(centerLat * Math.PI / 180) * f.width;
   // High-quality JPEG keeps satellite captures far smaller than PNG (PDR file-size target).
-  return { image: canvas.toDataURL("image/jpeg", 0.88), legend, extentWidthM, warnings };
+  return { image: canvas.toDataURL("image/jpeg", 0.88), overlay: (vctx as unknown as SvgContext).toDataURL(), legend, extentWidthM, warnings };
 }
 
 export function renderLocator(features: Row[]): string {
-  const canvas = document.createElement("canvas"); canvas.width = 400; canvas.height = 260;
-  const ctx = canvas.getContext("2d");
-  if (!ctx || !features.length) throw new Error("Locator boundaries are unavailable.");
+  const svg = new SvgContext(400, 260), ctx = svg as unknown as CanvasRenderingContext2D;
+  if (!features.length) throw new Error("Locator boundaries are unavailable.");
   const points: Point[] = [];
   const collect = (value: any) => {
     if (Array.isArray(value) && typeof value[0] === "number" && typeof value[1] === "number") points.push(mercator(value[0], value[1]));
@@ -457,6 +475,6 @@ export function renderLocator(features: Row[]): string {
   };
   ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, 400, 260);
   for (const feature of features) paint(ctx, feature, project, "#9ba6a0", 1, feature.properties?.selected ? "#397962" : "#f7f9f7");
-  return canvas.toDataURL("image/png");
+  return svg.toDataURL();
 }
 

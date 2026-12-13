@@ -285,6 +285,18 @@ describe("groundwater charts and station layer", () => {
     view.unmount();
   });
 
+  it("lists stations from nearest to farthest", async () => {
+    vi.mocked(post).mockResolvedValue({ ...result, stations: result.stations.map(row => row.station_id === "one" ? { ...row, distance_km: 8.5 } : row) });
+    const view = render(<GroundwaterPanel geometry={geometry} startYear={2023} endYear={2023} />);
+    const table = await screen.findByRole("table", { name: "Groundwater station annual coverage" });
+    await waitFor(() => expect(within(table).getAllByRole("row")).toHaveLength(3));
+    const names = within(table).getAllByRole("row").slice(1).map(row => row.querySelector(".groundwater-station-name")?.textContent);
+    expect(names).toEqual(["Station Two", "Station One"]);
+    const legend = screen.getByRole("heading", { name: "Monthly Groundwater Elevation — Monitoring Stations" }).closest(".chartbox")!.querySelector(".groundwater-chart-legend")!;
+    expect([...legend.querySelectorAll("button")].map(button => button.textContent)).toEqual(["AOI IDW average", "Station Two", "Station One"]);
+    view.unmount();
+  });
+
   it("provides the full agency name when the table cell is truncated", async () => {
     const agency = "A very long groundwater monitoring agency";
     vi.mocked(post).mockResolvedValue({ ...result, stations: result.stations.map(row => ({ ...row, agency })) });

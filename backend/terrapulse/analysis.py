@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv, datetime as dt, io, json, logging, os, shutil, time, uuid, zipfile
 from contextlib import nullcontext
 from dataclasses import dataclass
+from pathlib import Path
 import numpy as np, rasterio
 from rasterio import features
 from rasterio.enums import Resampling
@@ -149,7 +150,34 @@ def annual_categories_from_store(S, store, th, year, statuses, shape, ctx, today
     }, th)
 
 
-def compute(S, grid, store, geometry, y0, y1, progress=lambda *a: None, today=None, statuses=None):
+ANNUAL_CATEGORIES_DIR = "annual_categories"
+
+
+def annual_categories_path(S, analysis_id: str, year: int) -> Path:
+    """Saved 0-4 vegetated-season map for one year of a vegetation analysis (reused by crop intensity)."""
+    return S.analyses_dir / analysis_id / ANNUAL_CATEGORIES_DIR / f"{int(year)}.npy"
+
+
+def save_annual_categories(S, analysis_id: str, year: int, categories: np.ndarray) -> None:
+    path = annual_categories_path(S, analysis_id, year)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.stem}.partial.npy")
+    np.save(temporary, np.ascontiguousarray(categories, dtype=np.uint8), allow_pickle=False)
+    os.replace(temporary, path)
+
+
+def load_annual_categories(S, analysis_id: str, year: int, shape) -> np.ndarray | None:
+    """The saved map, or None when it is missing or does not match the AOI raster window."""
+    path = annual_categories_path(S, analysis_id, year)
+    try:
+        values = np.load(path, allow_pickle=False)
+    except (OSError, ValueError):
+        return None
+    return values if values.shape == tuple(shape) and values.dtype == np.uint8 else None
+
+
+def compute(S, grid, store, geometry, y0, y1, progress=lambda *a: None, today=None, statuses=None,
+            on_annual_categories=None):
     th, ctx = S.thresholds(), prepare(S, grid, geometry)
     months_db = {label: {"month": label, "status": status, "warnings": "[]"}
                  for label, status in (statuses or {}).items()}
@@ -183,6 +211,8 @@ def compute(S, grid, store, geometry, y0, y1, progress=lambda *a: None, today=No
                        "valid_months_mean": round(ctx.wsum(a_val, obs_a) / n_obs, 2) if n_obs else None,
                        "observed_pct": round(100 * n_obs / px_total, 2), "months_available": sum(1 for r in monthly if r["month"].startswith(str(year)) and r["status"] in HAVE)})
         annual_categories = annual_category_map(s_acc, th)
+        if on_annual_categories is not None:
+            on_annual_categories(year, annual_categories)
         annual_known = annual_categories != CLASS_NODATA
         n_known = ctx.wsum(annual_known.astype(np.uint8), annual_known)
         if not n_known:
@@ -857,8 +887,10 @@ class AnalysisService:
                 "definitions": result["water"],
             }
         else:
+            shutil.rmtree(out / ANNUAL_CATEGORIES_DIR, ignore_errors=True)
             result, ctx = compute(self.S, self.grid, source_store, json.loads(row["geometry"]),
-                                  row["start_year"], row["end_year"], prog, self.today, statuses)
+                                  row["start_year"], row["end_year"], prog, self.today, statuses,
+                                  on_annual_categories=lambda year, categories: save_annual_categories(self.S, aid, year, categories))
             metadata = metadata_doc(self.S, self.db, source_store, row, result)
         response_stage_id = self.run_logger.start_stage(
             run_id,

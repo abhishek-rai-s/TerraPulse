@@ -1167,10 +1167,10 @@
 .coverage-legend { gap: 7px; font-size: 10px; white-space: nowrap; }
 .coverage-legend > span { gap: 3px; }
 .coverage-swatch { display: inline-block; width: 10px; height: 10px; border: 1px solid #6c786f; border-radius: 2px; }
-.coverage-1 { background: #f6e7a6; }
-.coverage-2 { background: #f2b84b; }
-.coverage-4 { background: #34a47b; }
-.coverage-7 { background: #087f5b; }
+.coverage-1 { background: #b4a76b; } 
+.coverage-2 { background: #e4b04f; }   
+.coverage-4 { background: #ef8624; }
+.coverage-8 { background: #087f5b; }
 .coverage-share-1 { background: #f3f1de; }
 .coverage-share-5 { background: #f6e7a6; }
 .coverage-share-20 { background: #f2b84b; }
@@ -2129,3 +2129,24 @@
 .groundwater-chart-legend i { width: 10px; height: 3px; flex: none; }
 .groundwater-results .chart-window.is-expanded .chart-expandable-plot { height: min(500px, max(240px, 55vh)) !important; }
 @media (max-width: 600px) { .groundwater-kpis { grid-template-columns: 1fr; } }
+
+/* Display-only vector overlays loaded from files */
+.vector-overlay-controls { display: grid; gap: 4px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+.vector-overlay-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.vector-overlay-heading > .layer-group-title { flex: 1; margin: 0; }
+.vector-overlay-add { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 8px; font-size: 11px; white-space: nowrap; }
+.vector-overlay-add svg, .vector-overlay-icon svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
+.vector-overlay-row { display: flex; align-items: center; gap: 2px; min-width: 0; }
+.vector-overlay-row .map-layer-toggle { flex: 1; min-width: 0; }
+.vector-overlay-row .map-layer-toggle span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vector-overlay-icon { display: grid; place-items: center; flex: 0 0 22px; width: 22px; height: 22px; padding: 0; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
+.vector-overlay-icon:hover { color: var(--ink); background: var(--accent-soft); }
+.vector-overlay-swatch { display: inline-block; margin-right: 6px; vertical-align: middle; box-sizing: border-box; }
+.vector-overlay-swatch.is-point { width: 10px; height: 10px; border-radius: 50%; border: 1.5px solid #fff; box-shadow: 0 0 0 1px #0003; }
+.vector-overlay-swatch.is-line { width: 18px; height: 0; border-top: 2.5px solid; }
+.vector-overlay-swatch.is-polygon { width: 14px; height: 11px; border: 1.5px solid; border-radius: 2px; }
+.vector-overlay-popup { font-size: 12px; }
+.vector-overlay-popup table { margin-top: 4px; border-collapse: collapse; }
+.vector-overlay-popup th, .vector-overlay-popup td { padding: 2px 6px 2px 0; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+.vector-overlay-popup th { color: #5b6a62; font-weight: 600; }
+.vector-overlay-popup p { margin: 4px 0 0; color: #5b6a62; }

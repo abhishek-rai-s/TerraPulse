@@ -3,6 +3,28 @@ import { renderReportMap } from "./lib/report-static-map";
 import { pickScaleBar } from "./components/MapFurniture";
 import type { CatchmentFeature, RunoffNetwork } from "./components/MapView";
 
+/** The vector layer of a rendered map, parsed: outlines, lines, symbols and labels live here. */
+function vectors(result: { overlay: string }) {
+  const svg = new DOMParser().parseFromString(decodeURIComponent(result.overlay.split(",").slice(1).join(",")), "image/svg+xml");
+  const paths = Array.from(svg.querySelectorAll("path"));
+  const strokes = paths.filter(path => path.getAttribute("stroke"));
+  return {
+    svg,
+    fills: paths.filter(path => path.getAttribute("fill") !== "none").map(path => path.getAttribute("fill")!),
+    strokes: strokes.map(path => ({
+      color: path.getAttribute("stroke")!, width: Number(path.getAttribute("stroke-width")),
+      alpha: Number(path.getAttribute("opacity") ?? 1), dash: path.getAttribute("stroke-dasharray"),
+    })),
+    circles: paths.filter(path => /A/.test(path.getAttribute("d") ?? "")).map(path => {
+      const [, x, y] = /^M([-\d.]+) ([-\d.]+)A([-\d.]+)/.exec(path.getAttribute("d")!)!;
+      const r = Number(/A([-\d.]+)/.exec(path.getAttribute("d")!)![1]);
+      return [Number(x) - r, Number(y)] as [number, number];
+    }),
+    labels: Array.from(svg.querySelectorAll("text")).filter(text => text.getAttribute("fill") !== "none")
+      .map(text => ({ text: text.textContent, x: Number(text.getAttribute("x")), y: Number(text.getAttribute("y")), style: text.getAttribute("style") ?? "" })),
+  };
+}
+
 describe("static report map", () => {
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
@@ -44,12 +66,16 @@ describe("static report map", () => {
     const result = await renderReportMap(options);
     const withoutCatchment = await renderReportMap({ ...options, catchment: null, runoff: undefined });
     expect(result.extentWidthM).toBe(withoutCatchment.extentWidthM);
-    expect(fills).toContain("rgba(245,164,58,0.3)");
-    expect(strokes).toEqual(expect.arrayContaining(["#62b9d1", "#084081", "#b65e13", "#b606d9", "#ffe44d", "#fff"]));
-    expect(widths["#62b9d1"]).toBeLessThan(4);
-    expect(widths["#ffe44d"]).toBe(8);
-    expect(ctx.setLineDash).toHaveBeenCalledWith([24, 16]);
-    expect(ctx.arc).toHaveBeenCalled();
+    const drawn = vectors(result);
+    expect(drawn.fills).toContain("rgba(245,164,58,0.3)");
+    expect(drawn.strokes.map(stroke => stroke.color)).toEqual(expect.arrayContaining(["#62b9d1", "#084081", "#b65e13", "#b606d9", "#ffe44d", "#fff"]));
+    expect(drawn.strokes.find(stroke => stroke.color === "#62b9d1")!.width).toBeLessThan(4);
+    expect(drawn.strokes.find(stroke => stroke.color === "#ffe44d")!.width).toBe(8);
+    expect(drawn.strokes.some(stroke => stroke.dash === "24 16")).toBe(true);
+    expect(drawn.circles.length).toBeGreaterThan(0);
+    // Vectors never touch the raster canvas.
+    expect(strokes).toEqual([]);
+    expect(fills).toEqual([]);
   });
 
   it.each([
@@ -94,13 +120,15 @@ describe("static report map", () => {
     // Furniture is drawn by <MapFurniture/>, never baked into the capture (P2, P3).
     expect(draws.some(draw => draw.src.endsWith(".svg"))).toBe(false);
     expect(ctx.fillText).not.toHaveBeenCalled();
+    expect(vectors(result).labels).toEqual([]);
     expect(result.extentWidthM).toBeGreaterThan(0);
     expect(overlay[2]).toBeGreaterThan(0);
     expect(overlay[3]).toBeGreaterThan(0);
     if (stations.length) {
       expect(overlay[2]).toBeLessThan(80);
       expect(overlay[3]).toBeLessThan(80);
-      const station = circles[0];
+      expect(circles).toEqual([]);
+      const station = vectors(result).circles[0];
       expect(station[0]).toBeGreaterThan(0);
       expect(station[0]).toBeLessThan(1280);
       expect(station[1]).toBeGreaterThan(0);
@@ -153,9 +181,11 @@ describe("static report map", () => {
     const contours = { type: "FeatureCollection", features: [{ type: "Feature", properties: { elevation_m: 520 },
       geometry: { type: "LineString", coordinates: [[75.002,20.002],[75.008,20.008]] } }] };
     const result = await renderReportMap({ ...options, hillshadeSrc: "/shade", contours });
-    expect(strokes.slice(0, 2)).toEqual([
-      { color: "#ffffff", width: 8, alpha: 0.85, imageCount: draws.length },
-      { color: "#5e470e", width: 4.4, alpha: 0.75, imageCount: draws.length },
+    // Contours are vectors on the SVG layer, which is stacked above every raster.
+    expect(strokes).toEqual([]);
+    expect(vectors(result).strokes.slice(0, 2)).toEqual([
+      { color: "#ffffff", width: 8, alpha: 0.85, dash: null },
+      { color: "#5e470e", width: 4.4, alpha: 0.75, dash: null },
     ]);
     expect(fetchPreview.mock.calls.map(([url]) => url)).toEqual(["/elevation", "/shade"]);
     expect(result.legend).toEqual({ title: "Elevation" });
@@ -218,7 +248,7 @@ describe("static report map", () => {
     }
     vi.stubGlobal("Image", FakeImage);
     const geometry = { type: "Polygon", coordinates: [[[75,20],[75.01,20],[75.01,20.01],[75,20.01],[75,20]]] };
-    await renderReportMap({
+    const result = await renderReportMap({
       geometry,
       context: { bounds: [74.99,19.99,75.02,20.02], outlines: {}, insets: {}, warnings: [] },
       basemap: { url: "/tiles/{z}/{x}/{y}", attribution: "Test" }, opacity: 1,
@@ -227,7 +257,8 @@ describe("static report map", () => {
         { longitude: 75.002, latitude: 20.002, color: "#abcdef", groundwater_mbgl: 20 },
       ],
     });
-    expect(fills.slice(-2)).toEqual(["#123456", "#abcdef"]);
+    expect(fills).toEqual([]);
+    expect(vectors(result).fills.slice(-2)).toEqual(["#123456", "#abcdef"]);
   });
 
   it("draws village boundaries in contrasting dashes and uses larger village labels", async () => {
@@ -250,16 +281,17 @@ describe("static report map", () => {
       properties: { name: "Test Village", selected: true },
       geometry: { type: "Polygon", coordinates: [[[75,20],[75.01,20],[75.01,20.01],[75,20.01],[75,20]]] },
     };
-    await renderReportMap({
+    const result = await renderReportMap({
       geometry: village.geometry,
       context: { bounds: [74.99,19.99,75.02,20.02], outlines: { village: [village] }, insets: {}, warnings: [] },
       basemap: { url: "/tiles/{z}/{x}/{y}", attribution: "Test" }, opacity: 1, stations: [], overview: true,
     });
 
-    expect(ctx.setLineDash).toHaveBeenCalledWith([18, 12]);
-    expect(ctx.stroke).toHaveBeenCalledTimes(3);
-    expect(ctx.font).toContain("30px");
-    expect(ctx.fillText).toHaveBeenCalledWith("Test Village", expect.any(Number), expect.any(Number));
+    const drawn = vectors(result);
+    expect(drawn.strokes.filter(stroke => stroke.dash === "18 12")).toHaveLength(2);
+    expect(drawn.strokes).toHaveLength(3);
+    expect(drawn.labels).toEqual([expect.objectContaining({ text: "Test Village" })]);
+    expect(drawn.labels[0].style).toContain("30px");
   });
 
   it("centres labels on the visible village area, including multipolygons", async () => {
@@ -284,29 +316,28 @@ describe("static report map", () => {
       { type: "Feature", properties: { name: "Outside", selected: true },
         geometry: { type: "Polygon", coordinates: [rectangle(20, 30)] } },
     ];
-    await renderReportMap({
+    const first = await renderReportMap({
       geometry: villages[0].geometry,
       context: { bounds: [0, -5, 10, 5], outlines: { village: villages }, insets: {}, warnings: [] },
       basemap: { url: "/tiles/{z}/{x}/{y}", attribution: "Test" }, opacity: 1, stations: [], overview: true,
     });
-    const labels = ctx.fillText.mock.calls;
-    expect(labels.map(call => call[0])).toEqual(["Partial", "Islands"]);
-    expect(labels[0][1]).toBeGreaterThan(1020);
-    expect(labels[0][1]).toBeLessThan(1030);
-    expect(labels[0][2]).toBeCloseTo(640, 0);
-    expect(labels[1][1]).toBeGreaterThan(315);
-    expect(labels[1][1]).toBeLessThan(325);
-    expect(labels[1][2]).toBeCloseTo(640, 0);
+    const labels = vectors(first).labels;
+    expect(labels.map(label => label.text)).toEqual(["Partial", "Islands"]);
+    expect(labels[0].x).toBeGreaterThan(1020);
+    expect(labels[0].x).toBeLessThan(1030);
+    expect(labels[0].y).toBeCloseTo(640, 0);
+    expect(labels[1].x).toBeGreaterThan(315);
+    expect(labels[1].x).toBeLessThan(325);
+    expect(labels[1].y).toBeCloseTo(640, 0);
 
-    ctx.fillText.mockClear();
     const withHole = { type: "Feature", properties: { name: "Donut", selected: true },
       geometry: { type: "Polygon", coordinates: [rectangle(0, 10), rectangle(4, 6).map(([x, y]) => [x, y / 2])] } };
-    await renderReportMap({
+    const second = await renderReportMap({
       geometry: withHole.geometry,
       context: { bounds: [0, -5, 10, 5], outlines: { village: [withHole] }, insets: {}, warnings: [] },
       basemap: { url: "/tiles/{z}/{x}/{y}", attribution: "Test" }, opacity: 1, stations: [], overview: true,
     });
-    const [, x, y] = ctx.fillText.mock.calls[0];
+    const { x, y } = vectors(second).labels[0];
     const mercatorY = (lat: number) => {
       const sin = Math.sin(lat * Math.PI / 180);
       return (1 - Math.log((1 + sin) / (1 - sin)) / (2 * Math.PI)) / 2;

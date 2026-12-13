@@ -1,6 +1,7 @@
 # Test suite was run on CPython 3.12 (Linux). Windows win_amd64 wheels for every pin AND its dependencies exist on
 # PyPI for Python 3.12 and 3.14 (checked by resolving offline); code behaviour on 3.14 is untested - run scripts\run-tests.ps1.
 numpy==2.4.4
+scipy==1.18.1
 zarr==3.4.1
 numcodecs==0.17.1
 rasterio==1.5.2

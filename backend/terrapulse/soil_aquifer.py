@@ -1,8 +1,13 @@
+import hashlib
 import json
+import logging
+import os
+import pickle
 from functools import lru_cache
 from pathlib import Path
 
 import pyogrio
+import shapely
 import pandas as pd
 from shapely import make_valid
 from shapely.geometry import mapping
@@ -10,8 +15,14 @@ from shapely.ops import transform, unary_union
 from shapely.validation import explain_validity
 from pyproj import CRS, Transformer
 
+from . import references
+
 
 CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "soil_aquifer_classification.json"
+ROOT = Path(__file__).resolve().parents[2]
+REPAIR_CACHE_DIR = ROOT / "data" / "cache" / "soil_aquifer"
+REPAIR_CACHE_VERSION = 1
+log = logging.getLogger(__name__)
 SQM_TO_KM2 = 1e-6
 SQM_TO_HECTARES = 1e-4
 PROFILE_VERSION = "soil-aquifer-major-v2"
@@ -33,10 +44,59 @@ def load_source(dataset):
     return frame, settings
 
 
+def _repair_cache_path(dataset, kind, extra=None):
+    """Disk-cache file for repaired geometries; its name changes whenever the source file or its settings change."""
+    settings = load_classification()["source"][dataset]
+    stat = (ROOT / settings["path"]).stat()
+    key = json.dumps([REPAIR_CACHE_VERSION, kind, settings, extra, stat.st_size, stat.st_mtime_ns,
+                      shapely.__version__, shapely.geos_version], sort_keys=True, default=str)
+    return REPAIR_CACHE_DIR / f"{dataset}-{kind}-{hashlib.sha256(key.encode()).hexdigest()[:16]}.pkl"
+
+
+def _disk_cached(dataset, kind, build, extra=None):
+    """Validating and repairing the national polygons takes tens of seconds, but depends only on the source file."""
+    try:
+        path = _repair_cache_path(dataset, kind, extra)
+    except (OSError, KeyError) as exc:
+        log.warning("Repair cache unavailable for %s: %s", dataset, exc)
+        return build()
+    if path.is_file():
+        try:
+            with path.open("rb") as handle:
+                return pickle.load(handle)
+        except Exception as exc:  # corrupt or incompatible cache: rebuild it
+            log.warning("Ignoring unreadable repair cache %s: %s", path.name, exc)
+    value = build()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for old in path.parent.glob(f"{dataset}-{kind}-*.pkl"):
+            old.unlink(missing_ok=True)
+        temporary = path.with_name(f"{path.stem}.{os.getpid()}.partial")
+        with temporary.open("wb") as handle:
+            pickle.dump(value, handle, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(temporary, path)
+    except OSError as exc:
+        log.warning("Could not save repair cache %s: %s", path.name, exc)
+    return value
+
+
+def warm_sources(datasets=("soil", "aquifer")):
+    """Load (and disk-cache) the repaired sources so the first report or profile request does not pay for it."""
+    for dataset in datasets:
+        try:
+            load_repaired_source(dataset)
+        except Exception as exc:
+            log.warning("Could not pre-load %s polygons: %s", dataset, exc)
+
+
 @lru_cache(maxsize=3)
 def load_projected_source(dataset):
-    frame, settings = load_source(dataset)
     analysis_crs = load_classification()["source"]["analysis_crs"]
+    return _disk_cached(dataset, "projected", lambda: _build_projected_source(dataset, analysis_crs), analysis_crs)
+
+
+def _build_projected_source(dataset, analysis_crs):
+    frame, settings = load_source(dataset)
     to_analysis = _transformer(settings["crs"], analysis_crs)
     projected = []
     repair_notes = []
@@ -55,6 +115,10 @@ def load_projected_source(dataset):
 
 @lru_cache(maxsize=2)
 def load_repaired_source(dataset):
+    return _disk_cached(dataset, "repaired", lambda: _build_repaired_source(dataset))
+
+
+def _build_repaired_source(dataset):
     frame, settings = load_source(dataset)
     repaired = []
     repair_notes = []
@@ -191,7 +255,7 @@ def analyze_soil(aoi):
                 and row.get("Description") is not None
             ), ""),
             "interpretation": category["interpretation"],
-            "sources": config["references"]["soil"],
+            "sources": references.module_sources("soil"),
             **_area_stats(area_sqm, total_sqm),
         })
 
@@ -300,7 +364,7 @@ def analyze_aquifer(aoi):
                 "shade": "#60a5fa",
                 "source_description": base_source,
                 "interpretation": interpretation,
-                "sources": config["references"]["aquifer"],
+                "sources": references.module_sources("aquifer"),
                 **_area_stats(subtype_sqm, total_sqm),
             })
         major.sort(key=lambda item: item["name"])
@@ -311,7 +375,7 @@ def analyze_aquifer(aoi):
             "color": principal_config["color"],
             "source_description": name,
             "interpretation": principal_config["interpretation"],
-            "sources": config["references"]["aquifer"],
+            "sources": references.module_sources("aquifer"),
             **_area_stats(principal_sqm, total_sqm),
             "major_aquifers": major,
         })

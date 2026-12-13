@@ -4,21 +4,23 @@ import { Bar, BarChart, CartesianGrid, Cell, ComposedChart, Line, LineChart, Ref
 import type { YAxisTickContentProps } from "recharts";
 import { downloadReportPdf, get, post } from "../api";
 import { isMappableStation, renderLocator, renderReportMap } from "../lib/report-static-map";
-import type { ReportMapContext } from "../lib/report-static-map";
+import type { ReportMapContext, ReportMapMarker } from "../lib/report-static-map";
 import { ReportMapResources } from "../lib/report-map-context";
 import type { MapBasemap, MapResources } from "../lib/report-map-context";
 import { useReportValue } from "../lib/use-report-value";
-import { isUnobserved, unobservedWindows } from "../lib/monthly-observation";
 import { CLIMATE_CHART_COLORS, SEASON_PALETTES, VEGETATION_INTENSITY, WATER_INTENSITY, VEGETATION_MONTHLY_COVERAGE, WATER_MONTHLY_COVERAGE, groundwaterStationColor } from "../lib/report-palette";
 import { CLIMATE_TEMPERATURE_SERIES, SOIL_MOISTURE_DEPTH_SERIES } from "../lib/chart-config";
-import { axisTickNumber, chartXAxisLabel, niceAxisProps, chartYAxisLabel, intensityAxisProps, reportNumber, UNIT_SPACE } from "../lib/format";
-import { groundwaterAxis } from "../lib/groundwater-axis";
-import { RUNOFF_HIGH_COLOR, RUNOFF_LOW_COLOR, runoffAreaRange, runoffRangeLabels } from "../lib/runoff";
+import { chartXAxisLabel, chartYAxisLabel, intensityAxisProps, reportNumber, UNIT_SPACE } from "../lib/format";
+import { DATASETS, LITERATURE, MODULE_LITERATURE_IDS, REPORT_CREDITS as SOURCES, findSource } from "../lib/references";
+import { groundwaterAxis, monthIndex, monthLabel, monthTimeAxis, splitSeriesAtGaps } from "../lib/groundwater-axis";
+import { RUNOFF_HIGH_COLOR, RUNOFF_LOW_COLOR, runoffAreaRange } from "../lib/runoff";
 import type { CatchmentFeature, RunoffNetwork } from "./MapView";
 import MapFurniture from "./MapFurniture";
 import { MonthlyBoxPlot, SoilMoistureBoxPlot, SoilProfileChart } from "./ClimatologyPanel";
 import { MovingAverageLine, withThreeMonthAverage } from "./MovingAverage";
 import { AreaProfileSankey } from "./AreaProfilePanel";
+import { WaterCycleSeasonsChart, processWaterCycle } from "./WaterCycleSeasonsChart";
+import { CROP_SEASONS, WATER_CYCLE_COLORS, meanOver, stageMonths } from "../lib/water-cycle-seasons";
 import { Histogram, RunoffHistogram, slopeColor, statisticMarkers, wetnessBinStops } from "./TerrainResults";
 import type { SlopeLegend, WetnessLegend } from "./TerrainResults";
 import "./SummaryReport.css";
@@ -38,15 +40,25 @@ type Report = {
   aoi?: { geometry?: any; area_km2?: number; administrative_areas?: Record<string, string[]>; administrative_warnings?: string[] };
   modules: Record<string, Module>; groundwater?: Row;
   data_quality: { flags: Array<{ id: string; severity: string; message: string; modules: string[] }>; not_assessed: Array<{ module: string; status: string; reason: string }> };
-  references: Array<{ name: string; url?: string | null }>;
+  references: Array<{ id?: string; name: string; url?: string | null }>;
   findings?: Array<{ rule_id: string; evidence_type: string; confidence: string; confidence_reason?: string; observation: string }>;
   integrated_assessment?: Association[];
   water_cycle?: WaterCycle;
   water_anomalies?: WaterAnomalies;
+  landscape_water?: LandscapeWater | null;
+  crop_intensity?: CropIntensity | null;
   confidence_rules?: Array<{ rules: string; finding: string; basis: string; top: string; moderate: string; low: string }>;
   sector_priorities?: Array<{ sector: string; issue_and_location: string; evidence: string; rule_ids?: string[]; suggested_response: string; status: string; validation: string }>;
   cache: { hit: boolean };
 };
+
+type CropIntensitySummary = {
+  has_cropland: boolean; map_year?: number; map_mask_year?: number; map_mask_fallback?: boolean; fallback_years: number[];
+  land_cover_years: number[]; cropland_km2?: number; cropped_km2?: number; multi_season_km2?: number; fallow_km2?: number;
+  cropping_intensity_pct?: number | null; vegetation_multi_season_km2?: number; multi_season_on_cropland_pct?: number | null;
+  change?: { start_year: number; end_year: number; cropland_km2: number; multi_season_km2: number };
+};
+type CropIntensity = { annual: Row[]; summary: CropIntensitySummary; preview_url?: string };
 
 type WaterCycleVariable = {
   key: string; label: string; unit: string; months_with_data: number; complete_cycle: boolean;
@@ -65,6 +77,8 @@ type Association = {
   test?: "temporal" | "interannual" | "spatial" | "none"; status?: "established" | "weak" | "not_established" | "insufficient_data" | "not_assessed";
   inference?: string; site_implication?: string; requirement?: string; method?: string; statistics?: Row;
 };
+
+type ReportProgress = { active: boolean; step: number; total: number; label: string; elapsed_s: number };
 
 declare global { interface Window { __TERRAPULSE_REPORT_READY__?: boolean; __TERRAPULSE_REPORT_ERROR__?: string | null; __TERRAPULSE_REPORT_PENDING__?: number; } }
 
@@ -115,7 +129,7 @@ const NAV_ITEMS = [
 ] as const;
 
 const FINDING_CHAPTERS: Record<string, string> = {
-  LUC: "ch-2", TER: "ch-3", CLM: "ch-4", VEG: "ch-5", WAT: "ch-6", GWR: "ch-6",
+  LUC: "ch-2", TER: "ch-3", CLM: "ch-4", VEG: "ch-5", CRP: "ch-5", WAT: "ch-6", GWR: "ch-6",
 };
 
 const MODULE_TITLES: Record<string, string> = {
@@ -129,44 +143,6 @@ const MONTH_FULL = ["January", "February", "March", "April", "May", "June", "Jul
 const SEASON_SHORT: Record<string, string> = { WN: "Winter", SM: "Pre-monsoon", MO: "Monsoon", PM: "Post-monsoon" };
 const SEASON_PHRASE: Record<string, string> = {
   WN: "winter (Jan–Feb)", SM: "the pre-monsoon summer (Mar–May)", MO: "the monsoon (Jun–Sep)", PM: "the post-monsoon season (Oct–Dec)",
-};
-
-const REPORT_URLS = {
-  landCover: "https://gee-community-catalog.org/projects/S2TSLULC/",
-  indiaWris: "https://indiawris.gov.in/",
-  terrain: "https://developers.google.com/earth-engine/datasets/catalog/projects_climate-and-sustainability_assets_gem-15_v1",
-  openMeteo: "https://open-meteo.com/",
-  copernicus: "https://dataspace.copernicus.eu/",
-  dynamicWorld: "https://developers.google.com/earth-engine/datasets/catalog/GOOGLE_DYNAMICWORLD_V1",
-  earthEngine: "https://developers.google.com/earth-engine",
-  esri: "https://www.esri.com/",
-  openStreetMapCopyright: "https://www.openstreetmap.org/copyright",
-  surveyOfIndia: "https://surveyofindia.gov.in/",
-} as const;
-
-const SOURCES = {
-  lulc: { label: "ESRI 10m Annual Land Cover (2017-2025)", url: REPORT_URLS.landCover },
-  soil: { label: "India-WRIS", url: REPORT_URLS.indiaWris },
-  aquifer: { label: "Central Ground Water Board (CGWB) / India-WRIS", url: REPORT_URLS.indiaWris },
-  dtm: { label: "Google GEM-15 Digital Terrain Model (15 m)", url: REPORT_URLS.terrain },
-  era5: { label: "Copernicus ERA5 via Open-Meteo", url: REPORT_URLS.openMeteo },
-  era5Land: { label: "Copernicus ERA5-Land via Open-Meteo", url: REPORT_URLS.openMeteo },
-  era5Combined: { label: "Copernicus ERA5 & ERA5-Land via Open-Meteo", url: REPORT_URLS.openMeteo },
-  ndvi: { label: "Sentinel-2 / TerraPulse NDVI Composite (10 m)", url: REPORT_URLS.copernicus },
-  water: { label: "Google Dynamic World (10 m)", url: REPORT_URLS.dynamicWorld },
-  groundwater: { label: "India-WRIS / CGWB Groundwater Monitoring Network", url: REPORT_URLS.indiaWris },
-} as const;
-
-const REFERENCE_URLS: Record<string, string> = {
-  "GEM-15": SOURCES.dtm.url,
-  "Google Earth Engine": REPORT_URLS.earthEngine,
-  "Esri 10 m annual LULC": SOURCES.lulc.url,
-  "Open-Meteo Historical Weather API · ERA5 reanalysis": SOURCES.era5.url,
-  "Open-Meteo Historical Weather API · ERA5-Land reanalysis": SOURCES.era5Land.url,
-};
-
-const REFERENCE_NAMES: Record<string, string> = {
-  "Google Earth Engine / Esri 10 m annual LULC": "Esri 10 m annual LULC",
 };
 
 const BRAND_LOGOS = {
@@ -232,6 +208,7 @@ function basisPhrase(value: string) {
   if (lower === "observed") return "Satellite observation";
   if (lower === "reanalysis") return "Climate reanalysis";
   if (lower === "regional") return "Regional station record";
+  if (lower === "observed_rule_based") return "Satellite observation + terrain/spectral model";
   return "Terrain / spectral model";
 }
 
@@ -278,13 +255,38 @@ function plural(count: number | null | undefined, singular: string, pluralForm =
   return count === 1 ? singular : pluralForm;
 }
 
-/** Area text that never prints a misleading "0 km²" for small but non-zero values. */
-function areaText(value: number | null | undefined, digits = 2): string {
+/** Area text with a unit shift: m² below AREA_M2_BELOW_KM2, km² above; never a misleading "0 km²". */
+export const AREA_M2_BELOW_KM2 = 0.5;
+export function areaText(value: number | null | undefined, digits = 2, signed = false): string {
   if (value == null || !Number.isFinite(value)) return "Not available";
   if (value === 0) return "0 km²";
-  if (Math.abs(value) < 0.01) return "<0.01 km²";
-  return `${fmt(value, digits)} km²`;
+  const sign = signed && value > 0 ? "+" : "";
+  // Below half a square kilometre the km² figure loses its meaning ("0.03 km²"), so switch to m².
+  if (Math.abs(value) < AREA_M2_BELOW_KM2) {
+    const m2 = value * 1_000_000;
+    if (Math.abs(m2) < 1) return `${value < 0 ? "-" : sign}<1 m²`;
+    return `${sign}${reportNumber(Math.abs(m2) >= 1000 ? Math.round(m2 / 10) * 10 : Math.round(m2), 0)} m²`;
+  }
+  return `${sign}${fmt(value, digits)} km²`;
 }
+
+/** One unit for a whole chart axis or table column: m² when its largest area is below AREA_M2_BELOW_KM2. */
+export function areaScale(values: Array<number | null | undefined>): { unit: "km²" | "m²"; factor: number } {
+  const finite = values.map(value => Math.abs(Number(value))).filter(Number.isFinite);
+  const largest = finite.length ? Math.max(...finite) : 0;
+  return largest > 0 && largest < AREA_M2_BELOW_KM2 ? { unit: "m²", factor: 1_000_000 } : { unit: "km²", factor: 1 };
+}
+/** Copies rows with the named area keys multiplied by factor (no-op for km²). */
+function scaleAreaRows<T extends Row>(rows: T[], keys: string[], factor: number): T[] {
+  if (factor === 1) return rows;
+  return rows.map(row => {
+    const out: Row = { ...row };
+    for (const key of keys) if (typeof row[key] === "number" && Number.isFinite(row[key])) out[key] = row[key] * factor;
+    return out as T;
+  });
+}
+/** Axis tick text: whole numbers for m², one decimal for km². */
+const areaTick = (unit: string) => (value: number) => fmt(value, unit === "m²" ? 0 : 1);
 
 function pctSmall(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return "—";
@@ -326,9 +328,9 @@ function slopeContext(label: any): string {
 
 function textureBehaviour(name: string): string {
   if (/rock|lithic|non.?soil|stony|bedrock/i.test(name)) return "Shallow, stony profile with limited storage and rapid runoff";
-  if (/fine|clay/i.test(name)) return "High water-holding capacity with slower infiltration";
-  if (/medium|loam/i.test(name)) return "Balanced infiltration and water retention";
-  if (/coarse|sand/i.test(name)) return "Rapid infiltration with low water retention";
+  if (/fine|clay/i.test(name)) return "Holds moisture well; water percolates slowly";
+  if (/medium|loam/i.test(name)) return "Water percolates at a moderate rate; holds some moisture";
+  if (/coarse|sand/i.test(name)) return "Water percolates quickly; holds little moisture";
   return "Behaviour depends on local profile depth and texture";
 }
 
@@ -399,11 +401,11 @@ function adminLocationLine(levels: AdminLevel[]): string {
   return matchers.map(match => levels.find(item => match(item.level))?.names.join(", ")).filter(Boolean).join(", ");
 }
 
-function ReportTooltip({ active, payload, label, decode }: { active?: boolean; payload?: any[]; label?: ReactNode; decode?: (value: number) => number }) {
+function ReportTooltip({ active, payload, label, decode, formatLabel }: { active?: boolean; payload?: any[]; label?: ReactNode; decode?: (value: number) => number; formatLabel?: (label: number) => ReactNode }) {
   if (!active || !payload?.length) return null;
   return (
     <div className="report-chart-tooltip">
-      <b>{label}</b>
+      <b>{formatLabel && typeof label === "number" ? formatLabel(label) : label}</b>
       {payload.map((item: any) => (
         <div key={item.dataKey} style={{ color: item.color }}>
           {item.name}: {fmt(decode && typeof item.value === "number" ? decode(item.value) : item.value, 2)}
@@ -540,7 +542,7 @@ function FigureNotes({ note, source, sourceUrl, extraCredit }: {
   );
 }
 
-function ReportNav() {
+function ReportNav({ actions }: { actions?: ReactNode }) {
   const [active, setActive] = useState("");
   useEffect(() => {
     const targets = NAV_ITEMS.map(([id]) => document.getElementById(id)).filter((item): item is HTMLElement => !!item);
@@ -558,6 +560,7 @@ function ReportNav() {
         <a key={id} href={`#${id}`} className={active === id ? "is-active" : undefined} aria-current={active === id ? "location" : undefined}>{label}</a>
       ))}
       <a href="#report-top" className="report-back-top" aria-label="Back to top">Top ↑</a>
+      {actions}
     </nav>
   );
 }
@@ -614,7 +617,7 @@ function MiniChart({ title, rows, xKey, yKey, xLabel, yLabel, unit, color = "#2c
           <ComposedChart data={data} margin={{ top: 12, right: 20, bottom: 14, left: 6 }}>
             <CartesianGrid stroke="#e4e9e5" vertical={false} />
             <XAxis dataKey={xKey} height={45} label={chartXAxisLabel(xLabel)} tick={{ fontSize: 11, fill: "#69756f" }} minTickGap={28} tickMargin={8} interval="preserveStartEnd" tickFormatter={(value: any) => typeof value === "number" ? String(value) : value} />
-            <YAxis width={85} label={chartYAxisLabel(yLabel)} tick={{ fontSize: 11, fill: "#69756f" }} {...niceAxisProps(data.map(row => num(row[yKey])), { includeZero: kind === "bar" })} />
+            <YAxis width={85} label={chartYAxisLabel(yLabel)} tick={{ fontSize: 11, fill: "#69756f" }} tickFormatter={(value: number) => fmt(value, 2)} />
             <Tooltip content={<ReportTooltip />} />
             <Line dataKey={yKey} name={unit ?? title} stroke={color} strokeWidth={2.5} dot={data.length < 36} activeDot={{ r: 5 }} connectNulls={false} hide={kind === "bar"} isAnimationActive={ANIMATE} />
             {kind === "bar" && (
@@ -647,7 +650,7 @@ function MonthlyRainfallTrend({ rows, note, source, sourceUrl }: { rows: Row[]; 
           <ComposedChart data={data} margin={{ top: 12, right: 16, bottom: 14, left: 4 }}>
             <CartesianGrid stroke="#dfe6e0" vertical={false} />
             <XAxis dataKey="month" height={45} label={chartXAxisLabel("Year-Month")} tick={{ fontSize: 11, fill: "#69756f" }} minTickGap={28} />
-            <YAxis width={85} label={chartYAxisLabel("Precipitation (mm/month)")} tick={{ fontSize: 11, fill: "#69756f" }} {...niceAxisProps(data.flatMap(row => [num(row.precipitation_mm), num(row.moving_average)]))} />
+            <YAxis width={85} label={chartYAxisLabel("Precipitation (mm/month)")} tick={{ fontSize: 11, fill: "#69756f" }} tickFormatter={(value: number) => fmt(value, 0)} />
             <Tooltip content={<ReportTooltip />} />
             <Bar dataKey="precipitation_mm" name="Monthly rainfall (mm)" fill={CLIMATE_CHART_COLORS.rainfall} maxBarSize={18} isAnimationActive={ANIMATE} />
             <MovingAverageLine />
@@ -673,7 +676,7 @@ function MonthlyTemperatureTrend({ rows, note, source, sourceUrl }: { rows: Row[
           <ComposedChart data={rows} margin={{ top: 12, right: 16, bottom: 14, left: 4 }}>
             <CartesianGrid stroke="#dfe6e0" vertical={false} />
             <XAxis dataKey="month" height={45} label={chartXAxisLabel("Year-Month")} tick={{ fontSize: 11, fill: "#69756f" }} minTickGap={28} />
-            <YAxis width={85} label={chartYAxisLabel("Temperature (°C)")} tick={{ fontSize: 11, fill: "#69756f" }} {...niceAxisProps(rows.flatMap(row => CLIMATE_TEMPERATURE_SERIES.map(series => num(row[series.key]))), { includeZero: false })} />
+            <YAxis width={85} label={chartYAxisLabel("Temperature (°C)")} tick={{ fontSize: 11, fill: "#69756f" }} tickFormatter={(value: number) => fmt(value, 0)} />
             <Tooltip content={<ReportTooltip />} />
             {CLIMATE_TEMPERATURE_SERIES.map(series => (
               <Line key={series.key} dataKey={series.key} name={series.label} stroke={series.color} strokeWidth={series.width} dot={false} connectNulls={false} isAnimationActive={false} />
@@ -765,13 +768,13 @@ export function alignRainfallSoilMoisture(climateMonthly: Row[], soilMonthly: Ro
 /* Water-cycle calendar: one row per indicator, ordered along the flow of water. Each cell shows the
    calendar-month mean; its shade runs from pale to the indicator's own colour over that row's range. */
 const WATER_CYCLE_ROWS: Array<{ key: string; label: string; unit: string; digits: number; color: [number, number, number] }> = [
-  { key: "rain", label: "Rainfall", unit: "mm", digits: 0, color: [31, 97, 140] },
-  { key: "sm0", label: "Soil moisture 0–7 cm", unit: "m³/m³", digits: 2, color: [138, 90, 43] },
-  { key: "sm1", label: "Soil moisture 7–28 cm", unit: "m³/m³", digits: 2, color: [138, 90, 43] },
-  { key: "sm2", label: "Soil moisture 28–100 cm", unit: "m³/m³", digits: 2, color: [138, 90, 43] },
-  { key: "green_km2", label: "Green cover", unit: "km²", digits: 2, color: [63, 133, 58] },
-  { key: "water_km2", label: "Surface water", unit: "km²", digits: 2, color: [8, 132, 178] },
-  { key: "well_level_m", label: "Well level vs mean", unit: "m", digits: 1, color: [107, 79, 160] },
+  { key: "rain", label: "Rainfall", unit: "mm", digits: 0, color: [...WATER_CYCLE_COLORS.rain] },
+  { key: "sm0", label: "Soil moisture 0–7 cm", unit: "m³/m³", digits: 2, color: [...WATER_CYCLE_COLORS.soil] },
+  { key: "sm1", label: "Soil moisture 7–28 cm", unit: "m³/m³", digits: 2, color: [...WATER_CYCLE_COLORS.soil] },
+  { key: "sm2", label: "Soil moisture 28–100 cm", unit: "m³/m³", digits: 2, color: [...WATER_CYCLE_COLORS.soil] },
+  { key: "green_km2", label: "Green cover", unit: "km²", digits: 2, color: [...WATER_CYCLE_COLORS.green] },
+  { key: "water_km2", label: "Surface water", unit: "km²", digits: 2, color: [...WATER_CYCLE_COLORS.water] },
+  { key: "well_level_m", label: "Well level vs mean", unit: "m", digits: 1, color: [...WATER_CYCLE_COLORS.well] },
 ];
 const CYCLE_PALE: [number, number, number] = [246, 248, 247];
 function cycleShade(value: number, color: [number, number, number]): CSSProperties {
@@ -810,16 +813,20 @@ function WaterCycleFigure({ cycle }: { cycle: WaterCycle }) {
           <tbody>
             {rows.map(row => {
               const v = byKey.get(row.key)!;
+              const isArea = row.unit === "km²";
+              const scale = isArea ? areaScale(months.map(m => num(m[row.key]))) : { unit: row.unit, factor: 1 };
+              const unit = scale.unit, digits = isArea && unit === "m²" ? 0 : row.digits;
               return (
                 <tr key={row.key}>
                   <th scope="row" className="report-cycle-label">
                     <i className="report-cycle-key" style={{ background: `rgb(${row.color.join(",")})` }} />
-                    {row.label} <span className="report-cycle-unit">({row.unit})</span>
+                    {row.label} <span className="report-cycle-unit">({unit})</span>
                   </th>
                   {months.map((m, mi) => {
                     const scaled = num(m[`${row.key}_n`]);
-                    const text = cellText(row.key, m[row.key], row.digits);
-                    const title = `${row.label}, ${MONTH_FULL[mi]}: ${text ? `${text} ${row.unit}` : "not enough data"}`;
+                    const value = num(m[row.key]);
+                    const text = cellText(row.key, value == null ? null : value * scale.factor, digits);
+                    const title = `${row.label}, ${MONTH_FULL[mi]}: ${text ? `${text} ${unit}` : "not enough data"}`;
                     if (scaled == null || !text) return <td key={mi} className="report-cycle-cell is-empty" title={title} aria-label={title} />;
                     return (
                       <td key={mi} className={`report-cycle-cell${mi === v.peak_index ? " is-peak" : ""}`}
@@ -846,6 +853,64 @@ function WaterCycleFigure({ cycle }: { cycle: WaterCycle }) {
       />
     </figure>
   );
+}
+
+/* Companion chart to the water-cycle calendar: 3-month rolling means scaled 0–1, with crop-season lanes below. */
+function WaterCycleSeasonsFigure({ cycle }: { cycle: WaterCycle }) {
+  const { series } = processWaterCycle(cycle.months);
+  if (series.length < 2) return null;
+  const water = cycle.months.map(m => num(m.water_km2)).filter((v): v is number => v != null);
+  const waterMax = water.length ? Math.max(...water) : null;
+  const smallWater = waterMax != null && waterMax > 0 && waterMax < 0.1
+    ? ` Surface water values are very small (${fmt(Math.min(...water), 2)}–${fmt(waterMax, 2)} km²) and rounded, so its curve is approximate.` : "";
+  return (
+    <figure className="report-chart report-chart-wide report-cycle report-wcs-figure">
+      <figcaption>Water-cycle indicators and crop seasons by calendar month</figcaption>
+      <WaterCycleSeasonsChart months={cycle.months} />
+      <FigureNotes
+        note={`Each indicator is a 3-month rolling average scaled between its own lowest (0) and highest (1) month. Soil moisture line: 0–100 cm; shaded band: range of the 0–7, 7–28 and 28–100 cm layers. Gaps indicate insufficient data.${smallWater} Crop-season timelines are general national timelines; actual planting and harvest dates vary by region, state, district, crop and production system.`}
+        source={`Indicator data as in the water-cycle calendar below; crop seasons adapted from ${LITERATURE.fewsNetIndia.cite.replace(", ", " (")})`}
+      />
+    </figure>
+  );
+}
+
+/** Data-driven reading of how the crop seasons sit against the smoothed water cycle. */
+function waterCycleSeasonInsight(cycle: WaterCycle): string {
+  const { series } = processWaterCycle(cycle.months);
+  if (series.length < 2) return "";
+  const get = (key: string) => series.find(s => s.key === key);
+  const rain = get("rain"), soil = get("sm_root"), green = get("green_km2"), water = get("water_km2"), wells = get("well_level_m");
+  const level = (s: typeof rain, months: number[]) => {
+    const v = meanOver(s?.scaled, months);
+    return v == null ? null : v >= 0.66 ? "high" : v <= 0.33 ? "low" : "moderate";
+  };
+  const stage = (seasonKey: string, stageKey: string) => {
+    const st = CROP_SEASONS.find(c => c.key === seasonKey)?.stages.find(x => x.stage === stageKey);
+    return st ? stageMonths(st.from, st.to) : [];
+  };
+  const range = (months: number[]) => `${MONTH_FULL[months[0]]}–${MONTH_FULL[months[months.length - 1]]}`;
+  const join = (items: Array<string | false | null | undefined>) => {
+    const list = items.filter(Boolean) as string[];
+    return list.length <= 1 ? list.join("") : `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}`;
+  };
+  const said = (name: string, l: string | null) => l && `${name} ${l}`;
+  const out: string[] = [];
+  const peaks = join(series.map(s => s.peak != null && `${s.key === "rain" ? "rainfall" : s.key === "sm_root" ? "soil moisture (0–100 cm)" : s.name.toLowerCase()} in ${MONTH_FULL[s.peak]}`));
+  if (peaks) out.push(`On a 3-month rolling average, the peaks fall in sequence: ${peaks}.`);
+  const kSow = stage("kharif", "sow"), kHarvest = stage("kharif", "harvest");
+  const kSowL = join([said("rainfall", level(rain, kSow)), said("soil moisture", level(soil, kSow))]);
+  const kHarL = join([said("soil moisture", level(soil, kHarvest)), said("green cover", level(green, kHarvest))]);
+  if (kSowL || kHarL) out.push(`Kharif is sown in ${range(kSow)}${kSowL ? `, with ${kSowL}` : ""}, and harvested in ${range(kHarvest)}${kHarL ? `, when ${kHarL}` : ""}.`);
+  const rSow = stage("rabi", "sow"), rGrow = stage("rabi", "grow");
+  const rSowL = join([said("soil moisture", level(soil, rSow)), said("well levels", level(wells, rSow))]);
+  const rGrowRain = level(rain, rGrow), rGrowSoil = level(soil, rGrow);
+  if (rSowL || rGrowRain) out.push(`Rabi is sown in ${range(rSow)}${rSowL ? ` on the monsoon's residual water (${rSowL})` : ""}${rGrowRain ? ` and is mid-season through ${range(rGrow)}, with rainfall ${rGrowRain}${rGrowSoil ? ` and soil moisture ${rGrowSoil}` : ""}` : ""}${rGrowRain === "low" ? ", so it relies on stored soil water and irrigation" : ""}.`);
+  const zaid = [...stage("zaid", "sow"), ...stage("zaid", "harvest")];
+  const zL = join([said("rainfall", level(rain, zaid)), said("soil moisture", level(soil, zaid)), said("surface water", level(water, zaid)), said("well levels", level(wells, zaid))]);
+  if (zL) out.push(`Zaid (${range(zaid)}) falls in the driest part of the cycle (${zL})${level(soil, zaid) === "low" ? ", so summer cropping depends on irrigation from wells and stored water" : ""}.`);
+  out.push(`These season dates are general national timelines (${LITERATURE.fewsNetIndia.cite}); actual sowing and harvest dates vary from region to region, and by state, district, crop and production system.`);
+  return out.join(" ");
 }
 
 /* Year-to-year departures from the period average, one row per indicator. Positive = more water than average. */
@@ -962,30 +1027,41 @@ function groundwaterTick(axis: GroundwaterAxis) {
   return ({ x, y, payload }: YAxisTickContentProps) =>
     axis.broken && payload.value === 0.1
       ? <path aria-label="Axis break" d={`M${Number(x) - 5},${Number(y) + 3} l4,-6 m2,6 l4,-6`} fill="none" stroke="#69756f" />
-      : <text className="recharts-cartesian-axis-tick-value" x={x} y={y} dy="0.35em" textAnchor="end" fill="#69756f" fontSize={11}>{axisTickNumber(axis.decode(Number(payload.value)))}</text>;
+      : <text className="recharts-cartesian-axis-tick-value" x={x} y={y} dy="0.35em" textAnchor="end" fill="#69756f" fontSize={11}>{fmt(axis.decode(Number(payload.value)), 2)}</text>;
 }
 
 function GroundwaterElevationTrend({ rows, stations, axis }: { rows: Row[]; stations: Array<{ key: string; label: string; color: string }>; axis: GroundwaterAxis }) {
   if (!rows.some(row => ["aoi_elevation_idw", ...stations.map(station => station.key)].some(key => num(row[key]) != null))) return null;
   const plotted = rows.map(row => {
-    const encoded = { ...row };
+    const encoded: Row = { ...row, t: monthIndex(String(row.month)) };
     for (const key of ["aoi_elevation_idw", ...stations.map(station => station.key)]) {
       if (typeof row[key] === "number" && Number.isFinite(row[key])) encoded[key] = axis.encode(row[key]);
     }
     return encoded;
   });
+  const lineStyle: Record<string, { name: string; stroke: string; strokeOpacity?: number; strokeWidth: number }> = {
+    aoi_elevation_idw: { name: "AOI IDW average", stroke: "#172f43", strokeOpacity: 0.25, strokeWidth: 5 },
+    ...Object.fromEntries(stations.map(station => [station.key, { name: station.label, stroke: station.color, strokeWidth: 1.2 }])),
+  };
+  // lines bridge gaps of up to 6 months between readings; longer gaps are left open
+  const split = splitSeriesAtGaps(plotted, Object.keys(lineStyle), 6);
+  const time = monthTimeAxis(rows.map(row => String(row.month)));
   return (
     <figure className="report-chart report-chart-wide">
       <figcaption>Monthly groundwater elevation (m AMSL)</figcaption>
       <div className="report-chart-plot report-panel-260">
         <ResponsiveContainer>
-          <LineChart data={plotted} margin={{ top: 12, right: 20, bottom: 14, left: 6 }}>
+          <LineChart data={split.rows} margin={{ top: 12, right: 20, bottom: 14, left: 6 }}>
             <CartesianGrid stroke="#dfe6e0" vertical={false} />
-            <XAxis dataKey="month" height={45} label={chartXAxisLabel("Year-Month")} tick={{ fontSize: 11, fill: "#69756f" }} minTickGap={28} />
+            <XAxis dataKey="t" type="number" domain={time.domain} ticks={time.ticks} tickFormatter={monthLabel} interval={0} height={45} label={chartXAxisLabel("Year-Month")} tick={{ fontSize: 11, fill: "#69756f" }} />
             <YAxis width={85} label={chartYAxisLabel("Elevation (m AMSL)")} domain={axis.domain} ticks={axis.ticks} interval={0} allowDataOverflow tick={groundwaterTick(axis)} />
-            <Tooltip content={<ReportTooltip decode={axis.decode} />} />
-            <Line dataKey="aoi_elevation_idw" name="AOI IDW average" stroke="#172f43" strokeOpacity={0.25} strokeWidth={5} dot={false} connectNulls={false} isAnimationActive={false} />
-            {stations.map(station => <Line key={station.key} dataKey={station.key} name={station.label} stroke={station.color} strokeWidth={1.2} dot={false} connectNulls={false} isAnimationActive={false} />)}
+            <Tooltip content={<ReportTooltip decode={axis.decode} formatLabel={monthLabel} />} />
+            {split.segments.map(segment => {
+              const style = lineStyle[segment.base];
+              // a reading with no neighbouring month gets a dot so it stays visible without a line
+              const dot = segment.points === 1 ? { r: Math.max(2, style.strokeWidth / 2), fill: style.stroke, fillOpacity: style.strokeOpacity ?? 1, stroke: "none" } : false;
+              return <Line key={segment.key} dataKey={segment.key} {...style} dot={dot} activeDot={false} connectNulls={false} isAnimationActive={false} />;
+            })}
           </LineChart>
         </ResponsiveContainer>
       </div>
@@ -1033,6 +1109,20 @@ function GroundwaterSeasonalElevation({ rows, axis }: { rows: Row[]; axis: Groun
   );
 }
 
+/* A month has "no value" when it was not observed (no imagery, all pixels cloud-masked or not downloaded);
+   it is a true zero when it was observed and nothing was detected. The two are drawn differently. */
+const NO_OBSERVATION_STATUSES = new Set(["not_downloaded", "no_imagery", "all_invalid", "invalid", "no_data"]);
+function isUnobserved(row: Row, keyName: string) {
+  const value = num(row[keyName]);
+  const observed = num(row.observed_pct);
+  return value == null || NO_OBSERVATION_STATUSES.has(String(row.status ?? "")) || (observed != null && observed <= 0);
+}
+function niceCeil(value: number) {
+  if (!(value > 0)) return 1;
+  const power = 10 ** Math.floor(Math.log10(value));
+  const step = [1, 2, 2.5, 5, 10].find(f => f * power >= value) ?? 10;
+  return step * power;
+}
 
 function MonthlyAreaTooltip({ active, payload, label, unit }: { active?: boolean; payload?: any[]; label?: ReactNode; unit: string }) {
   if (!active || !payload?.length) return null;
@@ -1058,34 +1148,43 @@ function MonthlyAreaTrend({ title, rows, keyName, coveragePalette, unit, note, s
   coveragePalette: Record<string, { label: string; color: string }>; unit: string;
   note?: string; source?: string; sourceUrl?: string; reading?: ReactNode;
 }) {
-  const base: Row[] = withThreeMonthAverage(rows as Array<Row & { month: string }>, (row: Row) => (isUnobserved(row, keyName) ? null : row[keyName]) as number | null);
+  const scale = areaScale(rows.filter(row => !isUnobserved(row, keyName)).map(row => num(row[keyName])));
+  const label = `${unit} (${scale.unit})`;
+  const scaled = scaleAreaRows(rows, [keyName], scale.factor);
+  const base: Row[] = withThreeMonthAverage(scaled as Array<Row & { month: string }>, (row: Row) => (isUnobserved(row, keyName) ? null : row[keyName]) as number | null);
   const observedValues = base.filter(row => !isUnobserved(row, keyName)).map(row => num(row[keyName]) ?? 0);
   if (!observedValues.length) return null;
+  const top = niceCeil(Math.max(...observedValues));
   const data: Row[] = base.map((row): Row => {
     const missing = isUnobserved(row, keyName);
     return { ...row, no_observation: missing, chart_value: missing ? null : num(row[keyName]) };
   });
   // consecutive unobserved months become one continuous shaded window
-  const gaps = unobservedWindows(data);
+  const gaps: Array<[string, string]> = [];
+  data.forEach((row, index) => {
+    if (!row.no_observation) return;
+    if (index > 0 && data[index - 1].no_observation) gaps[gaps.length - 1][1] = String(row.month);
+    else gaps.push([String(row.month), String(row.month)]);
+  });
   const unobserved = data.filter(row => row.no_observation).length;
   const zeros = data.filter(row => row.chart_value === 0).length;
   const coverageColor = (value: any) => value == null || !Number.isFinite(value) ? coveragePalette.partial.color : value >= 90 ? coveragePalette.high.color : coveragePalette.partial.color;
   return (
     <figure className="report-chart report-chart-wide">
-      <figcaption>{title}</figcaption>
+      <figcaption>{title} ({scale.unit})</figcaption>
       <div className="report-chart-plot report-panel-210">
         <ResponsiveContainer>
           <ComposedChart data={data} margin={{ top: 12, right: 20, bottom: 14, left: 6 }} barCategoryGap="12%">
             <CartesianGrid stroke="#dfe6e0" vertical={false} />
             <XAxis dataKey="month" height={45} label={chartXAxisLabel("Year-Month")} tick={{ fontSize: 11, fill: "#69756f" }} minTickGap={28} />
-            <YAxis width={85} label={chartYAxisLabel(unit)} tick={{ fontSize: 11, fill: "#69756f" }} {...niceAxisProps(observedValues)} />
-            <Tooltip content={<MonthlyAreaTooltip unit={unit} />} />
+            <YAxis width={85} domain={[0, top]} allowDataOverflow label={chartYAxisLabel(label)} tick={{ fontSize: 11, fill: "#69756f" }} tickFormatter={areaTick(scale.unit)} />
+            <Tooltip content={<MonthlyAreaTooltip unit={label} />} />
             {/* shaded window = run of months with no valid observation */}
             {gaps.map(([start, end]) => (
               <ReferenceArea key={start} x1={start} x2={end} fill={coveragePalette.none.color} fillOpacity={0.45} stroke="none" ifOverflow="hidden" />
             ))}
             {/* an observed zero is kept visible as a thin stub on the baseline; unobserved months draw nothing */}
-            <Bar dataKey="chart_value" name={unit} maxBarSize={18} minPointSize={(value: any) => (value === 0 ? 3 : 0)} isAnimationActive={ANIMATE}>
+            <Bar dataKey="chart_value" name={label} maxBarSize={18} minPointSize={(value: any) => (value === 0 ? 3 : 0)} isAnimationActive={ANIMATE}>
               {data.map((row, index) => <Cell key={index} fill={coverageColor(row.observed_pct)} />)}
             </Bar>
             <MovingAverageLine />
@@ -1108,66 +1207,16 @@ function MonthlyAreaTrend({ title, rows, keyName, coveragePalette, unit, note, s
   );
 }
 
-/** Seasonal counterpart of MonthlyAreaTrend: bars keep season colours, unobserved seasons become a shaded window
-    and an observed zero is a thin baseline stub. */
-function SeasonalAreaTrend({ title, rows, keyName, seasonPalette, noDataColor, unit, note, source, sourceUrl, reading }: {
-  title: string; rows: Row[]; keyName: "vegetation_km2" | "water_km2";
-  seasonPalette: Record<string, string>; noDataColor: string; unit: string;
-  note?: string; source?: string; sourceUrl?: string; reading?: ReactNode;
-}) {
-  const data: Row[] = rows.map((row): Row => {
-    const missing = isUnobserved(row, keyName);
-    return { ...row, label: `${row.year} ${row.season}`, no_observation: missing, chart_value: missing ? null : num(row[keyName]) };
-  });
-  const observedValues = data.filter(row => !row.no_observation).map(row => Number(row.chart_value));
-  if (!observedValues.length) return null;
-  const gaps = unobservedWindows(data, "label");
-  const unobserved = data.filter(row => row.no_observation).length;
-  const zeros = data.filter(row => row.chart_value === 0).length;
-  return (
-    <figure className="report-chart">
-      <figcaption>{title}</figcaption>
-      <div className="report-chart-plot report-panel-220">
-        <ResponsiveContainer>
-          <ComposedChart data={data} margin={{ top: 12, right: 20, bottom: 14, left: 6 }} barCategoryGap="12%">
-            <CartesianGrid stroke="#e4e9e5" vertical={false} />
-            <XAxis dataKey="label" height={45} label={chartXAxisLabel("Year-Season")} tick={{ fontSize: 11, fill: "#69756f" }} minTickGap={28} tickMargin={8} interval="preserveStartEnd" />
-            <YAxis width={85} label={chartYAxisLabel(unit)} tick={{ fontSize: 11, fill: "#69756f" }} {...niceAxisProps(observedValues)} />
-            <Tooltip content={<SeasonalAreaTooltip unit={unit} />} />
-            {gaps.map(([start, end]) => (
-              <ReferenceArea key={start} x1={start} x2={end} fill={noDataColor} fillOpacity={0.45} stroke="none" ifOverflow="hidden" />
-            ))}
-            <Bar dataKey="chart_value" name={unit} maxBarSize={22} minPointSize={(value: any) => (value === 0 ? 3 : 0)} isAnimationActive={ANIMATE}>
-              {data.map((row, index) => <Cell key={index} fill={seasonPalette[String(row.season)] ?? "#6f9f72"} />)}
-            </Bar>
-          </ComposedChart>
-        </ResponsiveContainer>
-      </div>
-      <div className="report-chart-legend">
-        {Object.entries(seasonPalette).map(([key, swatch]) => <span key={key}><i style={{ background: swatch }} />{SEASON_SHORT[key] ? `${SEASON_SHORT[key]} (${key})` : key}</span>)}
-        <span><i style={{ background: noDataColor, opacity: 0.6, width: 18, height: 12 }} />No valid observation (cloud, no imagery)</span>
-        <span><i className="report-zero-stub" style={{ background: "#69756f" }} />Observed, none detected (0)</span>
-      </div>
-      <ChartReading>{reading}</ChartReading>
-      <FigureNotes
-        note={[note, `Shaded windows mark ${unobserved} season${unobserved === 1 ? "" : "s"} with no valid observation, so no value is plotted; a thin bar on the baseline marks ${zeros} season${zeros === 1 ? "" : "s"} that ${zeros === 1 ? "was" : "were"} observed with nothing detected.`].filter(Boolean).join(" ")}
-        source={source} sourceUrl={sourceUrl}
-      />
-    </figure>
-  );
-}
+const VEGETATION_PRESENT_KEYS = ["single_season_km2", "double_seasons_km2", "triple_seasons_km2", "all_year_km2"];
+const WATER_PRESENT_KEYS = ["intensity_1_km2", "intensity_2_km2", "intensity_3_km2", "intensity_4_km2"];
 
-function SeasonalAreaTooltip({ active, payload, label, unit }: { active?: boolean; payload?: any[]; label?: ReactNode; unit: string }) {
-  if (!active || !payload?.length) return null;
-  const row: Row = payload[0]?.payload ?? {};
-  return (
-    <div className="report-chart-tooltip">
-      <b>{label}</b>
-      {row.no_observation
-        ? <div>No valid observation{row.status_reason ? ` (${String(row.status_reason).replace(/\.$/, "")})` : ""}</div>
-        : <div>{unit}: {fmt(row.chart_value, 2)}{num(row.chart_value) === 0 ? " (observed, none detected)" : ""}</div>}
-    </div>
-  );
+/** Year for an annual map: the most recent year with mapped area in at least one season, stepping back a
+ * year at a time (a dry or bare latest year would otherwise give an empty map). Falls back to the latest
+ * year when no year has any. */
+export function latestMappedYear(rows: Row[], presentKeys: string[]): number | undefined {
+  const years = rows.filter(row => Number.isInteger(row.year)).sort((a, b) => b.year - a.year);
+  const withValue = years.find(row => presentKeys.reduce((total, key) => total + (num(row[key]) ?? 0), 0) > 0);
+  return (withValue ?? years[0])?.year;
 }
 
 function GroundwaterStationInventory({ rows, colors }: { rows: Row[]; colors: Map<string, string> }) {
@@ -1175,7 +1224,8 @@ function GroundwaterStationInventory({ rows, colors }: { rows: Row[]; colors: Ma
     const records = rows.filter(row => row.station_id === station.station_id && row.qc_status === "qc_approved" && row.groundwater_mbgl != null);
     const months = records.map(row => String(row.month)).sort();
     return { ...station, years: months.length ? yearSpan([months[0].slice(0, 4), months.at(-1)!.slice(0, 4)]) : "—", records: records.length, color: colors.get(station.station_id) };
-  }).sort((a, b) => (num(a.distance_km) ?? Infinity) - (num(b.distance_km) ?? Infinity));
+  }).sort((a, b) => (num(a.distance_km) ?? Infinity) - (num(b.distance_km) ?? Infinity)
+    || String(a.station_name ?? a.station_code ?? "").localeCompare(String(b.station_name ?? b.station_code ?? "")));
   if (!stations.length) return null;
   return (
     <div className="report-table-wrap">
@@ -1263,19 +1313,20 @@ function SlopeClassFigure({ data, src, maximum, note, source, sourceUrl, reading
   data: Row[]; src?: string; maximum?: number; note?: string; source?: string; sourceUrl?: string; reading?: ReactNode;
 }) {
   const legend = usePreviewLegend(src) as SlopeLegend | null;
-  const rows = data.map(row => ({ ...row, color: slopeColor(String(row.class), maximum, legend) ?? "#b8b8b8" }));
+  const scale = areaScale(data.map(row => num(row.area_km2)));
+  const rows = scaleAreaRows(data, ["area_km2"], scale.factor).map(row => ({ ...row, color: slopeColor(String(row.class), maximum, legend) ?? "#b8b8b8" }));
   if (!rows.length) return null;
   return (
     <figure className="report-chart">
-      <figcaption>Area by slope class (km², percent-slope classes)</figcaption>
+      <figcaption>Area by slope class ({scale.unit}, percent-slope classes)</figcaption>
       <div className="report-chart-plot report-panel-245">
         <ResponsiveContainer>
           <BarChart data={rows} margin={{ top: 12, right: 16, bottom: 20, left: 6 }}>
             <CartesianGrid stroke="#dfe6e0" vertical={false} />
             <XAxis dataKey="class" height={45} label={chartXAxisLabel("Slope class (%)")} tick={{ fontSize: 11, fill: "#69756f" }} interval={0} />
-            <YAxis width={85} label={chartYAxisLabel("AOI area (km²)")} tick={{ fontSize: 11, fill: "#69756f" }} {...niceAxisProps(data.map(row => num(row.area_km2)))} />
+            <YAxis width={85} label={chartYAxisLabel(`AOI area (${scale.unit})`)} tick={{ fontSize: 11, fill: "#69756f" }} tickFormatter={areaTick(scale.unit)} />
             <Tooltip content={<ReportTooltip />} />
-            <Bar dataKey="area_km2" name="Area (km²)" maxBarSize={36} isAnimationActive={ANIMATE}>
+            <Bar dataKey="area_km2" name={`Area (${scale.unit})`} maxBarSize={36} isAnimationActive={ANIMATE}>
               {rows.map((row, index) => <Cell key={index} fill={row.color} />)}
             </Bar>
           </BarChart>
@@ -1287,35 +1338,44 @@ function SlopeClassFigure({ data, src, maximum, note, source, sourceUrl, reading
   );
 }
 
-function MiniStackedChart({ title, rows, xKey, series, percent = false, totalArea, panelHeight, note, source, sourceUrl }: {
+function MiniStackedChart({ title, rows, xKey, series, percent = false, totalArea, panelHeight, note, source, sourceUrl, showLegend = true, markers }: {
   title: string; rows: Row[]; xKey: string; series: Array<{ key: string; label: string; color: string }>;
   percent?: boolean; totalArea?: number; panelHeight?: number; note?: string; source?: string; sourceUrl?: string;
+  /** false when a shared legend elsewhere explains the series. */
+  showLegend?: boolean;
+  /** Symbol appended to the x-axis label of flagged categories (e.g. "†"), explained in the note. */
+  markers?: Record<string, string>;
 }) {
   const [hidden, setHidden] = useState<string[]>([]);
   // Only show series that actually carry data, so legends never list empty classes.
   const active = series.filter(item => rows.some(row => (num(row[item.key]) ?? 0) > 0));
   if (!rows.length || !active.length) return null;
+  // the axis runs to the AOI area when given, otherwise to the tallest stack
+  const scale = percent ? { unit: "km²" as const, factor: 1 }
+    : areaScale([totalArea, ...rows.map(row => active.reduce((sum, item) => sum + (num(row[item.key]) ?? 0), 0))]);
+  const data = scaleAreaRows(rows, active.map(item => item.key), scale.factor);
+  const axisTotal = totalArea != null ? totalArea * scale.factor : undefined;
   return (
     <figure className="report-chart">
-      <figcaption>{title}</figcaption>
+      <figcaption>{title}{percent ? "" : ` (${scale.unit})`}</figcaption>
       <div className={`report-chart-plot ${panelHeight ? `report-panel-${panelHeight}` : "report-chart-tall"}`}>
         <ResponsiveContainer>
-          <BarChart data={rows} margin={{ top: 12, right: 16, bottom: 14, left: 6 }} stackOffset={percent ? "expand" : undefined}>
+          <BarChart data={data} margin={{ top: 12, right: 16, bottom: 14, left: 6 }} stackOffset={percent ? "expand" : undefined}>
             <CartesianGrid stroke="#e4e9e5" vertical={false} />
-            <XAxis dataKey={xKey} height={45} label={chartXAxisLabel("Year")} tick={{ fontSize: 11, fill: "#69756f" }} tickFormatter={(value: any) => typeof value === "number" ? String(value) : value} minTickGap={16} />
-            <YAxis width={85} label={chartYAxisLabel(percent ? "Mapped area (%)" : "Area (km²)")} domain={percent ? [0, 1] : undefined} allowDataOverflow={percent || (totalArea != null && Number.isFinite(totalArea) && totalArea > 0)} tick={{ fontSize: 11, fill: "#69756f" }} tickFormatter={(value: number) => percent ? `${Math.round(value * 100)}%` : axisTickNumber(value)} {...(!percent ? intensityAxisProps(totalArea) : {})} />
+            <XAxis dataKey={xKey} height={45} label={chartXAxisLabel("Year")} tick={{ fontSize: 11, fill: "#69756f" }} tickFormatter={(value: any) => `${typeof value === "number" ? String(value) : value}${markers?.[String(value)] ?? ""}`} minTickGap={16} />
+            <YAxis width={85} label={chartYAxisLabel(percent ? "Mapped area (%)" : `Area (${scale.unit})`)} domain={percent ? [0, 1] : undefined} allowDataOverflow={percent || (axisTotal != null && Number.isFinite(axisTotal) && axisTotal > 0)} tick={{ fontSize: 11, fill: "#69756f" }} tickFormatter={(value: number) => percent ? `${Math.round(value * 100)}%` : areaTick(scale.unit)(value)} {...(!percent ? intensityAxisProps(axisTotal) : {})} />
             <Tooltip content={<ReportTooltip />} />
             {active.map(item => <Bar key={item.key} dataKey={item.key} name={item.label} stackId="area" fill={item.color} maxBarSize={36} hide={hidden.includes(item.key)} isAnimationActive={ANIMATE} />)}
           </BarChart>
         </ResponsiveContainer>
       </div>
-      <div className="report-chart-legend">
+      {showLegend && <div className="report-chart-legend">
         {active.map(item => (
           <button type="button" key={item.key} aria-pressed={!hidden.includes(item.key)} onClick={() => setHidden(value => value.includes(item.key) ? value.filter(key => key !== item.key) : [...value, item.key])}>
             <i style={{ background: item.color }} />{item.label}
           </button>
         ))}
-      </div>
+      </div>}
       <FigureNotes note={note} source={source} sourceUrl={sourceUrl} />
     </figure>
   );
@@ -1326,18 +1386,19 @@ function CompositionChart({ title, rows, note, source, sourceUrl }: {
 }) {
   const sum = rows.reduce((acc, item) => acc + item.area, 0);
   if (!sum) return null;
-  const data = rows.filter(row => row.area > 0).sort((a, b) => b.area - a.area).map(row => ({ ...row, share: row.area / sum * 100 }));
+  const scale = areaScale(rows.map(row => row.area));
+  const data = rows.filter(row => row.area > 0).sort((a, b) => b.area - a.area).map(row => ({ ...row, area: row.area * scale.factor, share: row.area / sum * 100 }));
   return (
     <figure className="report-chart">
-      <figcaption>{title}</figcaption>
+      <figcaption>{title} ({scale.unit})</figcaption>
       <div className="report-composition-plot" style={{ height: Math.max(210, data.length * 32 + 45) }}>
         <ResponsiveContainer>
           <BarChart data={data} layout="vertical" margin={{ top: 8, right: 20, bottom: 8, left: 8 }}>
             <CartesianGrid stroke="#e4e9e5" horizontal={false} />
-            <XAxis type="number" height={45} label={chartXAxisLabel("Area (km²)")} tick={{ fontSize: 10, fill: "#69756f" }} />
+            <XAxis type="number" height={45} label={chartXAxisLabel(`Area (${scale.unit})`)} tick={{ fontSize: 10, fill: "#69756f" }} tickFormatter={areaTick(scale.unit)} />
             <YAxis dataKey="name" type="category" width={150} label={chartYAxisLabel("Land-cover class")} tick={{ fontSize: 11, fill: "#3b464e" }} />
             <Tooltip content={<ReportTooltip />} />
-            <Bar dataKey="area" name="Area (km²)" maxBarSize={18} isAnimationActive={ANIMATE}>
+            <Bar dataKey="area" name={`Area (${scale.unit})`} maxBarSize={18} isAnimationActive={ANIMATE}>
               {data.map(item => <Cell key={item.name} fill={item.color} />)}
             </Bar>
           </BarChart>
@@ -1359,7 +1420,7 @@ function StackedShareBar({ title, rows, note, source, sourceUrl }: {
       <div className="report-stacked-track" role="img" aria-label={`${title}, 100 percent stacked by mapped area`}>
         {data.map(item => {
           const part = item.area / sum * 100;
-          return <span key={item.name} title={`${item.name}: ${fmt(item.area, 2)} km² (${fmt(part, 1)}%)`} style={{ width: `${part}%`, background: item.color }}>{part >= 14 ? item.name : ""}</span>;
+          return <span key={item.name} title={`${item.name}: ${areaText(item.area, 2)} (${fmt(part, 1)}%)`} style={{ width: `${part}%`, background: item.color }}>{part >= 14 ? item.name : ""}</span>;
         })}
       </div>
       <ul>
@@ -1367,7 +1428,7 @@ function StackedShareBar({ title, rows, note, source, sourceUrl }: {
           <li key={item.name}>
             <i style={{ background: item.color }} />
             <span>{humanise(item.name)}</span>
-            <b>{fmt(item.area, 2)} km² · {fmt(item.area / sum * 100, 1)}%</b>
+            <b>{areaText(item.area, 2)} · {fmt(item.area / sum * 100, 1)}%</b>
           </li>
         ))}
       </ul>
@@ -1452,15 +1513,18 @@ function MapLegend({ legend, dataRange }: { legend: any; dataRange?: DataRange }
     <div className="report-map-legend-note" aria-label={legend.title ?? "Map legend"}>
       {legend.title && <b>{legend.title}</b>}
       {items.map((item: Row) => <span key={item.label}><i
-        className={item.lineStyle === "village" ? "report-village-boundary-key" : undefined}
-        style={item.lineStyle === "village" ? undefined : { background: item.color ?? "#d5dad7" }}
+        className={item.lineStyle === "village" ? "report-village-boundary-key" : item.lineStyle === "hollow" ? "report-hollow-key" : item.lineStyle === "aoi" ? "report-aoi-key" : undefined}
+        style={item.lineStyle ? undefined : { background: item.color ?? "#d5dad7" }}
       />{item.label}</span>)}
     </div>
   );
 }
 
-function InteractiveMap({ title, geometry, src, hillshadeSrc, contours, opacity = 1, stations = NO_STATIONS, vector, runoff, catchment, extraLegend, legendText, overview = false, missingLayer = false, note, source, sourceUrl, compact = false, dataRange }: {
+function InteractiveMap({ title, geometry, src, hillshadeSrc, contours, opacity = 1, stations = NO_STATIONS, vector, runoff, catchment, extraLegend, legendText, overview = false, missingLayer = false, note, source, sourceUrl, compact = false, dataRange, hideLegend = false, hideNotes = false, markers }: {
   dataRange?: DataRange;
+  /** Shared legend / combined notes are drawn once for a group of maps (e.g. section 5.2). */
+  hideLegend?: boolean; hideNotes?: boolean;
+  markers?: ReportMapMarker[];
   title: string; geometry?: any; src?: string; hillshadeSrc?: string; contours?: Row; opacity?: number; stations?: Row[]; vector?: Row; runoff?: RunoffNetwork; catchment?: CatchmentFeature | null; extraLegend?: ReactNode;
   legendText?: string; overview?: boolean; missingLayer?: boolean; note?: string; source?: string; sourceUrl?: string; compact?: boolean;
 }) {
@@ -1471,14 +1535,15 @@ function InteractiveMap({ title, geometry, src, hillshadeSrc, contours, opacity 
   const request = useReportValue<ReturnType<typeof renderReportMap>>();
   const stationPositions = JSON.stringify(stations.map(station => [station.longitude, station.latitude, !!station.inside_aoi, station.color]));
   const mappedStations = stations.filter(isMappableStation).length;
+  const markerKey = JSON.stringify(markers ?? []);
   useEffect(() => {
     if (!geometry || !resources.context || !resources.basemap || (overview && !resources.osmBasemap) || missingLayer) return;
     let active = true;
     window.__TERRAPULSE_REPORT_PENDING__ = (window.__TERRAPULSE_REPORT_PENDING__ ?? 0) + 1;
     const context = resources.context, basemap = resources.basemap;
     const render = (mapBasemap: MapBasemap) => request(
-      [geometry, context, mapBasemap, src, hillshadeSrc, contours, opacity, stationPositions, vector, runoff, catchment, overview, renderReportMap],
-      () => renderReportMap({ geometry, context, basemap: mapBasemap, src, hillshadeSrc, contours, opacity, stations, vector, runoff, catchment, overview }),
+      [geometry, context, mapBasemap, src, hillshadeSrc, contours, opacity, stationPositions, vector, runoff, catchment, overview, markerKey, renderReportMap],
+      () => renderReportMap({ geometry, context, basemap: mapBasemap, src, hillshadeSrc, contours, opacity, stations, vector, runoff, catchment, overview, markers }),
     );
     setResult(null);
     setOsmResult(null);
@@ -1498,20 +1563,14 @@ function InteractiveMap({ title, geometry, src, hillshadeSrc, contours, opacity 
       })
       .finally(() => { window.__TERRAPULSE_REPORT_PENDING__ = Math.max(0, (window.__TERRAPULSE_REPORT_PENDING__ ?? 1) - 1); });
     return () => { active = false; };
-  }, [geometry, resources.context, resources.basemap, resources.osmBasemap, src, hillshadeSrc, contours, opacity, stationPositions, vector, runoff, catchment, overview, missingLayer, request]);
+  }, [geometry, resources.context, resources.basemap, resources.osmBasemap, src, hillshadeSrc, contours, opacity, stationPositions, vector, runoff, catchment, overview, markerKey, missingLayer, request]);
 
   if (!geometry || missingLayer) return null;
-  const basemapCredit = (resources.basemap?.attribution ?? "")
-    .replace(/&amp;/g, "&").replace(/&copy;/g, "©").replace(/&mdash;/g, "—").replace(/<[^>]*>/g, "")
-    .replace(/^Tiles\s*©\s*Esri\s*[—-]+\s*Source:\s*/i, "").replace(/,?\s+and the\s+/g, ", ")
-    .split(/,\s*/).filter((item: string, index: number, list: string[]) => item && list.indexOf(item) === index).join(", ");
+  const { basemapCredit, satelliteCredit } = satelliteBasemapCredit(resources.basemap);
   const osmCredit = (resources.osmBasemap?.attribution ?? "")
     .replace(/&amp;/g, "&").replace(/&copy;/g, "©").replace(/<[^>]*>/g, "");
-  const satelliteCredit = /esri|arcgisonline/i.test(`${resources.basemap?.url} ${resources.basemap?.attribution}`)
-    ? <a href={REPORT_URLS.esri} target="_blank" rel="noreferrer">{basemapCredit || "Esri"}</a>
-    : <>{basemapCredit || "Satellite basemap"} (link unavailable)</>;
   const osmAttribution = /openstreetmap/i.test(`${resources.osmBasemap?.url} ${osmCredit}`)
-    ? <a href={REPORT_URLS.openStreetMapCopyright} target="_blank" rel="noreferrer">{osmCredit || "OpenStreetMap contributors"}</a>
+    ? <a href={DATASETS.openstreetmap.url} target="_blank" rel="noreferrer">{osmCredit || "OpenStreetMap contributors"}</a>
     : <>{osmCredit || "Basemap"} (link unavailable)</>;
 
   return (
@@ -1526,13 +1585,13 @@ function InteractiveMap({ title, geometry, src, hillshadeSrc, contours, opacity 
             <div className="report-overview-map-column">
               <b>OpenStreetMap</b>
               {osmResult ? (
-                <img className="report-static-map-image" src={osmResult.image} width={1280} height={1280} alt="Area of interest on OpenStreetMap" />
+                <StaticMapImage map={osmResult} alt="Area of interest on OpenStreetMap" />
               ) : <div className="report-static-map-image report-map-placeholder">{mapRenderErrors.osm || (resources.error ? "Map unavailable" : "Preparing map…")}</div>}
             </div>
             <div className="report-overview-map-column">
               <b>Satellite imagery</b>
               {result ? (
-                <img className="report-static-map-image" src={result.image} width={1280} height={1280} alt="Area of interest on satellite imagery" />
+                <StaticMapImage map={result} alt="Area of interest on satellite imagery" />
               ) : <div className="report-static-map-image report-map-placeholder">{mapRenderErrors.satellite || (resources.error ? "Map unavailable" : "Preparing map…")}</div>}
             </div>
             {osmResult && result && <div className="report-overview-shared-furniture">
@@ -1542,14 +1601,14 @@ function InteractiveMap({ title, geometry, src, hillshadeSrc, contours, opacity 
         </div>
       ) : result ? (
         <div className="report-map-frame">
-          <img className="report-static-map-image" src={result.image} width={1280} height={1280} alt={`${title}, static map`} />
+          <StaticMapImage map={result} alt={`${title}, static map`} />
           <MapFurniture extentWidthM={result.extentWidthM} />
         </div>
       ) : !overview && (
         <div className="report-map-frame report-map-placeholder">{mapRenderErrors.satellite || (resources.error ? "Map unavailable" : "Preparing map…")}</div>
       )}
       {result?.warnings?.map(warning => <p role="status" key={warning}>{warning}</p>)}
-      {result?.legend && <MapLegend legend={result.legend} dataRange={dataRange} />}
+      {!hideLegend && result?.legend && <MapLegend legend={result.legend} dataRange={dataRange} />}
       {extraLegend}
       {vector && (
         <MapLegend legend={{
@@ -1557,22 +1616,76 @@ function InteractiveMap({ title, geometry, src, hillshadeSrc, contours, opacity 
           items: Array.from(new Map((vector.features ?? []).filter((feature: Row) => feature.properties?.name && feature.properties?.color).map((feature: Row) => [feature.properties.name, { label: feature.properties.name, color: feature.properties.color }])).values()),
         }} />
       )}
-      {legendText && <small className="report-map-legend-note">{legendText}</small>}
+      {!hideLegend && legendText && <small className="report-map-legend-note">{legendText}</small>}
       {overview && <MapLegend legend={{
         items: [
-          { label: "Area of interest", color: "#ffdb45" },
+          { label: "Area of interest", lineStyle: "aoi" },
           { label: "Village boundaries", lineStyle: "village" },
         ],
       }} />}
-      <FigureNotes
+      {!hideNotes && <FigureNotes
         note={note}
-        source={source ?? (overview ? "Survey of India" : "Administrative boundaries")}
-        sourceUrl={sourceUrl ?? (!source ? REPORT_URLS.surveyOfIndia : undefined)}
+        source={source ?? (overview ? SOURCES.boundaries.label : "Administrative boundaries")}
+        sourceUrl={sourceUrl ?? (!source ? SOURCES.boundaries.url : undefined)}
         extraCredit={overview
           ? <>Satellite imagery: {satelliteCredit} · {osmAttribution}</>
           : basemapCredit ? <>Basemap: {satelliteCredit}{stations.length ? ` · ${mappedStations} stations mapped` : ""}</> : undefined}
-      />
+      />}
     </figure>
+  );
+}
+
+/** A report map: the raster capture (basemap and data layers) with its vector SVG stacked on top. */
+function StaticMapImage({ map, alt }: { map: { image: string; overlay?: string }; alt: string }) {
+  if (!map.overlay) return <img className="report-static-map-image" src={map.image} width={1280} height={1280} alt={alt} />;
+  return (
+    <div className="report-static-map-image report-map-layers">
+      <img src={map.image} width={1280} height={1280} alt={alt} />
+      <img className="report-map-vector" src={map.overlay} width={1280} height={1280} alt="" aria-hidden="true" />
+    </div>
+  );
+}
+
+/** Plain-text and linked credit for the satellite basemap, shared by every map and combined source lines. */
+function satelliteBasemapCredit(basemap?: MapBasemap | null): { basemapCredit: string; satelliteCredit: ReactNode } {
+  const basemapCredit = (basemap?.attribution ?? "")
+    .replace(/&amp;/g, "&").replace(/&copy;/g, "©").replace(/&mdash;/g, "—").replace(/<[^>]*>/g, "")
+    .replace(/^Tiles\s*©\s*Esri\s*[—-]+\s*Source:\s*/i, "").replace(/,?\s+and the\s+/g, ", ")
+    .split(/,\s*/).filter((item: string, index: number, list: string[]) => item && list.indexOf(item) === index).join(", ");
+  const satelliteCredit = /esri|arcgisonline/i.test(`${basemap?.url} ${basemap?.attribution}`)
+    ? <a href={DATASETS.esri_basemap.url} target="_blank" rel="noreferrer">{basemapCredit || "Esri"}</a>
+    : <>{basemapCredit || "Satellite basemap"} (link unavailable)</>;
+  return { basemapCredit, satelliteCredit };
+}
+
+/** One note and source line for a group of figures that share them (section 5.2). */
+function CombinedFigureNotes({ note, sources }: { note: ReactNode; sources: Array<{ label: string; url?: string }> }) {
+  const resources = useContext(ReportMapResources);
+  const { basemapCredit, satelliteCredit } = satelliteBasemapCredit(resources.basemap);
+  return (
+    <div className="report-figure-meta report-combined-notes">
+      <p className="report-figure-note"><strong>Note:</strong> {note}</p>
+      <p className="report-figure-source">
+        <strong>Source:</strong>{" "}
+        {sources.map((item, index) => <span key={item.label}>{index > 0 && "; "}{item.url ? <a href={item.url} target="_blank" rel="noreferrer">{item.label}</a> : item.label}</span>)}
+        {basemapCredit && <> · Basemap: {satelliteCredit}</>}
+      </p>
+    </div>
+  );
+}
+
+/** Class legend shared by the vegetation- and crop-intensity maps and charts of section 5.2. */
+function IntensitySharedLegend({ includeNotCropland }: { includeNotCropland: boolean }) {
+  return (
+    <div className="report-shared-legend">
+      <MapLegend legend={{
+        title: "Number of seasons classified as vegetated (0–4)",
+        items: [
+          ...VEGETATION_INTENSITY.map(item => ({ label: item.label, color: item.color })),
+          ...(includeNotCropland ? [{ label: "Not cropland (crop map only): basemap shown", lineStyle: "hollow" }] : []),
+        ],
+      }} />
+    </div>
   );
 }
 
@@ -1613,8 +1726,8 @@ function RunoffReportMap({ geometry, network, analysisId, jobId }: {
       title="Modelled potential runoff corridors" geometry={geometry} runoff={network} catchment={catchment}
       opacity={0.34}
       extraLegend={<>
-        {range && <MapLegend legend={{ type: "ramp", title: "Upstream area (km², log scale)", min: range.min, max: range.max,
-          minLabel: runoffRangeLabels(range)[0], maxLabel: runoffRangeLabels(range)[1],
+        {range && <MapLegend legend={{ type: "ramp", title: "Upstream area (log scale)", min: range.min, max: range.max,
+          minLabel: areaText(range.min), maxLabel: areaText(range.max), unit: "",
           stops: range.min === range.max ? [[0, RUNOFF_HIGH_COLOR], [1, RUNOFF_HIGH_COLOR]] : [[0, RUNOFF_LOW_COLOR], [1, RUNOFF_HIGH_COLOR]] }} />}
         <div className="report-map-legend-note" aria-label="Runoff symbols"><span>» Flow direction</span><span>○ Confluence</span>
           {catchment && <><span><i style={{ background: "#f5a43a" }} />Largest upstream catchment</span>
@@ -1624,7 +1737,7 @@ function RunoffReportMap({ geometry, network, analysisId, jobId }: {
         </div>
         {error && <p role="status">Largest catchment unavailable: {error}</p>}
       </>}
-      note={`Terrain-derived D8 flow paths, not observed streams.${catchment ? ` The highlighted corridor has the largest contributing catchment (${fmt(catchment.properties.area_km2)} km²), including area outside the AOI; only the portion within the map frame is shown.` : ""}${catchment?.properties.raster_edge_clipped ? " Catchment reaches the raster or NoData edge." : ""}`}
+      note={`Terrain-derived D8 flow paths, not observed streams.${catchment ? ` The highlighted corridor has the largest contributing catchment (${areaText(catchment.properties.area_km2)}), including area outside the AOI; only the portion within the map frame is shown.` : ""}${catchment?.properties.raster_edge_clipped ? " Catchment reaches the raster or NoData edge." : ""}`}
       source={SOURCES.dtm.label} sourceUrl={SOURCES.dtm.url} compact
     />;
 }
@@ -1708,11 +1821,12 @@ function GroundwaterStationMap({ geometry, stations, insideCount }: { geometry: 
   );
 }
 
-function MapFigure({ title, src, hillshadeSrc, contours, alt, legend, geometry, note, source, sourceUrl, compact = false, dataRange }: {
+function MapFigure({ title, src, hillshadeSrc, contours, alt, legend, geometry, note, source, sourceUrl, compact = false, dataRange, hideLegend, hideNotes, markers }: {
   title: string; src?: string; hillshadeSrc?: string; contours?: Row; alt: string; legend?: string; geometry?: any; note?: string; source?: string; sourceUrl?: string; compact?: boolean; dataRange?: DataRange;
+  hideLegend?: boolean; hideNotes?: boolean; markers?: ReportMapMarker[];
 }) {
   if (!src) return null;
-  return <><InteractiveMap title={title} geometry={geometry} src={src} hillshadeSrc={hillshadeSrc} contours={contours} opacity={0.34} legendText={legend} missingLayer={!src} note={note} source={source} sourceUrl={sourceUrl} compact={compact} dataRange={dataRange} /><span className="sr-only">{alt}</span></>;
+  return <><InteractiveMap title={title} geometry={geometry} src={src} hillshadeSrc={hillshadeSrc} contours={contours} opacity={0.34} legendText={legend} missingLayer={!src} note={note} source={source} sourceUrl={sourceUrl} compact={compact} dataRange={dataRange} hideLegend={hideLegend} hideNotes={hideNotes} markers={markers} /><span className="sr-only">{alt}</span></>;
 }
 
 function VectorProfileMap({ title, analysisId, dataset, view = "principal", aoiGeometry, note, source, sourceUrl, compact = false }: {
@@ -1740,6 +1854,301 @@ function VectorProfileMap({ title, analysisId, dataset, view = "principal", aoiG
   return <InteractiveMap title={title} geometry={aoiGeometry ?? collection} vector={collection ?? undefined} opacity={0.34} note={note} source={source} sourceUrl={sourceUrl} compact={compact} />;
 }
 
+/* ---------- 7.2 Where water collects and which structures fit ---------- */
+
+type LandscapeWater = {
+  aoi_km2: number; cell_m: number; preview_url: string;
+  wetness_km2: { dry: number; moist: number; wet: number };
+  slope_km2: { level: number; gentle: number; sloping: number };
+  soil_km2: { drains: number; medium: number; holds: number; rocky: number };
+  soil_classes: Array<{ name: string; water_holding: string }>;
+  no_data_km2: number; excluded_km2: { water: number; built: number };
+  combinations: Array<{ wet: number; slope: number; soil: number; area_km2: number; share_pct: number; color: string }>;
+  other_combinations_km2: number;
+  candidates: {
+    storage: { area_km2: number; share_pct: number; where: string | null };
+    recharge: { area_km2: number; share_pct: number; where: string | null };
+    check: { length_km: number; where: string | null };
+  };
+  spots: Array<{ n: number; kind: "recharge" | "storage" | "runoff_source"; patch_km2: number; where: string; lon?: number; lat?: number }>;
+  palette: Record<string, string>; candidate_colors: Record<string, string>;
+  has_landcover: boolean; landcover_year?: number | null; has_corridors: boolean;
+};
+
+const LW_INK = { wet: "#1b8fc4", slope: "#cf3c86", soil: "#a37b00" } as const;
+
+/** Plain-language key: which blend means what for water, and what it suits. */
+const LW_KEY: Array<{ id: string; colour: string; title: string; story: string; use: string; match: (r: { wet: number; slope: number; soil: number }) => boolean }> = [
+  { id: "flat_clay", colour: "Pale yellow", title: "Flat land on soil that holds moisture", story: "Rain percolates slowly, so the soil holds moisture for longer.", use: "Good for crops; conserve soil moisture.", match: r => r.wet === 0 && r.slope === 0 && r.soil === 1 },
+  { id: "clay_hollow", colour: "Green", title: "Low spots on clay soil that holds water", story: "Runoff collects here and stays at the surface instead of percolating.", use: "Best places for farm ponds and tanks.", match: r => r.wet > 0 && r.slope === 0 && r.soil === 1 },
+  { id: "loam_hollow", colour: "Teal", title: "Low spots on soil where water percolates", story: "Runoff collects here and percolates down towards groundwater.", use: "Best places for recharge pits and percolation tanks.", match: r => r.wet > 0 && r.slope === 0 && r.soil < 1 },
+  { id: "clay_slope", colour: "Orange", title: "Slopes on soil that holds moisture", story: "Rain drains quickly downslope towards lower ground.", use: "Slow the water down: bunds, trenches, plants.", match: r => r.wet === 0 && r.slope > 0 && r.soil === 1 },
+  { id: "loam_slope", colour: "Pink", title: "Slopes on soil where water percolates", story: "Some rain percolates; the rest drains downslope.", use: "Contour trenches and tree planting.", match: r => r.wet === 0 && r.slope > 0 && r.soil < 1 },
+  { id: "runoff_line", colour: "Violet", title: "Runoff lines on slopes", story: "Water gathers into channels as it flows downhill.", use: "Check dams and gully plugs.", match: r => r.wet > 0 && r.slope > 0 },
+];
+
+const LW_SPOT_TEXT: Record<string, (where: string) => ReactNode> = {
+  recharge: where => <><b>Wet ground on soil where water percolates, {where}.</b> Runoff gathers here and can percolate to groundwater, so it is the area's best natural recharge zone.</>,
+  storage: where => <><b>Low spots on clay soil that holds water, {where}.</b> Runoff collects and stays at the surface rather than draining away or percolating; these hollows suit storage ponds.</>,
+  runoff_source: where => <><b>Sloping ground {where}.</b> Rain drains quickly towards the low spots, so this is where to slow water down, not where to store it.</>,
+};
+
+function LwTriangle({ palette }: { palette: Record<string, string> }) {
+  // 9-cell triangle: corners = one layer, edges = two-way mixes, centre dot = all three; arrows point to "more"
+  const S = 300, H = S * Math.sqrt(3) / 2, ox = 70, oy = 60;
+  const P = (i: number, j: number): [number, number] => [ox + S / 2 - i * S / 6 + j * S / 3, oy + i * H / 3];
+  const tri = (pts: Array<[number, number]>, fill: string, key: string) =>
+    <polygon key={key} points={pts.map(p => p.join(",")).join(" ")} fill={fill} stroke="#fff" strokeWidth={3} strokeLinejoin="round" />;
+  const pale = "#eeeae6";
+  const [tx, ty] = P(0, 0), [blx, bly] = P(3, 0), [brx, bry] = P(3, 3), cx = ox + S / 2, cy = oy + 2 * H / 3;
+  const arrow = (x1: number, y1: number, x2: number, y2: number, colour: string, id: string) =>
+    <line x1={x1} y1={y1} x2={x2} y2={y2} stroke={colour} strokeWidth={2.4} markerEnd={`url(#lw-${id})`} />;
+  return (
+    <svg className="report-lw-triangle" viewBox="-10 0 460 450" role="img" aria-label="Colour key: blue wetter, pink steeper, yellow slower percolation (soil holds moisture); mixes show combinations">
+      <defs>{Object.entries(LW_INK).map(([id, colour]) => (
+        <marker key={id} id={`lw-${id}`} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill={colour} /></marker>
+      ))}</defs>
+      {tri([P(0, 0), P(1, 0), P(1, 1)], palette.wet_2, "a")}
+      {tri([P(1, 0), P(2, 0), P(2, 1)], palette.runoff_line, "b")}
+      {tri([P(1, 1), P(2, 1), P(2, 2)], palette.clay_hollow, "c")}
+      {tri([P(2, 0), P(3, 0), P(3, 1)], palette.slope_2, "d")}
+      {tri([P(2, 1), P(3, 1), P(3, 2)], palette.clay_slope, "e")}
+      {tri([P(2, 2), P(3, 2), P(3, 3)], palette.soil_2, "f")}
+      {tri([P(1, 0), P(1, 1), P(2, 1)], pale, "g")}
+      {tri([P(2, 0), P(2, 1), P(3, 1)], pale, "h")}
+      {tri([P(2, 1), P(2, 2), P(3, 2)], pale, "i")}
+      <circle cx={cx} cy={cy} r={13} fill={palette.all_three} stroke="#fff" strokeWidth={2.5} />
+      {arrow(cx, cy - 30, tx, ty + 20, LW_INK.wet, "wet")}
+      {arrow(cx - 25, cy + 15, blx + 35, bly - 18, LW_INK.slope, "slope")}
+      {arrow(cx + 25, cy + 15, brx - 35, bry - 18, LW_INK.soil, "soil")}
+      <text x={tx} y={ty - 26} textAnchor="middle" className="is-head" fill={LW_INK.wet}>Wetter</text>
+      <text x={blx + 10} y={bly + 38} textAnchor="middle" className="is-head" fill={LW_INK.slope}>Steeper</text>
+      <text x={brx - 10} y={bry + 38} textAnchor="middle" className="is-head" fill={LW_INK.soil}>Holds<tspan x={brx - 10} dy="32">moisture</tspan></text>
+    </svg>
+  );
+}
+
+/** Small 7.2 layer map without a basemap: the PNG fills, the AOI outline is an SVG path on top. */
+function LwThumb({ src, geometry, alt }: { src: string; geometry?: any; alt: string }) {
+  const [image, setImage] = useState<{ url: string; bounds: [[number, number], [number, number]] } | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!geometry) return;
+    let active = true, url = "";
+    window.__TERRAPULSE_REPORT_PENDING__ = (window.__TERRAPULSE_REPORT_PENDING__ ?? 0) + 1;
+    fetch(src)
+      .then(async response => {
+        const bounds = JSON.parse(response.headers.get("X-Bounds") || "null");
+        if (!response.ok || !Array.isArray(bounds) || bounds.length !== 2) throw new Error("no bounds");
+        url = URL.createObjectURL(await response.blob());
+        if (active) setImage({ url, bounds: bounds as [[number, number], [number, number]] });
+      })
+      .catch(() => { if (active) setFailed(true); })
+      .finally(() => { window.__TERRAPULSE_REPORT_PENDING__ = Math.max(0, (window.__TERRAPULSE_REPORT_PENDING__ ?? 1) - 1); });
+    return () => { active = false; if (url) URL.revokeObjectURL(url); };
+  }, [src, geometry]);
+  // No AOI to draw (older summary) or the fetch failed: the server burned the outline in.
+  if (!geometry || failed) return <img src={src.replace("&marks=0", "")} alt={alt} />;
+  if (!image) return <div className="report-lw-thumb-placeholder" aria-busy="true" />;
+  const mercY = (lat: number) => Math.log(Math.tan(Math.PI / 4 + lat * Math.PI / 360));
+  const [[south, west], [north, east]] = image.bounds;
+  const spanX = (east - west) * Math.PI / 180, spanY = mercY(north) - mercY(south);
+  const scale = 1000 / Math.max(spanX, spanY);
+  const width = spanX * scale, height = spanY * scale;
+  const point = ([lon, lat]: number[]) =>
+    `${(((lon - west) * Math.PI / 180) * scale).toFixed(2)},${((mercY(north) - mercY(lat)) * scale).toFixed(2)}`;
+  const rings: number[][][] = [];
+  const collect = (g: any) => {
+    if (!g) return;
+    if (g.type === "FeatureCollection") g.features.forEach((f: any) => collect(f.geometry));
+    else if (g.type === "Feature") collect(g.geometry);
+    else if (g.type === "Polygon") rings.push(...g.coordinates);
+    else if (g.type === "MultiPolygon") g.coordinates.forEach((polygon: number[][][]) => rings.push(...polygon));
+  };
+  collect(geometry);
+  const d = rings.map(ring => `M${ring.map(point).join("L")}Z`).join("");
+  return (
+    <svg className="report-lw-thumb" viewBox={`0 0 ${width.toFixed(2)} ${height.toFixed(2)}`} role="img" aria-label={alt}>
+      <image href={image.url} x={0} y={0} width={width} height={height} preserveAspectRatio="none" />
+      <path d={d} fill="none" stroke="#28323c" strokeWidth={2} strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+    </svg>
+  );
+}
+
+function LandscapeWaterSection({ lw, sectionNum, hardRock, geometry }: { lw: LandscapeWater; sectionNum: string; hardRock: boolean; geometry?: any }) {
+  const area = lw.aoi_km2 || 1;
+  const pct = (value: number) => pctText(share(value, area), 0);
+  // Draw the AOI outline and the numbered places as vectors on top of the PNG, so they stay sharp.
+  // Older summaries have no spot coordinates; the server then burns them into the PNG as before.
+  const vectorMarks = lw.spots.every(spot => Number.isFinite(spot.lon) && Number.isFinite(spot.lat));
+  const map = (layer: string) => `${lw.preview_url}?layer=${layer}${vectorMarks ? "&marks=0" : ""}`;
+  const markers = vectorMarks ? lw.spots.map(spot => ({ lon: spot.lon as number, lat: spot.lat as number, label: String(spot.n) })) : undefined;
+  const present = LW_KEY.filter(key => lw.combinations.some(row => key.match(row)));
+  const absent = LW_KEY.filter(key => !present.includes(key));
+  const soilHolds = lw.soil_km2.holds, soilDrains = lw.soil_km2.medium + lw.soil_km2.drains;
+  const ramp = (prefix: string, from: string, to: string) => (
+    <div className="report-lw-ramp">
+      {[0, 1, 2].map(i => <i key={i} style={{ background: lw.palette[`${prefix}_${i}`] }} />)}
+      <span>{from} <b style={{ color: LW_INK[prefix as keyof typeof LW_INK] }}>→</b> {to}</span>
+    </div>
+  );
+  const c = lw.candidates;
+  // When most of the soil map here is "rocky or non-soil", the combined map is mostly one grey: say why.
+  const rockyShare = share(lw.soil_km2.rocky, area) ?? 0;
+  const rockyNote = rockyShare >= 50
+    ? `The soil map gives no texture class for ${rockyShare >= 99.5 ? "this whole area" : `${pctText(rockyShare, 0)} of this area`}: it is mapped as rocky or non-soil (a class that also covers built-up land and water). How fast water percolates cannot be judged there, so ${rockyShare >= 99.5 ? "the map is" : "those parts are"} shown in plain grey; wetness and slope are still shown in their own maps above. `
+    : "";
+  return <>
+    <h4>{sectionNum} Where water collects and which structures fit</h4>
+    <p className="report-runner-text">
+      Whether a pond, a recharge pit or a check dam will work depends on three questions: where rainwater drains to, how fast it moves, and whether it percolates into the ground or stays at the surface. This section answers each question for the area, combines the answers on one map, and ends with the places worth checking on the ground.
+    </p>
+
+    <h5>Three things that decide where water goes</h5>
+    <figure className="report-chart report-chart-wide report-lw-trio">
+      <figcaption>Where water collects, how steep the ground is, and how fast water percolates into the soil</figcaption>
+      <div className="report-lw-trio-grid">
+        <div>
+          <h6>Where does water collect?</h6>
+          <LwThumb src={`${map("wet")}&trim=1`} geometry={vectorMarks ? geometry : undefined} alt="Wetness map: darker blue where runoff collects" />
+          {ramp("wet", "drier", "wetter")}
+          <p>Darker blue marks hollows and channels where runoff gathers: {areaText(lw.wetness_km2.wet)} is very wet and {areaText(lw.wetness_km2.moist)} moderately wet.</p>
+        </div>
+        <div>
+          <h6>How steep is the ground?</h6>
+          <LwThumb src={`${map("slope")}&trim=1`} geometry={vectorMarks ? geometry : undefined} alt="Slope map: darker pink on steeper ground" />
+          {ramp("slope", "flat", "steeper")}
+          <p>{pct(lw.slope_km2.level)} of the area is flat (under 3% slope){lw.slope_km2.level / area > 0.7 ? ", so water moves slowly" : ""}; {pct(lw.slope_km2.gentle + lw.slope_km2.sloping)} has gentle or steeper slopes where rain drains away faster.</p>
+        </div>
+        <div>
+          <h6>How fast does water percolate?</h6>
+          <LwThumb src={`${map("soil")}&trim=1`} geometry={vectorMarks ? geometry : undefined} alt="Soil percolation map: darker yellow where water percolates slowly and the soil holds moisture" />
+          {ramp("soil", "percolates", "holds moisture")}
+          <p>{soilHolds >= soilDrains ? `Most of the area (${pct(soilHolds)}) has clay-rich soil where water percolates slowly and moisture is held` : `${pct(soilHolds)} of the area has clay-rich soil where water percolates slowly and moisture is held`}{soilDrains > 0 ? `; ${pct(soilDrains)} has lighter soil where water percolates more easily` : ""}{lw.soil_km2.rocky > 0 ? `; ${pct(lw.soil_km2.rocky)} is rocky or shallow` : ""}.</p>
+        </div>
+      </div>
+      <FigureNotes
+        note={`Each map shows one layer; darker colour means more. Wetness uses the Topographic Wetness Index (very wet = very high class, moderately wet = high class); soil textures are grouped by how fast water percolates through them. Slope, soil texture and wetness are among the layers most used for siting water-harvesting structures (${LITERATURE.silva.cite}; ${LITERATURE.ahmedErbil.cite}).`}
+        source={`${SOURCES.dtm.label}; ${SOURCES.soil.label}`}
+      />
+    </figure>
+
+    <h5>How the three combine</h5>
+    <p className="report-runner-text">On the combined map the three layers mix like paint. Where two are strong, their colours blend, and each blend tells a different water story.</p>
+    <div className="report-lw-combo">
+      <MapFigure
+        geometry={geometry}
+        title="Where water collects, how steep the ground is, and how fast water percolates"
+        src={map("combined")}
+        markers={markers}
+        alt="Combined wetness, slope and soil map with numbered places"
+        note={`${lw.spots.length ? "Numbers on the map match the numbered places described below. " : ""}${rockyNote}Grey areas have no terrain or soil data (for example open water).`}
+        source={`${SOURCES.dtm.label}; ${SOURCES.soil.label}`}
+        sourceUrl={SOURCES.dtm.url}
+      />
+      <aside className="report-lw-read" aria-label="How to read the combined map">
+        <div className="report-lw-howto">
+          <h6>How to read this map</h6>
+          <div className="report-lw-howto-grid">
+            <LwTriangle palette={lw.palette} />
+            <ol>
+              <li><b style={{ color: LW_INK.wet }}>Blue</b> means wet ground.</li>
+              <li><b style={{ color: LW_INK.slope }}>Pink</b> means sloping ground.</li>
+              <li><b style={{ color: LW_INK.soil }}>Yellow</b> means clay-rich soil: water percolates slowly and moisture is held.</li>
+              <li>Where two meet, the colours mix. Find the colour below.</li>
+            </ol>
+          </div>
+        </div>
+        <h6>What each colour means</h6>
+        <ul className="report-lw-key">
+          {present.map(key => (
+            <li key={key.id}>
+              <i style={{ background: lw.palette[key.id] }} />
+              <div><b>{key.colour}: {key.title}</b><span>{key.story} <em>{key.use}</em></span></div>
+            </li>
+          ))}
+        </ul>
+        <p className="report-lw-absent">Lighter shades of each colour mean moderately wet or gently sloping ground.</p>
+        {absent.length > 0 && <p className="report-lw-absent">Not found in this area: {absent.map(key => key.colour.toLowerCase()).join(", ")}.</p>}
+      </aside>
+    </div>
+
+    {lw.spots.length > 0 && <>
+      <h5>{lw.spots.length === 1 ? "One place" : `${["", "One", "Two", "Three"][lw.spots.length]} places`} that tell the story of this area</h5>
+      <ol className="report-lw-spots">
+        {lw.spots.map(spot => <li key={spot.n}><b>Place {spot.n}.</b> {LW_SPOT_TEXT[spot.kind]?.(spot.where)}</li>)}
+      </ol>
+    </>}
+
+    <h5>Candidate zones for water-harvesting structures</h5>
+    <p className="report-runner-text">
+      Applying simple screening rules to the same three layers{lw.has_landcover ? `, and leaving out built-up land and existing water bodies mapped in ${lw.landcover_year ?? "the latest land-cover year"},` : ""} gives three kinds of candidate zone. The slope limits follow the Integrated Mission for Sustainable Development guidelines ({LITERATURE.imsd.cite}), and each structure type has its own rules, as in established GIS screening methods ({LITERATURE.mbilinyi.cite}; {LITERATURE.shashikumar.cite}). The zones show where to look first on the ground, not where to build.
+    </p>
+    <div className="report-lw-combo">
+      <MapFigure
+        geometry={geometry}
+        title="Candidate zones for water-harvesting structures"
+        src={map("candidates")}
+        markers={markers}
+        alt="Candidate zones for recharge, storage and check structures"
+        note={`Screening zones, not engineering sites.${lw.has_corridors ? " Thin grey-blue lines are all modelled runoff paths; red lines are the main ones." : ""}`}
+        source={`${SOURCES.dtm.label}; ${SOURCES.soil.label}${lw.has_landcover ? `; ${SOURCES.lulc.label}` : ""}`}
+        sourceUrl={SOURCES.dtm.url}
+      />
+      <div className="report-lw-read">
+        <ul className="report-lw-cands">
+          <li><i style={{ background: lw.candidate_colors.recharge }} /><div><b>Recharge pits and percolation tanks · {areaText(c.recharge.area_km2)}</b><span>Wet ground on soil where water percolates, almost flat{c.recharge.where ? `, mostly ${c.recharge.where}` : ""}.</span></div></li>
+          <li><i style={{ background: lw.candidate_colors.storage }} /><div><b>Farm ponds and storage tanks · {areaText(c.storage.area_km2)}</b><span>The wettest low spots on clay soil that holds water at the surface, on flat ground{c.storage.where ? `, mostly ${c.storage.where}` : ""}.</span></div></li>
+          {lw.has_corridors && <li><i className="is-line" style={{ background: lw.candidate_colors.check }} /><div><b>Check dams and nala bunds · {fmt(c.check.length_km, 1)} km of channel</b><span>Main runoff paths with enough fall for a small structure{c.check.where ? `, mostly ${c.check.where}` : ""}.</span></div></li>}
+          {lw.has_landcover && <>
+            <li><i style={{ background: "#9ec7e6" }} /><div><span>Existing water{lw.landcover_year ? ` (${lw.landcover_year})` : ""}, left out · {areaText(lw.excluded_km2.water)}</span></div></li>
+            <li><i style={{ background: "#bdbdbd" }} /><div><span>Built-up land{lw.landcover_year ? ` (${lw.landcover_year})` : ""}, left out · {areaText(lw.excluded_km2.built)}</span></div></li>
+          </>}
+        </ul>
+        <DataNoteBox
+          title="Before building"
+          text={`${hardRock ? `The rock below is hard rock, so water recharges only where it is weathered or cracked (${LITERATURE.doke.cite}). ` : ""}Each recharge site needs a percolation test, and each pond site a check that water really ponds after monsoon rain; check dams need a channel survey, as slope rules alone can miss unsuitable sites (${LITERATURE.suhara.cite}). Land ownership and existing structures also need confirming (${LITERATURE.cgwbManual.cite}).`}
+        />
+      </div>
+    </div>
+
+    <div className="report-table-wrap">
+      <table className="report-table report-table-text">
+        <caption>Candidate zones by structure type, screening rule and first field check</caption>
+        <thead><tr><th>Structure type</th><th>Screening rule</th><th>Extent</th><th>Share of area</th><th>Verify first</th></tr></thead>
+        <tbody>
+          <tr><th><i className="report-swatch" style={{ background: lw.candidate_colors.storage }} />Farm ponds, storage tanks</th><td>Very wet, slope under 3%, clay soil that holds water at the surface</td><td>{areaText(c.storage.area_km2)}</td><td>{pctText(c.storage.share_pct)}</td><td>Ponding after monsoon rain; land ownership; inlet from the nearest runoff path</td></tr>
+          <tr><th><i className="report-swatch" style={{ background: lw.candidate_colors.recharge }} />Recharge pits, percolation tanks</th><td>Moist or wet, slope under 5%, soil where water percolates fast or moderately</td><td>{areaText(c.recharge.area_km2)}</td><td>{pctText(c.recharge.share_pct)}</td><td>Percolation test; depth to weathered rock; distance to wells</td></tr>
+          {lw.has_corridors && <tr><th><i className="report-swatch" style={{ background: lw.candidate_colors.check }} />Check dams, nala bunds, gully plugs</th><td>Main modelled runoff paths, slope 1–15%</td><td>{fmt(c.check.length_km, 1)} km</td><td>—</td><td>Walk the channel in the monsoon; bed and bank stability; existing structures</td></tr>}
+        </tbody>
+      </table>
+    </div>
+
+    <div className="report-table-wrap">
+      <table className="report-table report-table-text">
+        <caption>Area of each colour on the combined map</caption>
+        <thead><tr><th>Colour</th><th>Wetness</th><th>Slope</th><th>Soil</th><th>Area</th><th>Share of area</th></tr></thead>
+        <tbody>
+          {lw.combinations.map((row, index) => (
+            <tr key={index}>
+              <th><i className="report-swatch" style={{ background: row.color }} />{LW_KEY.find(key => key.match(row))?.title ?? (row.soil < 1 ? "Flat land on soil where water percolates" : "Flat land on soil that holds moisture")}</th>
+              <td>{["Not wet", "Moderately wet", "Very wet"][row.wet === 0 ? 0 : row.wet < 1 ? 1 : 2]}</td>
+              <td>{["Under 3%", "3–8%", "8% or more"][row.slope === 0 ? 0 : row.slope < 1 ? 1 : 2]}</td>
+              <td>{row.soil === 1 ? "Slow percolation" : row.soil >= 0.5 ? "Moderate percolation" : "Fast percolation"}</td>
+              <td>{areaText(row.area_km2)}</td><td>{pctText(row.share_pct)}</td>
+            </tr>
+          ))}
+          {lw.other_combinations_km2 > 0 && <tr><th>Other small combinations</th><td colSpan={3}>—</td><td>{areaText(lw.other_combinations_km2)}</td><td>{pct(lw.other_combinations_km2)}</td></tr>}
+          {lw.no_data_km2 > 0 && <tr><th><i className="report-swatch" style={{ background: "#e1e4e2" }} />No terrain or soil data</th><td colSpan={3}>—</td><td>{areaText(lw.no_data_km2)}</td><td>{pct(lw.no_data_km2)}</td></tr>}
+        </tbody>
+      </table>
+    </div>
+    <p className="report-table-note">
+      Layers: 15 m terrain model (slope, Topographic Wetness Index), regional soil polygons grouped by how fast water percolates ({lw.soil_classes.map(s => `${s.name}: ${({ holds: "slow", medium: "moderate", drains: "fast", rocky: "rocky or shallow" } as Record<string, string>)[s.water_holding] ?? s.water_holding}`).join("; ")}). Thresholds are screening values from watershed practice and need local field calibration.
+    </p>
+  </>;
+}
+
 /* ---------- Main Report Component ---------- */
 
 export default function SummaryReport({ batchId, revision, printAfterLoad = false }: { batchId?: string | null; revision?: string; printAfterLoad?: boolean }) {
@@ -1750,6 +2159,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
   const request = useReportValue<Promise<Report>>();
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const [progress, setProgress] = useState<ReportProgress | null>(null);
   const [exportingPdf, setExportingPdf] = useState(false);
   const [printing, setPrinting] = useState(false);
   const [exportMessage, setExportMessage] = useState("");
@@ -1818,6 +2228,23 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
     if (!batchId) { setReport(null); return; }
     return load();
   }, [batchId, load]);
+
+  // While the backend assembles the report, poll which step it is on. Polling starts after a short
+  // delay so fast (cached) reports never poll; failures are ignored, the plain message stays.
+  useEffect(() => {
+    if (!loading || !batchId) { setProgress(null); return; }
+    let active = true;
+    let timer = 0;
+    const poll = () => {
+      Promise.resolve()
+        .then(() => get<ReportProgress>(`/api/reports/${encodeURIComponent(batchId)}/progress`))
+        .then(next => { if (active) setProgress(next?.active ? next : null); })
+        .catch(() => undefined)
+        .finally(() => { if (active) timer = window.setTimeout(poll, 600); });
+    };
+    timer = window.setTimeout(poll, 300);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [loading, batchId]);
 
   // Lists of figures / tables are collapsible on screen but must always be expanded on paper.
   useEffect(() => {
@@ -2014,6 +2441,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
   /* --- Vegetation --- */
   const vegSeasonal = rowsOf(vegetation.seasonal).filter(r => r.vegetation_km2 != null);
   const vegMeanSeasonArea = average(vegSeasonal.map(r => num(r.vegetation_km2)));
+  const vegSeasonalScale = areaScale(vegSeasonal.map(r => num(r.vegetation_km2)));
   const vegSeasonMeans = ["WN", "SM", "MO", "PM"].map(season => {
     const vals = vegSeasonal.filter(r => r.season === season).map(r => Number(r.vegetation_km2)).filter(Number.isFinite);
     return { season, mean: average(vals), min: vals.length ? Math.min(...vals) : null, max: vals.length ? Math.max(...vals) : null };
@@ -2044,7 +2472,10 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
   const gwStationColors = new Map<string, string>(gwUnique.map((station, index) => [station.station_id, groundwaterStationColor(index)]));
   const gwInsideCount = gwUnique.filter(row => row.inside_aoi).length;
   const validGroundwaterRows = gwRows.filter(row => row.station_status === "active" && row.qc_status === "qc_approved");
-  const gwStations = Array.from(new Map(validGroundwaterRows.map(row => [row.station_id, row])).values());
+  // nearest station first, so the chart legend reads in the same order as the station table
+  const gwStations = Array.from(new Map(validGroundwaterRows.map(row => [row.station_id, row])).values())
+    .sort((a, b) => (num(a.distance_km) ?? Infinity) - (num(b.distance_km) ?? Infinity)
+      || String(a.station_name ?? a.station_code ?? "").localeCompare(String(b.station_name ?? b.station_code ?? "")));
   const gwStationSeries = gwStations.map((station, index) => ({
     key: `station_${index}`,
     label: String(station.station_name ?? station.station_code ?? station.station_id),
@@ -2091,16 +2522,43 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
   const gwRegionalValues = gwRegionalDepth.map(row => num(row.mean_depth_m_bgl)).filter((v): v is number => v != null);
 
   /* --- Map sources --- */
-  const latestYear = (rows: Row[]): number | undefined => rows.map(row => row.year).filter((year): year is number => Number.isInteger(year)).sort((a, b) => a - b).at(-1);
-  const vegMapYear = latestYear(rowsOf(vegetation.annual));
-  const waterMapYear = latestYear(rowsOf(water.annual));
+  const vegMapYear = latestMappedYear(rowsOf(vegetation.annual), VEGETATION_PRESENT_KEYS);
+  const waterMapYear = latestMappedYear(rowsOf(water.annual), WATER_PRESENT_KEYS);
   const coverMapSrc = report?.modules.area_profile?.analysis_id && lastLulc?.year ? `/api/area-profiles/${report.modules.area_profile.analysis_id}/preview?year=${lastLulc.year}` : undefined;
   const terrainMapSrc = (layer: string) => report?.modules.terrain?.analysis_id ? `/api/terrain/analyses/${report.modules.terrain.analysis_id}/preview?layer=${encodeURIComponent(layer)}` : undefined;
   const vegMapSrc = report?.modules.vegetation?.analysis_id && vegMapYear != null ? `/api/analyses/${report.modules.vegetation.analysis_id}/preview?layer=annual:${vegMapYear}` : undefined;
   const waterMapSrc = report?.modules.water?.analysis_id && waterMapYear != null ? `/api/analyses/${report.modules.water.analysis_id}/preview?layer=annual:${waterMapYear}` : undefined;
 
+  /* --- Crop intensity (section 5.2): vegetation persistence on cells mapped as Crops --- */
+  const crop = report?.crop_intensity ?? null;
+  const cropSummary = crop?.summary;
+  const cropByYear = new Map(rowsOf(crop?.annual).map(row => [row.year, row]));
+  // Same years as the vegetation chart; a year without a crop row stays a gap.
+  const cropRows = rowsOf(vegetation.annual).map(row => cropByYear.get(row.year) ?? { year: row.year });
+  const hasCrop = !!cropSummary?.has_cropland && cropRows.some(row => (num(row.cropland_km2) ?? 0) > 0);
+  const noCropland = !!crop && !cropSummary?.has_cropland;
+  const cropMapRow = vegMapYear != null ? cropByYear.get(vegMapYear) : undefined;
+  const cropMapSrc = hasCrop && crop?.preview_url && vegMapYear != null && (num(cropMapRow?.cropland_km2) ?? 0) > 0
+    ? `${crop.preview_url}?year=${vegMapYear}` : undefined;
+  const cropFallbackYears = (cropSummary?.fallback_years ?? []).filter(year => cropByYear.get(year)?.cropland_km2 != null);
+  const cropFallbackMask = cropFallbackYears.length ? cropByYear.get(cropFallbackYears[0])?.mask_year as number | undefined : undefined;
+  const cropMarkers = Object.fromEntries(cropFallbackYears.map(year => [String(year), " †"]));
+  const cropland = num(cropSummary?.cropland_km2);
+  const cropMulti = num(cropSummary?.multi_season_km2);
+  const cropFallow = num(cropSummary?.fallow_km2);
+  const cropMultiShare = share(cropMulti, cropland);
+  const cropFallowShare = share(cropFallow, cropland);
+  const vegMulti = num(cropSummary?.vegetation_multi_season_km2);
+  const cropChange = cropSummary?.change;
+  const cropChangeText = cropChange
+    ? Math.abs(cropChange.cropland_km2) < 0.005
+      ? `Cropland was essentially unchanged between ${cropChange.start_year} and ${cropChange.end_year}`
+      : `Cropland ${cropChange.cropland_km2 > 0 ? "increased" : "decreased"} by ${areaText(Math.abs(cropChange.cropland_km2))} between ${cropChange.start_year} and ${cropChange.end_year}`
+    : null;
+  const cropMultiOnCropland = num(cropSummary?.multi_season_on_cropland_pct);
+
   /* --- Findings & priorities --- */
-  const executiveFindings = (report?.findings ?? []).slice(0, 8).map(finding => ({
+  const executiveFindings = (report?.findings ?? []).slice(0, (report?.findings ?? []).some(finding => finding.rule_id === "CRP-01") ? 9 : 8).map(finding => ({
     basis: basisPhrase(finding.evidence_type),
     confidence: humanise(finding.confidence),
     confidenceReason: finding.confidence_reason ?? "",
@@ -2158,9 +2616,11 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
       name: `${group.label} on ${soilRow.name.toLowerCase()}`,
       slopeRule: group.rule,
       soilRule: soilRow.name,
-      behaviour: `${textureBehaviour(soilRow.name)}; ${group.steep ? "steeper gradients raise runoff velocity and erosion exposure" : "low gradients favour infiltration and ponding in hollows"}.`,
+      behaviour: `${textureBehaviour(soilRow.name)}; ${group.steep ? "steeper gradients raise runoff velocity and erosion exposure" : "low gradients favour percolation and ponding in hollows"}.`,
     })))
     : [];
+
+  const has72 = !!report?.landscape_water || landscapeUnits.length > 0;
 
   /* --- Cross-indicator associations --- */
   const associations = report?.integrated_assessment ?? [];
@@ -2172,14 +2632,14 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
     dominantLulc && `${dominantLulc.name} is the dominant land cover (${pctText(dominantLulcShare)} of the area in ${lastLulc?.year ?? "the latest year"})${dominantSoil ? `, largely on ${soilPhrase(dominantSoil.name)}` : ""}${dominantAquifer ? ` over ${dominantAquifer.name.toLowerCase()} aquifers` : ""}.`,
     relief != null && slopeRows.length > 0 && `The terrain is ${terrainIsGentle ? "gently sloping" : "strongly sloping"}, with ${fmt(relief, 0)} m of relief and ${pctText(steepShare)} of the area on slopes of 15% or more${corridorCount ? `; ${fmt(corridorCount, 0)} modelled corridors carry surface runoff` : ""}.`,
     annualRain != null && `Rainfall averages ${fmt(annualRain, 0)} mm a year${monsoonShare != null ? `, ${pctText(monsoonShare, 0)} of it between June and September` : ""}, so water availability is strongly seasonal.`,
-    vegPeakSeason && vegLowSeason && `Satellite-derived green cover averages ${pctText(share(vegMeanSeasonArea, aoiArea), 0)} of the area per season, from ${pctText(share(vegLowSeason.mean, aoiArea), 0)} in ${SEASON_PHRASE[vegLowSeason.season]} to ${pctText(share(vegPeakSeason.mean, aoiArea), 0)} in ${SEASON_PHRASE[vegPeakSeason.season]}.`,
+    vegPeakSeason && vegLowSeason && `Satellite-derived green cover averages ${pctText(share(vegMeanSeasonArea, aoiArea), 0)} of the area per season, from ${pctText(share(vegLowSeason.mean, aoiArea), 0)} in ${SEASON_PHRASE[vegLowSeason.season]} to ${pctText(share(vegPeakSeason.mean, aoiArea), 0)} in ${SEASON_PHRASE[vegPeakSeason.season]}${hasCrop && cropMultiShare != null ? `; ${pctText(cropMultiShare, 0)} of cropland stays green in two or more seasons` : ""}.`,
     gwUnique.length > 0 && (gwInsideCount > 0
       ? `Groundwater is monitored at ${gwInsideCount} station(s) inside the boundary and further regional wells nearby.`
       : `Groundwater conditions can only be inferred from ${fmt(gwUnique.length, 0)} regional ${plural(gwUnique.length, "well")} outside the boundary.`),
   ].filter((sentence): sentence is string => typeof sentence === "string");
 
   const glanceItems: GlanceItem[] = [
-    { icon: "area", label: "Assessment area", value: `${fmt(report?.aoi?.area_km2)} km²`, note: periodText },
+    { icon: "area", label: "Assessment area", value: `${areaText(report?.aoi?.area_km2)}`, note: periodText },
     { icon: "terrain", label: "Elevation range", value: elevMin != null && elevMax != null ? `${fmt(elevMin, 0)}–${fmt(elevMax, 0)} m` : null, note: steepShare != null ? `${pctText(steepShare, 0)} on slopes ≥15%` : null },
     { icon: "climate", label: "Mean annual rainfall", value: annualRain != null ? `${fmt(annualRain, 0)} mm` : null, note: monsoonShare != null ? `${pctText(monsoonShare, 0)} falls Jun–Sep` : null },
     { icon: "land", label: "Dominant land cover", value: dominantLulc ? String(dominantLulc.name) : null, note: dominantLulcShare != null ? `${pctText(dominantLulcShare, 0)} of area, ${lastLulc?.year}` : null },
@@ -2197,26 +2657,55 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
     );
   }
 
+  // references.json decides each reference's name and link; documents (literature) cited by the soil and
+  // aquifer modules are listed with the methods literature rather than as data sources
+  const resolvedReferences = (report?.references ?? []).map(reference => ({ reference, match: findSource(reference.id ?? reference.name) }));
+  const dataReferences = resolvedReferences.filter(({ match }) => match?.kind !== "literature")
+    .map(({ reference, match }) => ({ key: reference.id ?? reference.name, name: match?.name ?? reference.name, url: reference.url || match?.url }));
+  const methodReferences = [
+    ...(report?.water_cycle && report.water_cycle.variables.length > 1 ? [{ key: "fewsNetIndia", text: LITERATURE.fewsNetIndia.text, url: LITERATURE.fewsNetIndia.url }] : []),
+    ...(report?.landscape_water ? Object.entries(LITERATURE).filter(([id]) => !MODULE_LITERATURE_IDS.has(id) && id !== "fewsNetIndia")
+      .map(([key, ref]) => ({ key, text: ref.text, url: "url" in ref ? ref.url : undefined })) : []),
+    ...resolvedReferences.flatMap(({ match }) => match?.kind === "literature" ? [{ key: match.id, text: match.text, url: match.url }] : []),
+  ].filter((ref, index, all) => all.findIndex(other => other.key === ref.key) === index)
+    .sort((a, b) => a.text.localeCompare(b.text));
+
+  const exportActions = (
+    <div className="report-export-actions">
+      <button type="button" onClick={() => void exportPdf()} disabled={!batchId || exportingPdf}>
+        {exportingPdf ? "Preparing PDF…" : "Download PDF"}
+      </button>
+      <button type="button" onClick={() => void printReport()} disabled={!report || printing}>
+        {printing ? "Preparing print…" : "Print report"}
+      </button>
+      {exportMessage && <p role={exportMessage.includes("started") ? "status" : "alert"}>{exportMessage}</p>}
+    </div>
+  );
+
   return (
     <ReportMapResources.Provider value={mapResources}>
       <article ref={reportRef} id="report-top" className={`summary-report${printMode ? " is-print-route" : ""}`} style={{ "--report-panel-width": chartWidth ?? 600 } as CSSProperties}>
-        {!printMode && (
-          <div className="report-export-actions">
-            <button type="button" onClick={() => void exportPdf()} disabled={!batchId || exportingPdf}>
-              {exportingPdf ? "Preparing PDF…" : "Download PDF"}
-            </button>
-            <button type="button" onClick={() => void printReport()} disabled={!report || printing}>
-              {printing ? "Preparing print…" : "Print report"}
-            </button>
-            {exportMessage && <p role={exportMessage.includes("started") ? "status" : "alert"}>{exportMessage}</p>}
+        {/* before the report loads there is no section bar, so the export buttons sit above the content */}
+        {!printMode && !report && exportActions}
+
+        {loading && (
+          <div className="report-message report-progress" role="status">
+            <span>Assembling regional assessment…</span>
+            {progress && (
+              <span className="report-progress-detail">
+                <span className="report-progress-label">Step {progress.step} of {progress.total}: {progress.label}</span>
+                <span className="report-progress-bar" aria-hidden="true">
+                  <span style={{ width: `${Math.round(100 * Math.max(0, progress.step - 1) / Math.max(1, progress.total))}%` }} />
+                </span>
+                <span className="report-progress-time">{Math.round(progress.elapsed_s)} s</span>
+              </span>
+            )}
           </div>
         )}
-
-        {loading && <p className="report-message" role="status">Assembling regional assessment…</p>}
         {error && <div className="report-message is-error" role="alert"><span>{error}</span><button type="button" onClick={() => void load(true)}>Retry</button></div>}
 
         {report && <>
-          {!printMode && <ReportNav />}
+          {!printMode && <ReportNav actions={exportActions} />}
 
           {/* ==================== COVER ==================== */}
           <section className="report-overview report-cover" aria-labelledby="report-overview-title">
@@ -2250,7 +2739,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
             <footer className="report-cover-foot">
               <dl className="report-cover-meta">
                 <div><dt><Icon name="calendar" size={14} />Assessment period</dt><dd>{periodText}</dd></div>
-                <div><dt><Icon name="area" size={14} />Assessment area</dt><dd>{fmt(report.aoi?.area_km2)} km²</dd></div>
+                <div><dt><Icon name="area" size={14} />Assessment area</dt><dd>{areaText(report.aoi?.area_km2)}</dd></div>
                 {generatedDate && <div><dt><Icon name="summary" size={14} />Report generated</dt><dd>{generatedDate}</dd></div>}
               </dl>
               <p className="report-overview-note">
@@ -2291,7 +2780,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
             <p className="report-kicker"><Icon name="summary" size={16} />Executive summary</p>
             <h2>{placeLabel === "the assessment area" ? "Assessment overview" : `${siteName || "Regional"} at a glance`}</h2>
             <p className="report-exec-lead">
-              This assessment covers <b>{fmt(report.aoi?.area_km2)} km²</b>{siteName ? <> at <b>{siteName}</b></> : null}{locationLine ? ` in ${locationLine}` : ""} for <b>{periodText}</b>. It brings together land cover, soils, terrain, climate, vegetation and water records to describe the region, identify constraints and opportunities, and point to where field verification is needed.
+              This assessment covers <b>{areaText(report.aoi?.area_km2)}</b>{siteName ? <> at <b>{siteName}</b></> : null}{locationLine ? ` in ${locationLine}` : ""} for <b>{periodText}</b>. It brings together land cover, soils, terrain, climate, vegetation and water records to describe the region, identify constraints and opportunities, and point to where field verification is needed.
             </p>
 
             <h3>Key findings</h3>
@@ -2354,7 +2843,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
             />
 
             <KeyMessagesBox messages={[
-              `The assessment covers ${fmt(report.aoi?.area_km2)} km²${siteName ? ` at ${siteName}` : ""}${locationLine ? ` in ${locationLine}` : ""} for ${periodText}.`,
+              `The assessment covers ${areaText(report.aoi?.area_km2)}${siteName ? ` at ${siteName}` : ""}${locationLine ? ` in ${locationLine}` : ""} for ${periodText}.`,
               "Six environmental themes are assessed individually and then combined in an integrated assessment and planning considerations.",
               "Satellite observations, terrain models, climate reanalysis and regional monitoring records are distinguished throughout because they carry different levels of certainty.",
             ]} />
@@ -2369,7 +2858,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
               <table className="report-table report-table-text report-profile-table">
                 <caption>Regional profile of the assessment area</caption>
                 <tbody>
-                  <tr><th>Assessment area</th><td>{fmt(report.aoi?.area_km2)} km²</td></tr>
+                  <tr><th>Assessment area</th><td>{areaText(report.aoi?.area_km2)}</td></tr>
                   {extent && <tr><th>Geographic extent</th><td>{coord(extent.minLat, "N", "S")} to {coord(extent.maxLat, "N", "S")}; {coord(extent.minLon, "E", "W")} to {coord(extent.maxLon, "E", "W")}</td></tr>}
                   {extent && <tr><th>Approximate centre</th><td>{coord((extent.minLat + extent.maxLat) / 2, "N", "S")}, {coord((extent.minLon + extent.maxLon) / 2, "E", "W")}</td></tr>}
                   {elevMin != null && elevMax != null && <tr><th>Elevation range</th><td>{fmt(elevMin, 0)}–{fmt(elevMax, 0)} m (mean {fmt(terrainSummary.elevation?.mean, 0)} m)</td></tr>}
@@ -2388,7 +2877,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
               {[
                 `The area${locationNames.length ? ` intersects ${locationNames.slice(0, 6).join(", ")}` : ""}, as shown on the location map above.`,
                 relief != null && `Its surface is ${terrainIsGentle ? "gently undulating" : "markedly sloping"}, with ${fmt(relief, 0)} m between the lowest and highest ground.`,
-                dominantLulc && `${dominantLulc.name} occupies most of the land (${pctText(dominantLulcShare)})${lulcWater && (share(Number(lulcWater.area_km2), lulcTotal) ?? 0) >= 1 ? `, with open water mapped over ${fmt(lulcWater.area_km2)} km²` : ""}.`,
+                dominantLulc && `${dominantLulc.name} occupies most of the land (${pctText(dominantLulcShare)})${lulcWater && (share(Number(lulcWater.area_km2), lulcTotal) ?? 0) >= 1 ? `, with open water mapped over ${areaText(lulcWater.area_km2)}` : ""}.`,
                 annualRain != null && `The climate is monsoonal: about ${pctText(monsoonShare, 0)} of the ${fmt(annualRain, 0)} mm mean annual rainfall arrives between June and September.`,
               ].filter(Boolean).join(" ")}
             </p>
@@ -2450,10 +2939,10 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
             />
 
             <KeyMessagesBox messages={[
-              dominantLulc && `${dominantLulc.name} covers ${fmt(dominantLulc.area_km2)} km² (${pctText(dominantLulcShare)} of the area) in ${lastLulc?.year ?? "the latest year"}${activeLulcClasses.length > 1 ? `; the next largest classes are ${[...activeLulcClasses].sort((a, b) => (Number(b.area_km2) || 0) - (Number(a.area_km2) || 0)).slice(1, 3).map(r => `${String(r.name).toLowerCase()} (${fmt(r.area_km2)} km²)`).join(" and ")}` : ""}.`,
-              largestChange && Math.abs(largestChange.change) >= 0.01 && `The largest change between ${firstLulc?.year} and ${lastLulc?.year} is in ${largestChange.name.toLowerCase()} (${largestChange.change > 0 ? "+" : ""}${fmt(largestChange.change)} km²)${builtChange && builtChange !== largestChange && Math.abs(builtChange.change) >= 0.01 ? `; built area changed by ${builtChange.change > 0 ? "+" : ""}${fmt(builtChange.change)} km²` : ""}.`,
-              dominantSoil && `Soils are dominated by ${dominantSoil.name.toLowerCase()} (${fmt(dominantSoil.area)} km², ${pctText(share(dominantSoil.area, soilTotal))} of mapped soil area).`,
-              dominantAquifer && `${dominantAquifer.name} underlies ${fmt(dominantAquifer.area)} km² (${pctText(share(dominantAquifer.area, aquiferTotal))} of mapped geology).`,
+              dominantLulc && `${dominantLulc.name} covers ${areaText(dominantLulc.area_km2)} (${pctText(dominantLulcShare)} of the area) in ${lastLulc?.year ?? "the latest year"}${activeLulcClasses.length > 1 ? `; the next largest classes are ${[...activeLulcClasses].sort((a, b) => (Number(b.area_km2) || 0) - (Number(a.area_km2) || 0)).slice(1, 3).map(r => `${String(r.name).toLowerCase()} (${areaText(r.area_km2)})`).join(" and ")}` : ""}.`,
+              largestChange && Math.abs(largestChange.change) >= 0.01 && `The largest change between ${firstLulc?.year} and ${lastLulc?.year} is in ${largestChange.name.toLowerCase()} (${areaText(largestChange.change, 2, true)})${builtChange && builtChange !== largestChange && Math.abs(builtChange.change) >= 0.01 ? `; built area changed by ${builtChange.change > 0 ? "+" : ""}${areaText(builtChange.change)}` : ""}.`,
+              dominantSoil && `Soils are dominated by ${dominantSoil.name.toLowerCase()} (${areaText(dominantSoil.area)}, ${pctText(share(dominantSoil.area, soilTotal))} of mapped soil area).`,
+              dominantAquifer && `${dominantAquifer.name} underlies ${areaText(dominantAquifer.area)} (${pctText(share(dominantAquifer.area, aquiferTotal))} of mapped geology).`,
             ]} />
 
             <h4>2.1 Land cover{yearSpan(area.years) ? ` ${yearSpan(area.years)}` : ""}</h4>
@@ -2462,22 +2951,22 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
                 <p className="report-runner-text">
                   Annual 10 m satellite classification tracks the share of each land-cover class and transitions between classes across the assessment period.
                   {dominantLulc ? ` In ${lastLulc?.year}, ${String(dominantLulc.name).toLowerCase()} covers ${pctText(dominantLulcShare)} of the classified area.` : ""}
-                  {builtChange && builtChange.change > 0.01 ? ` Built area expanded from ${fmt(builtChange.first)} km² to ${fmt(builtChange.last)} km² over the period.` : ""}
+                  {builtChange && builtChange.change > 0.01 ? ` Built area expanded from ${areaText(builtChange.first)} to ${areaText(builtChange.last)} over the period.` : ""}
                 </p>
                 {lulcChangeRows.length > 0 && (
                 <div className="report-table-wrap">
                   <table className="report-table">
                     <caption>Land-cover area by class, {firstLulc?.year} and {lastLulc?.year}</caption>
                     <thead>
-                      <tr><th>Class</th><th>{firstLulc?.year} (km²)</th><th>{lastLulc?.year} (km²)</th><th>Change (km²)</th><th>Share {lastLulc?.year}</th></tr>
+                      <tr><th>Class</th><th>{firstLulc?.year} area</th><th>{lastLulc?.year} area</th><th>Change</th><th>Share {lastLulc?.year}</th></tr>
                     </thead>
                     <tbody>
                       {lulcChangeRows.map(row => (
                         <tr key={row.name}>
                           <th><i className="report-swatch" style={{ background: row.color }} />{row.name}</th>
-                          <td>{fmt(row.first)}</td>
-                          <td>{fmt(row.last)}</td>
-                          <td className={row.change > 0.005 ? "report-change-up" : row.change < -0.005 ? "report-change-down" : undefined}>{row.change > 0 ? "+" : ""}{fmt(row.change)}</td>
+                          <td>{areaText(row.first)}</td>
+                          <td>{areaText(row.last)}</td>
+                          <td className={row.change > 0.005 ? "report-change-up" : row.change < -0.005 ? "report-change-down" : undefined}>{areaText(row.change, 2, true)}</td>
                           <td>{pctText(share(row.last, lulcTotal))}</td>
                         </tr>
                       ))}
@@ -2525,7 +3014,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
                   />
                   {lastLulc && (
                     <CompositionChart
-                      title={`Land-cover area by class, ${lastLulc.year} (km²)`}
+                      title={`Land-cover area by class, ${lastLulc.year}`}
                       rows={activeLulcClasses.map(row => ({ name: row.name, area: Number(row.area_km2) || 0, color: row.color ?? "#7b8780" }))}
                       note={`Total classified area in ${lastLulc.year}.`}
                       source={SOURCES.lulc.label}
@@ -2538,14 +3027,14 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
               </>
             ) : (
               <p className="report-single-class-note">
-                The entire mapped area ({fmt(activeLulcClasses[0]?.area_km2 ?? aoiArea)} km²) is classified as <b>{activeLulcClasses[0]?.name ?? "a single land-cover class"}</b>; a spatial distribution map is omitted because there is no variation between classes.
+                The entire mapped area ({areaText(activeLulcClasses[0]?.area_km2 ?? aoiArea)}) is classified as <b>{activeLulcClasses[0]?.name ?? "a single land-cover class"}</b>; a spatial distribution map is omitted because there is no variation between classes.
               </p>
             )}
 
             <InsightBlock
               observation={dominantLulc ? <>
                 {dominantLulc.name} accounts for {pctText(dominantLulcShare)} of the area in {lastLulc?.year}.
-                {largestChange && Math.abs(largestChange.change) >= 0.01 ? ` The largest net change since ${firstLulc?.year} is ${largestChange.change > 0 ? "a gain" : "a loss"} of ${fmt(Math.abs(largestChange.change))} km² in ${largestChange.name.toLowerCase()}.` : ""}
+                {largestChange && Math.abs(largestChange.change) >= 0.01 ? ` The largest net change since ${firstLulc?.year} is ${largestChange.change > 0 ? "a gain" : "a loss"} of ${areaText(Math.abs(largestChange.change))} in ${largestChange.name.toLowerCase()}.` : ""}
               </> : undefined}
               interpretation={dominantLulc ? (
                 /crop/i.test(String(dominantLulc.name))
@@ -2562,7 +3051,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
               <div>
                 <h5>Soil texture</h5>
                 <p className="report-runner-text">
-                  Regional soil mapping classifies surface texture, which governs how much water soils can hold and how quickly rain infiltrates.
+                  Regional soil mapping classifies surface texture, which governs how much moisture soils hold and how quickly rain percolates.
                   {dominantSoil ? ` ${dominantSoil.name} dominates: ${lowerFirst(textureBehaviour(dominantSoil.name))}.` : ""}
                   {" "}Mapped classes are regional generalisations, not site-specific depth, fertility or engineering properties.
                 </p>
@@ -2612,7 +3101,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
                 />
               ) : soilTextureChartRows.length ? (
                 <p className="report-single-class-note">
-                  A single soil texture category (<b>{soilTextureChartRows[0].name}</b>, {fmt(soilTextureChartRows[0].area)} km²) covers the mapped area; a separate soil map is omitted.
+                  A single soil texture category (<b>{soilTextureChartRows[0].name}</b>, {areaText(soilTextureChartRows[0].area)}) covers the mapped area; a separate soil map is omitted.
                 </p>
               ) : <p className="report-single-class-note">Soil texture mapping is not available for this area.</p>}
               {hasMultipleAquifers ? (
@@ -2625,7 +3114,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
                 />
               ) : aquiferChartRows.length ? (
                 <p className="report-single-class-note">
-                  The mapped area is underlain by a single principal aquifer formation (<b>{aquiferChartRows[0].name}</b>, {fmt(aquiferChartRows[0].area)} km²); a separate aquifer map is omitted.
+                  The mapped area is underlain by a single principal aquifer formation (<b>{aquiferChartRows[0].name}</b>, {areaText(aquiferChartRows[0].area)}); a separate aquifer map is omitted.
                 </p>
               ) : <p className="report-single-class-note">Aquifer mapping is not available for this area.</p>}
             </div>
@@ -2633,15 +3122,15 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
             <ChapterClose>
               <DecisionsBox lines={[
                 dominantLulc && /crop/i.test(String(dominantLulc.name)) && "With cropland dominant, agricultural water demand and soil management are central to land and water planning in the area.",
-                builtChange && builtChange.change > 0.05 && `Built-up expansion of ${fmt(builtChange.change)} km² since ${firstLulc?.year} warrants attention to drainage, runoff and loss of agricultural land at the urban edge.`,
-                dominantSoil && /fine|clay/i.test(dominantSoil.name) && "Fine-textured soils hold moisture well but infiltrate slowly; water-harvesting and drainage design should allow for surface ponding and limited percolation.",
+                builtChange && builtChange.change > 0.05 && `Built-up expansion of ${areaText(builtChange.change)} since ${firstLulc?.year} warrants attention to drainage, runoff and loss of agricultural land at the urban edge.`,
+                dominantSoil && /fine|clay/i.test(dominantSoil.name) && "Fine-textured soils hold moisture well but water percolates slowly; water-harvesting and drainage design should allow for surface ponding and limited percolation.",
                 dominantAquifer && /basalt|granite|gneiss|schist|crystalline/i.test(dominantAquifer.name) && "Hard-rock aquifers make groundwater yield highly site-specific; borehole siting should rely on local hydrogeological survey rather than regional maps.",
               ]} />
 
               <DataNoteBox
                 text={(() => {
                   const diffNote = soilTotal > 0 && aoiArea > 0 && Math.abs(soilTotal - aoiArea) / aoiArea > 0.01
-                    ? ` Mapped soil and aquifer polygons cover ${fmt(soilTotal)} km² of the ${fmt(aoiArea)} km² assessment area because of boundary clipping.`
+                    ? ` Mapped soil and aquifer polygons cover ${areaText(soilTotal)} of the ${areaText(aoiArea)} assessment area because of boundary clipping.`
                     : "";
                   return `Land cover is mapped at 10 m resolution for ${yearSpan(area.years) ?? "the assessment period"}. Soil texture and aquifer layers come from regional vector surveys whose polygon boundaries are generalised at local scale.${diffNote}`;
                 })()}
@@ -2663,7 +3152,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
 
             <KeyMessagesBox messages={[
               elevMin != null && `Elevation ranges from ${fmt(elevMin, 0)} m to ${fmt(elevMax, 0)} m (mean ${fmt(terrainSummary.elevation?.mean, 0)} m), a relief of ${fmt(relief, 0)} m.`,
-              slopeRows.length > 0 && `${pctText(gentleShare)} of the area is below 8% slope; slopes of 15% or more cover ${fmt(steepArea)} km² (${pctText(steepShare)}).`,
+              slopeRows.length > 0 && `${pctText(gentleShare)} of the area is below 8% slope; slopes of 15% or more cover ${areaText(steepArea)} (${pctText(steepShare)}).`,
               corridorCount != null && `${fmt(corridorCount, 0)} potential runoff corridors are delineated${terrain.runoff?.longest_corridor?.aoi_length_km != null ? `, the longest extending ${fmt(terrain.runoff.longest_corridor.aoi_length_km)} km within the boundary` : ""}.`,
             ]} />
 
@@ -2765,13 +3254,13 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
                 <table className="report-table">
                   <caption>Area by slope class and share of the assessment area</caption>
                   <thead>
-                    <tr><th>Slope class (%)</th><th>Area (km²)</th><th>Share of area</th><th>Terrain context</th></tr>
+                    <tr><th>Slope class (%)</th><th>Area</th><th>Share of area</th><th>Terrain context</th></tr>
                   </thead>
                   <tbody>
                     {slopeRows.map(row => (
                       <tr key={row.label}>
                         <th>{row.label}</th>
-                        <td>{fmt(row.area, 2)}</td>
+                        <td>{areaText(row.area)}</td>
                         <td>{pctText(share(row.area, aoiArea))}</td>
                         <td>{slopeContext(row.label)}</td>
                       </tr>
@@ -2935,7 +3424,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
 
             <h4>4.4 Soil moisture by depth</h4>
             <p className="report-runner-text">
-              Volumetric soil moisture (m³/m³) is tracked in three non-overlapping layers (0–7 cm, 7–28 cm, 28–100 cm) and as a 0–100 cm profile aggregate. Deeper layers respond more slowly to rain and retain moisture longer.
+              Volumetric soil moisture (m³/m³) is tracked in three non-overlapping layers (0–7 cm, 7–28 cm, 28–100 cm) and as a 0–100 cm profile aggregate. Deeper layers respond more slowly to rain and hold moisture longer.
             </p>
             <MetricGrid values={[
               ["Surface layer (0–7 cm)", soil.summary?.surface_average, "m³/m³"],
@@ -2978,9 +3467,10 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
             />
 
             <KeyMessagesBox messages={[
-              vegMeanSeasonArea != null && `Vegetation covers an average of ${fmt(vegMeanSeasonArea)} km² (${pctText(share(vegMeanSeasonArea, aoiArea))} of the area) per season.`,
-              vegPeakSeason?.mean != null && vegLowSeason?.mean != null && `Cover is highest in ${SEASON_PHRASE[vegPeakSeason.season]} at ${fmt(vegPeakSeason.mean)} km² (${pctText(share(vegPeakSeason.mean, aoiArea))}) and lowest in ${SEASON_PHRASE[vegLowSeason.season]} at ${fmt(vegLowSeason.mean)} km² (${pctText(share(vegLowSeason.mean, aoiArea))}).`,
+              vegMeanSeasonArea != null && `Vegetation covers an average of ${areaText(vegMeanSeasonArea)} (${pctText(share(vegMeanSeasonArea, aoiArea))} of the area) per season.`,
+              vegPeakSeason?.mean != null && vegLowSeason?.mean != null && `Cover is highest in ${SEASON_PHRASE[vegPeakSeason.season]} at ${areaText(vegPeakSeason.mean)} (${pctText(share(vegPeakSeason.mean, aoiArea))}) and lowest in ${SEASON_PHRASE[vegLowSeason.season]} at ${areaText(vegLowSeason.mean)} (${pctText(share(vegLowSeason.mean, aoiArea))}).`,
               vegMonsoonCloudCaveat && `${vegPartialMonths} monthly composites have incomplete clear-sky coverage, concentrated in the cloudy monsoon, so monsoon cover is likely under-estimated.`,
+              hasCrop && cropMultiShare != null && `Within cropland, ${pctText(cropMultiShare, 0)} was green in two or more seasons in ${cropSummary?.map_year}${cropChangeText ? `; ${cropChangeText.charAt(0).toLowerCase()}${cropChangeText.slice(1)}` : ""}.`,
               "NDVI-based cover tracks green photosynthetic activity, not a ground-validated crop or habitat map.",
             ]} />
 
@@ -2991,22 +3481,27 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
                 : "Seasonal vegetation records are not available for this run."}
             </p>
             <MonthlyAreaTrend
-              title="Monthly vegetation area with observation coverage and 3-month average (km²)"
+              title="Monthly vegetation area with observation coverage and 3-month average"
               rows={vegMonthly}
               keyName="vegetation_km2"
               coveragePalette={VEGETATION_MONTHLY_COVERAGE}
-              unit="Vegetation area (km²)"
+              unit="Vegetation area"
               note="Bar colours reflect valid clear-sky satellite coverage per month."
               source={SOURCES.ndvi.label}
               sourceUrl={SOURCES.ndvi.url}
             />
-            <SeasonalAreaTrend
-              title="Seasonal vegetation area by year and season (km²)"
-              rows={rowsOf(vegetation.seasonal)}
-              keyName="vegetation_km2"
-              seasonPalette={SEASON_PALETTES.vegetation}
-              noDataColor={VEGETATION_MONTHLY_COVERAGE.none.color}
-              unit="Vegetation area (km²)"
+            <MiniChart
+              title="Seasonal vegetation area by year and season"
+              rows={scaleAreaRows(rowsOf(vegetation.seasonal), ["vegetation_km2"], vegSeasonalScale.factor).map(row => ({ ...row, label: `${row.year} ${row.season}` }))}
+              xKey="label"
+              yKey="vegetation_km2"
+              xLabel="Year-Season"
+              yLabel={`Vegetation area (${vegSeasonalScale.unit})`}
+              unit={vegSeasonalScale.unit}
+              color="#6f9f72"
+              kind="bar"
+              colorBy={{ key: "season", palette: SEASON_PALETTES.vegetation }}
+              panelHeight={220}
               note="Seasonal composites for WN, SM, MO and PM windows."
               source={SOURCES.ndvi.label}
               sourceUrl={SOURCES.ndvi.url}
@@ -3015,18 +3510,18 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
             {vegSeasonMeans.some(s => s.mean != null) && (
               <div className="report-table-wrap">
                 <table className="report-table">
-                  <caption>Seasonal vegetation area summary (km² and share of area)</caption>
+                  <caption>Seasonal vegetation area summary (area and share of area)</caption>
                   <thead>
-                    <tr><th>Season</th><th>Mean area (km²)</th><th>Mean share</th><th>Minimum (km²)</th><th>Maximum (km²)</th></tr>
+                    <tr><th>Season</th><th>Mean area</th><th>Mean share</th><th>Minimum</th><th>Maximum</th></tr>
                   </thead>
                   <tbody>
                     {vegSeasonMeans.map(s => (
                       <tr key={s.season}>
                         <th>{SEASON_SHORT[s.season]} ({s.season})</th>
-                        <td>{fmt(s.mean, 2)}</td>
+                        <td>{areaText(s.mean)}</td>
                         <td>{pctText(share(s.mean, aoiArea))}</td>
-                        <td>{fmt(s.min, 2)}</td>
-                        <td>{fmt(s.max, 2)}</td>
+                        <td>{areaText(s.min)}</td>
+                        <td>{areaText(s.max)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -3035,51 +3530,107 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
             )}
 
             <h4>5.2 Annual persistence</h4>
-            <div className={vegMapSrc ? "report-map-row" : undefined}>
-              <div className="report-map-copy">
-                <p className="report-runner-text">
-                  Annual persistence counts how many seasons each 10 m cell holds active green cover. Unlike the structural land cover in Chapter 2, it shows where vegetation is sustained through the dry seasons, which typically indicates irrigation, perennial vegetation or reliable soil moisture.
-                </p>
+            <p className="report-runner-text">
+              Annual persistence counts how many seasons each 10 m cell holds active green cover. Unlike the structural land cover in Chapter 2, it shows where vegetation is sustained through the year, which typically indicates irrigation, perennial vegetation or reliable soil moisture.
+              {crop ? " Crop intensity limits the same count to cells mapped as Crops in that year's land cover, so it separates repeated cropping (double or triple seasons) from trees and other perennial cover that also stay green." : ""}
+              {noCropland ? " No cells are mapped as Crops in the land cover, so crop intensity is not shown." : ""}
+            </p>
+            {(vegMapSrc || cropMapSrc) && (
+              <div className="report-keep-together">
+                <div className="report-panel-pair report-map-pair">
+                  <MapFigure
+                    geometry={report.aoi?.geometry}
+                    title={`Vegetation intensity, ${vegMapYear ?? "latest year"}`}
+                    src={vegMapSrc}
+                    alt="Annual vegetation intensity map"
+                    hideLegend
+                    hideNotes
+                    compact
+                  />
+                  <MapFigure
+                    geometry={report.aoi?.geometry}
+                    title={`Crop intensity, ${vegMapYear ?? "latest year"} (cropland only)`}
+                    src={cropMapSrc}
+                    alt="Annual crop intensity map, cropland only"
+                    hideLegend
+                    hideNotes
+                    compact
+                  />
+                </div>
+                <IntensitySharedLegend includeNotCropland={!!cropMapSrc} />
+              </div>
+            )}
+            <div className="report-panel-pair">
+              <MiniStackedChart
+                title="Annual vegetation persistence by number of vegetated seasons"
+                rows={rowsOf(vegetation.annual)}
+                xKey="year"
+                series={VEGETATION_INTENSITY.map(item => ({ ...item }))}
+                totalArea={aoiArea}
+                panelHeight={240}
+                showLegend={false}
+              />
+              {hasCrop && (
                 <MiniStackedChart
-                  title="Annual vegetation persistence by number of vegetated seasons (km²)"
-                  rows={rowsOf(vegetation.annual)}
+                  title="Annual crop intensity by number of vegetated seasons"
+                  rows={cropRows}
                   xKey="year"
                   series={VEGETATION_INTENSITY.map(item => ({ ...item }))}
+                  // Same y-axis as the vegetation chart (the larger of the two), so crop bars sit inside it.
                   totalArea={aoiArea}
                   panelHeight={240}
-                  note="Stacked area of cells vegetated in 0 to 4 seasons per calendar year."
-                  source={SOURCES.ndvi.label}
-                  sourceUrl={SOURCES.ndvi.url}
+                  showLegend={false}
+                  markers={cropMarkers}
                 />
-              </div>
-              <MapFigure
-                geometry={report.aoi?.geometry}
-                title={`Annual vegetation persistence, ${vegMapYear ?? "latest year"}`}
-                src={vegMapSrc}
-                alt="Annual vegetation intensity map"
-                legend="Number of seasons classified as vegetated (0–4)"
-                note="Clear-sky observation diagnostics are shown in Annex C."
-                source={SOURCES.ndvi.label}
-                sourceUrl={SOURCES.ndvi.url}
-              />
+              )}
             </div>
-            <InsightBlock
-              observation={vegPeakSeason && vegLowSeason ? `Green cover ranges from ${pctText(share(vegLowSeason.mean, aoiArea), 0)} (${SEASON_SHORT[vegLowSeason.season].toLowerCase()}) to ${pctText(share(vegPeakSeason.mean, aoiArea), 0)} (${SEASON_SHORT[vegPeakSeason.season].toLowerCase()}) of the area.` : undefined}
-              interpretation={vegMonsoonCloudCaveat
-                ? "Vegetation activity is strongly seasonal. The monsoon low is likely to reflect cloud-limited observations rather than a real loss of cover; the post-monsoon peak is the more reliable indicator of the growing season."
-                : "Vegetation activity is strongly seasonal and follows the rainfall and soil-moisture cycle."}
-              relevance="Vegetation monitoring should compare like-for-like seasons across years, so that normal seasonal swings, or cloud-related gaps, are not mistaken for degradation."
-            />
+            {(vegMapSrc || rowsOf(vegetation.annual).length > 0) && (
+              <CombinedFigureNotes
+                note={<>
+                  {hasCrop && <>Crop intensity = vegetation intensity within cells mapped as Crops in that year&apos;s land cover.{cropFallbackYears.length && cropFallbackMask != null ? ` ${cropFallbackYears.join(", ")} ${cropFallbackYears.length === 1 ? "uses" : "use"} the ${cropFallbackMask} land-cover mask because later land cover is not yet available (marked † in the crop chart).` : ""}{" "}</>}
+                  Stacked area of cells vegetated in 0–4 seasons per calendar year{hasCrop ? "; total bar height in the crop chart is cropland area" : ""}. Clear-sky observation diagnostics are shown in Annex C.
+                </>}
+                sources={hasCrop ? [SOURCES.ndvi, SOURCES.lulc] : [SOURCES.ndvi]}
+              />
+            )}
+            {hasCrop && vegMapYear != null ? (
+              <InsightBlock
+                observation={`In ${cropSummary?.map_year}, ${areaText(vegMulti)} (${pctText(share(vegMulti, aoiArea), 0)}) of the area was vegetated in two or more seasons. Within cropland (${areaText(cropland)}), ${areaText(cropMulti)} (${pctText(cropMultiShare, 0)}) was green in two or more seasons and ${areaText(cropFallow)} (${pctText(cropFallowShare, 0)}) in none.${cropChangeText ? ` ${cropChangeText}.` : ""}`}
+                interpretation={
+                  <>
+                    {cropMultiOnCropland != null && cropMultiOnCropland >= 50
+                      ? "Most multi-season vegetation is on cropland, which suggests repeated cropping, likely supported by irrigation or residual soil moisture."
+                      : "Most multi-season vegetation is not on cropland, which suggests perennial cover such as trees rather than repeated cropping."}
+                    {cropSummary?.cropping_intensity_pct != null
+                      ? ` Cultivated cropland stays green for an average of ${fmt(cropSummary.cropping_intensity_pct / 100, 1)} of the four seasons.`
+                      : ""}
+                    <br />
+                    {"Note: NDVI seasons are not confirmed crop cycles, and a long-duration crop such as sugarcane can show as \"Triple seasons\" or \"All year\"."}
+                  </>
+                }
+                relevance="Double- and triple-season cropland marks where water demand runs beyond the monsoon. Single-season and fallow cropland is where multi-season expansion would depend on new water. Confirm with field crop calendars and irrigation sources before targeting."
+              />
+            ) : (
+              <InsightBlock
+                observation={vegPeakSeason && vegLowSeason ? `Green cover ranges from ${pctText(share(vegLowSeason.mean, aoiArea), 0)} (${SEASON_SHORT[vegLowSeason.season].toLowerCase()}) to ${pctText(share(vegPeakSeason.mean, aoiArea), 0)} (${SEASON_SHORT[vegPeakSeason.season].toLowerCase()}) of the area.` : undefined}
+                interpretation={vegMonsoonCloudCaveat
+                  ? "Vegetation activity is strongly seasonal. The monsoon low is likely to reflect cloud-limited observations rather than a real loss of cover; the post-monsoon peak is the more reliable indicator of the growing season."
+                  : "Vegetation activity is strongly seasonal and follows the rainfall and soil-moisture cycle."}
+                relevance="Vegetation monitoring should compare like-for-like seasons across years, so that normal seasonal swings, or cloud-related gaps, are not mistaken for degradation."
+              />
+            )}
 
             <ChapterClose>
               <DecisionsBox lines={[
                 vegLowSeason && !vegMonsoonCloudCaveat && `The drop in green cover during ${SEASON_PHRASE[vegLowSeason.season]} marks the period of greatest forage and moisture scarcity.`,
                 vegMonsoonCloudCaveat && "Seasonal comparisons involving the monsoon should be read alongside observation coverage; field crop calendars will clarify actual monsoon cropping.",
-                "Areas vegetated in three or four seasons may indicate irrigation access or reliable soil moisture and merit field confirmation.",
+                hasCrop
+                  ? "Cropland vegetated in three or four seasons on the crop-intensity map may indicate irrigation access or reliable soil moisture and merits field confirmation; single-season and fallow cropland would need new water for a second crop."
+                  : "Areas vegetated in three or four seasons may indicate irrigation access or reliable soil moisture and merit field confirmation.",
               ]} />
 
               <DataNoteBox
-                text={`Vegetation metrics use consistent seasonal NDVI thresholds across ${yearSpan(vegetation.years) ?? "the assessment period"}. ${vegPartialMonths ? `${vegPartialMonths} monthly composites have partial or no valid clear-sky coverage.` : "Cloud cover can reduce valid observations in individual months."}`}
+                text={`Vegetation metrics use consistent seasonal NDVI thresholds across ${yearSpan(vegetation.years) ?? "the assessment period"}. ${vegPartialMonths ? `${vegPartialMonths} monthly composites have partial or no valid clear-sky coverage${hasCrop ? "; monsoon cloud gaps also lower monsoon detections on cropland" : ""}.` : "Cloud cover can reduce valid observations in individual months."}${hasCrop ? ` Crop intensity uses the Crops land-cover class only${cropFallbackYears.length && cropFallbackMask != null ? `; ${cropFallbackYears.join(", ")} ${cropFallbackYears.length === 1 ? "uses" : "use"} the ${cropFallbackMask} land-cover mask` : ""}. Land cover is sampled onto the 10 m vegetation grid by nearest neighbour.` : ""}`}
               />
 
             </ChapterClose>
@@ -3093,14 +3644,14 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
               title={!hasWaterData
                 ? "Water resources: surface-water detection unavailable; groundwater context from monitoring wells"
                 : waterIsMaterial
-                  ? `Surface water averages ${fmt(waterMeanSeasonArea)} km² (${pctText(waterShare, 0)} of the area); groundwater evidence ${gwInsideCount ? "includes on-site wells" : "comes from regional wells"}`
+                  ? `Surface water averages ${areaText(waterMeanSeasonArea)} (${pctText(waterShare, 0)} of the area); groundwater evidence ${gwInsideCount ? "includes on-site wells" : "comes from regional wells"}`
                   : `Little open surface water is detected; groundwater evidence ${gwInsideCount ? "includes on-site wells" : "comes from regional wells"}`}
               scope="Assesses surface-water extent from satellite detection alongside groundwater depth records from monitoring wells."
             />
 
             <KeyMessagesBox messages={[
               hasWaterData && (waterIsMaterial
-                ? `Open surface water averages ${fmt(waterMeanSeasonArea)} km² per season (${pctText(waterShare)} of the area)${waterPeak && waterLow && waterPeak !== waterLow ? `, from ${fmt(waterLow.mean)} km² in ${SEASON_SHORT[waterLow.season].toLowerCase()} to ${fmt(waterPeak.mean)} km² in ${SEASON_SHORT[waterPeak.season].toLowerCase()}` : ""}.`
+                ? `Open surface water averages ${areaText(waterMeanSeasonArea)} per season (${pctText(waterShare)} of the area)${waterPeak && waterLow && waterPeak !== waterLow ? `, from ${areaText(waterLow.mean)} in ${SEASON_SHORT[waterLow.season].toLowerCase()} to ${areaText(waterPeak.mean)} in ${SEASON_SHORT[waterPeak.season].toLowerCase()}` : ""}.`
                 : `Open surface water is minimal, averaging ${areaText(waterMeanSeasonArea)} per season (${pctSmall(waterShare)} of the area).`),
               gwUnique.length > 0 && `${fmt(gwStationCount, 0)} monitoring ${plural(gwStationCount, "station provides", "stations provide")} ${fmt(gwRecordCount, 0)} quality-screened monthly ${plural(gwRecordCount, "record")}${gwPeriod ? ` (${gwPeriod})` : ""}.`,
               gwUnique.length > 0 && (gwInsideCount
@@ -3116,7 +3667,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
                   {!hasWaterData
                     ? "Satellite surface-water detection is not available for this run."
                     : waterIsMaterial
-                      ? `Satellite detection records open water over ${pctText(waterShare, 0)} of the area on average${lulcWater ? `, consistent with the ${fmt(lulcWater.area_km2)} km² mapped as water in the ${lastLulc?.year} land cover` : ""}. Persistence through the dry seasons indicates a reservoir or tank rather than ephemeral ponding; narrow channels and small farm ponds below ~10 m are not reliably captured.`
+                      ? `Satellite detection records open water over ${pctText(waterShare, 0)} of the area on average${lulcWater ? `, consistent with the ${areaText(lulcWater.area_km2)} mapped as water in the ${lastLulc?.year} land cover` : ""}. Persistence through the dry seasons indicates a reservoir or tank rather than ephemeral ponding; narrow channels and small farm ponds below ~10 m are not reliably captured.`
                       : `Satellite detection registers little open water across seasons and years (seasonal mean ${areaText(waterMeanSeasonArea)}); short-lived monsoon ponding appears as isolated monthly peaks in the chart below, and a persistence map is therefore omitted. Ephemeral storm runoff in narrow corridors (Chapter 3) and small farm ponds below sensor resolution (~10 m) are not captured as persistent open water.`}
                 </p>
               </div>
@@ -3131,18 +3682,18 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
               />}
             </div>
             <MonthlyAreaTrend
-              title="Monthly surface-water area with observation coverage and 3-month average (km²)"
+              title="Monthly surface-water area with observation coverage and 3-month average"
               rows={rowsOf(water.monthly)}
               keyName="water_km2"
               coveragePalette={WATER_MONTHLY_COVERAGE}
-              unit="Surface-water area (km²)"
+              unit="Surface-water area"
               note="Bar colours reflect valid satellite coverage per month."
               source={SOURCES.water.label}
               sourceUrl={SOURCES.water.url}
             />
             {waterIsMaterial && waterIntensitySeries.length > 0 && (
               <MiniStackedChart
-                title="Annual surface-water persistence by number of seasons with water (km²)"
+                title="Annual surface-water persistence by number of seasons with water"
                 rows={rowsOf(water.annual)}
                 xKey="year"
                 series={waterIntensitySeries.map(item => ({ ...item }))}
@@ -3295,7 +3846,14 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
               )}
             </div>
 
-            {landscapeUnits.length > 0 && <>
+            {report.landscape_water ? (
+              <LandscapeWaterSection
+                lw={report.landscape_water}
+                sectionNum="7.2"
+                geometry={report.aoi?.geometry}
+                hardRock={!!dominantAquifer && /basalt|granite|gneiss|schist|charnockite|crystalline|quartzite/i.test(dominantAquifer.name)}
+              />
+            ) : landscapeUnits.length > 0 ? <>
               <h4>7.2 Indicative landscape units</h4>
               <p className="report-runner-text">
                 Combining slope (below or above 15%) with the soil textures mapped in this area defines indicative landscape units for place-based planning. In this area {pctText(share(aoiArea - steepArea, aoiArea), 0)} of the land is below 15% slope and {pctText(steepShare, 0)} above it{dominantSoil ? `, and ${pctText(share(dominantSoil.area, soilTotal), 0)} of mapped soil is ${dominantSoil.name.toLowerCase()}` : ""}{(steepShare ?? 0) < 30 ? ", so the gentle units dominate" : (steepShare ?? 0) > 70 ? ", so the steep units dominate" : ", so both gentle and steep units are extensive"}.
@@ -3314,15 +3872,17 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
                 </table>
               </div>
               <p className="report-table-note">Joint slope–soil areas are not computed in this run; units are a screening framework, not a mapped classification.</p>
-            </>}
+            </> : null}
 
-            <h4>{landscapeUnits.length ? "7.3" : "7.2"} Water cycle and cross-indicator associations</h4>
+            <h4>{has72 ? "7.3" : "7.2"} Water cycle and cross-indicator associations</h4>
             <p className="report-runner-text">
               Rainfall and soil moisture come from reanalysis grids larger than the area, and groundwater from regional wells, so none of them varies within the area. They are therefore compared with surface water and green cover over time: first as an average seasonal cycle, then as monthly and year-to-year tests. Each card separates what the data show from what can be inferred and what it means on the ground.
             </p>
 
             {report.water_cycle && report.water_cycle.variables.length > 1 && <>
               <h5>Rainfall, soil moisture, surface water and groundwater compared</h5>
+              {waterCycleSeasonInsight(report.water_cycle) && <p className="report-runner-text">{waterCycleSeasonInsight(report.water_cycle)}</p>}
+              <WaterCycleSeasonsFigure cycle={report.water_cycle} />
               <p className="report-runner-text">
                 {(() => {
                   const vars = report.water_cycle!.variables;
@@ -3337,7 +3897,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
                     well && `well levels are highest in ${well.peak_month}${lag(well)}`,
                   ].filter(Boolean);
                   const lows = [deep && `deep soil moisture bottoms out in ${deep.trough_month}`, waterV && `surface water in ${waterV.trough_month}`, well && `wells are deepest in ${well.trough_month}`].filter(Boolean);
-                  return `${parts.join("; ")}.${lows.length ? ` At the other end of the cycle, ${lows.join(", ")}.` : ""} The gap between the rainfall peak and each later peak shows how long the landscape stores the monsoon.`;
+                  return `In the monthly means themselves (calendar below), ${parts.join("; ").replace(/^Rainfall/, "rainfall")}.${lows.length ? ` At the other end of the cycle, ${lows.join(", ")}.` : ""} The gap between the rainfall peak and each later peak shows how long the landscape stores the monsoon.`;
                 })()}
               </p>
               <WaterCycleFigure cycle={report.water_cycle} />
@@ -3373,7 +3933,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
               <p className="report-runner-text report-muted">No cross-indicator associations could be evaluated in this run. Relationships described in this chapter are qualitative and have not been tested.</p>
             )}
 
-            <h4>{landscapeUnits.length ? "7.4" : "7.3"} Key uncertainties</h4>
+            <h4>{has72 ? "7.4" : "7.3"} Key uncertainties</h4>
             <ul className="report-limits-list report-runner-text">
               <li><b>Spatial resolution mismatch:</b> overlaying 10 m land cover, 15 m terrain and coarse regional soil and climate grids introduces boundary uncertainty.</li>
               {gwInsideCount === 0 && gwUnique.length > 0 && <li><b>Subsurface data gap:</b> without on-site wells, surface runoff corridors cannot be linked directly to local aquifer recharge.</li>}
@@ -3473,11 +4033,13 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
                 </thead>
                 <tbody>
                   <tr><th>Land cover</th><td><a href={SOURCES.lulc.url} target="_blank" rel="noreferrer">{SOURCES.lulc.label}</a></td><td>Satellite observation (classified)</td><td>10 m</td><td>{yearSpan(area.years) ?? "Not available"}</td><td>Supervised optical classification</td></tr>
+                  <tr><th>Administrative boundaries</th><td><a href={DATASETS.survey_of_india.url} target="_blank" rel="noreferrer">{DATASETS.survey_of_india.name}</a></td><td>Administrative boundary reference</td><td>Vector</td><td>Static</td><td>Boundary overlay and administrative-unit locators</td></tr>
                   <tr><th>Soils &amp; aquifers</th><td><a href={SOURCES.aquifer.url} target="_blank" rel="noreferrer">India-WRIS / CGWB</a></td><td>Mapped survey (regional)</td><td>Polygon</td><td>Static</td><td>Vector clip &amp; area tabulation</td></tr>
                   <tr><th>Terrain &amp; runoff</th><td><a href={SOURCES.dtm.url} target="_blank" rel="noreferrer">Google GEM-15 DTM</a></td><td>Modelled (derived)</td><td>15 m</td><td>Static</td><td>D8 flow accumulation, slope &amp; TWI</td></tr>
                   <tr><th>Rainfall &amp; temperature</th><td><a href={SOURCES.era5.url} target="_blank" rel="noreferrer">Copernicus ERA5 / ERA5-Land</a></td><td>Reanalysis</td><td>~25 / 11 km</td><td>{periodText}</td><td>Area-weighted gridded reanalysis</td></tr>
                   <tr><th>Soil moisture</th><td><a href={SOURCES.era5Land.url} target="_blank" rel="noreferrer">Copernicus ERA5-Land</a></td><td>Reanalysis</td><td>~11 km</td><td>{periodText}</td><td>Volumetric water content by depth</td></tr>
                   <tr><th>Vegetation</th><td><a href={SOURCES.ndvi.url} target="_blank" rel="noreferrer">Sentinel-2 / TerraPulse NDVI</a></td><td>Derived indicator</td><td>10 m</td><td>{yearSpan(vegetation.years) ?? "Not available"}</td><td>Seasonal NDVI thresholding</td></tr>
+                  {hasCrop && <tr><th>Crop intensity</th><td><a href={SOURCES.ndvi.url} target="_blank" rel="noreferrer">Sentinel-2 / TerraPulse NDVI</a> × <a href={SOURCES.lulc.url} target="_blank" rel="noreferrer">ESRI 10 m Land Cover</a></td><td>Derived indicator</td><td>10 m</td><td>{yearSpan(cropRows.filter(row => row.cropland_km2 != null).map(row => row.year)) ?? "Not available"}{cropFallbackYears.length && cropFallbackMask != null ? ` (${cropFallbackYears.join(", ")} ${cropFallbackYears.length === 1 ? "uses" : "use"} ${cropFallbackMask} mask)` : ""}</td><td>Seasonal NDVI persistence masked to Crops class</td></tr>}
                   <tr><th>Surface water</th><td><a href={SOURCES.water.url} target="_blank" rel="noreferrer">Google Dynamic World</a></td><td>Satellite observation (classified)</td><td>10 m</td><td>{yearSpan(water.years) ?? "Not available"}</td><td>Seasonal water probability composite</td></tr>
                   <tr><th>Groundwater depth</th><td><a href={SOURCES.groundwater.url} target="_blank" rel="noreferrer">India-WRIS / CGWB network</a></td><td>Direct measurement (regional points)</td><td>Point</td><td>{gwPeriod ?? "Not available"}</td><td>Screened depth below ground (m bgl)</td></tr>
                   {rowsOf(groundwater.monthly).length > 0 && <tr><th>Groundwater elevation</th><td><a href={SOURCES.groundwater.url} target="_blank" rel="noreferrer">India-WRIS / CGWB network</a></td><td>Interpolated surface</td><td>Point → surface</td><td>{gwPeriod ?? "Not available"}</td><td>Inverse-distance-weighted interpolation (m AMSL)</td></tr>}
@@ -3528,6 +4090,27 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
                   </tbody>
                 </table>
               </div>
+            </>}
+
+            {report.landscape_water && <>
+              <h5>How candidate zones for water structures are identified</h5>
+              <p className="report-runner-text">
+                Section 7.2 screens the area with simple yes/no rules on three layers: wetness (Topographic Wetness Index classes), slope (from the 15 m terrain model) and how fast water percolates through the soil (texture grouped into fast, moderate and slow percolation; rocky or shallow soil is left out). Unlike weighted-overlay scores, which are the most common approach in published studies ({LITERATURE.ahmedReview.cite}; {LITERATURE.silva.cite}), the rules are applied per structure type, so each zone can be traced back to the conditions that put it there ({LITERATURE.mbilinyi.cite}). The slope limits sit inside the national guidance for each structure ({LITERATURE.imsd.cite}){report.landscape_water.has_landcover ? "; existing water bodies and built-up land are removed using the land-cover map" : ""}.
+              </p>
+              <div className="report-table-wrap">
+                <table className="report-table report-table-text">
+                  <caption>Screening rules for candidate zones and the guidance behind them</caption>
+                  <thead><tr><th>Structure type</th><th>Wetness</th><th>Slope</th><th>Soil</th><th>Basis</th></tr></thead>
+                  <tbody>
+                    <tr><th>Farm ponds, storage tanks</th><td>Very wet</td><td>Under 3%</td><td>Slow percolation (holds water at the surface)</td><td>Farm ponds on 0–5% slope with low-permeability soil ({LITERATURE.imsd.cite}; {LITERATURE.shashikumar.cite})</td></tr>
+                    <tr><th>Recharge pits, percolation tanks</th><td>Moderately or very wet</td><td>Under 5%</td><td>Fast or moderate percolation</td><td>Percolation ponds on gentle slopes with permeable soil ({LITERATURE.imsd.cite}); recharge priority from groundwater levels ({LITERATURE.cgwbPlan.cite})</td></tr>
+                    {report.landscape_water.has_corridors && <tr><th>Check dams, nala bunds, gully plugs</th><td>Main modelled runoff paths</td><td>1–15%</td><td>Any</td><td>Check dams on slopes under 15% ({LITERATURE.imsd.cite}); field survey of each channel ({LITERATURE.suhara.cite})</td></tr>}
+                  </tbody>
+                </table>
+              </div>
+              <p className="report-runner-text">
+                The zones have not been checked against existing structures for this area. Where locations of existing ponds or check dams are available, the share falling inside the candidate zones is a simple test of the rules, as done by Mahmoud et al. (2015).
+              </p>
             </>}
 
             {report.data_quality.not_assessed.length > 0 && (
@@ -3606,24 +4189,36 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
             <h4>Annex D. Glossary and abbreviations</h4>
             <dl className="report-evidence-definitions">
               <dt>Assessment area</dt><dd>The geographic boundary (area of interest, AOI) evaluated across all chapters.</dd>
+              <dt>Drain, drainage</dt><dd>Water flowing away over the surface as runoff, along slopes and channels.</dd>
               <dt>DTM</dt><dd>Digital Terrain Model: bare-earth surface elevation above mean sea level.</dd>
+              <dt>Holds moisture / holds water</dt><dd>Water kept in the soil (soil moisture) or kept at the surface (ponding), rather than draining or percolating away.</dd>
               <dt>m bgl</dt><dd>Metres below ground level: depth from the land surface to the water table, measured in a well.</dd>
               <dt>m AMSL</dt><dd>Metres above mean sea level: groundwater elevation, here interpolated between wells.</dd>
               <dt>NDVI</dt><dd>Normalized Difference Vegetation Index: spectral indicator of green photosynthetic activity.</dd>
+              <dt>Percolation</dt><dd>Water moving down through soil and rock towards groundwater; recharge pits and percolation tanks rely on it.</dd>
               <dt>Reanalysis</dt><dd>Gridded climate estimates combining weather models with observations; regional rather than local values.</dd>
               <dt>TWI</dt><dd>Topographic Wetness Index: terrain-based indicator of where water tends to accumulate.</dd>
             </dl>
 
             <h4>Annex E. References</h4>
+            <h5>Data sources</h5>
             <ol className="report-reference-list">
-              {report.references.map((reference, index) => {
-                const name = REFERENCE_NAMES[reference.name] ?? reference.name;
-                const url = reference.url || REFERENCE_URLS[name];
-                return <li key={`${reference.name}-${index}`}>
-                  {url ? <a href={url} target="_blank" rel="noreferrer">{name}</a> : <>{name} (link unavailable)</>}
-                </li>;
-              })}
+              {dataReferences.map((reference, index) => (
+                <li key={`${reference.key}-${index}`}>
+                  {reference.url ? <a href={reference.url} target="_blank" rel="noreferrer">{reference.name}</a> : <>{reference.name} (link unavailable)</>}
+                </li>
+              ))}
             </ol>
+            {methodReferences.length > 0 && <>
+              <h5>Methods, guidelines and literature</h5>
+              <ol className="report-reference-list report-reference-list-literature" start={dataReferences.length + 1}>
+                {methodReferences.map(ref => (
+                  <li key={ref.key}>
+                    {ref.text}{ref.url ? <> <a href={ref.url} target="_blank" rel="noreferrer">{ref.url.replace(/^https?:\/\//, "")}</a></> : null}
+                  </li>
+                ))}
+              </ol>
+            </>}
           </section>
 
           <footer className="report-footer">

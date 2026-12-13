@@ -1,10 +1,12 @@
+import { DATASETS } from "./lib/references";
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { CSSProperties, FormEvent } from "react";
 import L from "leaflet";
 import { get, post, upload, preview, terrainPreview, areaProfilePreview, searchPlaces, ApiError } from "./api";
 import Logo from "./components/Logo";
 import MapView, { CoverageLayer, Overlay, SearchLocation, TerrainOverlay } from "./components/MapView";
-import type { CatchmentFeature, GroundwaterStationPoint, ProfileVector, RunoffFeature, RunoffNetwork } from "./components/MapView";
+import type { CatchmentFeature, GroundwaterStationPoint, ProfileVector, RunoffFeature, RunoffNetwork, VectorOverlay } from "./components/MapView";
+import VectorOverlayControls from "./components/VectorOverlayControls";
 import RunoffControls from "./components/RunoffControls";
 import { BOUNDARY_LEVELS, BOUNDARY_STYLES, CSS_LINE_TYPES } from "./boundaryStyles";
 import type { BoundaryTileManifest } from "./components/AdministrativeBoundaryTiles";
@@ -246,6 +248,7 @@ export default function App() {
   const closeReportName = useCallback(() => setReportNameOpen(false), []);
   const [panelWidth, setPanelWidth] = useState(45); const resizing = useRef(false);
   const fileInput = useRef<HTMLInputElement>(null);
+  const [vectorOverlays, setVectorOverlays] = useState<VectorOverlay[]>([]);
   const searchPanel = useRef<HTMLDivElement>(null);
   const helpPanel = useRef<HTMLDivElement>(null);
   const basemapToggle = useRef<HTMLButtonElement>(null);
@@ -1079,6 +1082,7 @@ export default function App() {
   const finishResize = () => { resizing.current = false; document.body.style.cursor = ""; document.body.style.userSelect = ""; };
 
   const basemap = useMemo(() => cfg?.basemaps.find((b: any) => b.id === basemapId) ?? cfg?.basemaps[0], [cfg, basemapId]);
+  const zoomFallback = useMemo(() => basemap?.zoom_fallback ? cfg?.basemaps.find((b: any) => b.id === basemap.zoom_fallback) ?? null : null, [cfg, basemap]);
   const areaProfileBusy = !!(areaProfileAnalysis && ["queued", "running"].includes(areaProfileAnalysis.status));
   const busy = submitting || areaProfileBusy || groundwaterRefresh?.status === "loading" || !!(analysisBatch && ["queued", "running"].includes(analysisBatch.status)) || [vegetationAnalysis, waterAnalysis, terrainAnalysis].some(analysis => analysis && !DONE.includes(analysis.status));
   const canRun = !!geom && y0 !== "" && y1 !== "" && y0 <= y1 && !busy && store?.ready && cfg?.selective_analysis === true && selectedAnalyses.length > 0;
@@ -1183,7 +1187,7 @@ export default function App() {
             {searchResults.map((result, index) => <button key={`${result.lat}:${result.lon}:${index}`} type="button" role="option" aria-selected={searchLocation?.lat === result.lat && searchLocation?.lon === result.lon} onClick={() => selectSearchResult(result)}>
               <span>{result.name}</span><small>{result.inside_region ? "Inside available region" : "Outside available region"}</small>
             </button>)}
-            <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">Search by OpenStreetMap</a>
+            <a href={DATASETS.openstreetmap.url} target="_blank" rel="noreferrer">Search by OpenStreetMap</a>
           </div>}
         </div>}
       </div>
@@ -1316,6 +1320,8 @@ export default function App() {
               </label>
             </section>}
             <section className="layer-legend-panel" aria-label="Map layers and legend">
+              <VectorOverlayControls overlays={vectorOverlays} onChange={setVectorOverlays}
+                onZoom={([west, south, east, north]) => map.current?.fitBounds([[south, west], [north, east]], { padding: [24, 24], maxZoom: 15 })} />
               {layers && <>
                 <div className="vegetation-legend-heading">
                   <span className="layer-group-title muted layer-legend-title">Analysis layers</span>
@@ -1426,8 +1432,8 @@ export default function App() {
             </section>
           </aside>
           <div className="map-canvas">
-            <MapView nav={cfg.nav_bounds as Box} region={cfg.region_bounds as Box} basemap={basemap} aoi={geom}
-              profileVectors={visibleProfileVectors}
+            <MapView nav={cfg.nav_bounds as Box} region={cfg.region_bounds as Box} basemap={basemap} zoomFallback={zoomFallback} onBasemapChange={setBasemapId} aoi={geom}
+              profileVectors={visibleProfileVectors} vectorOverlays={vectorOverlays}
               vegetationOverlay={mapDisplayMode === "timeline" && vegetationVisible && vegetationOverlay ? { ...vegetationOverlay, opacity } : null}
               waterOverlay={mapDisplayMode === "timeline" && waterVisible && waterOverlay ? { ...waterOverlay, opacity } : null}
               areaProfileOverlay={mapDisplayMode === "timeline" && areaProfileVisible && areaProfileOverlay ? { ...areaProfileOverlay, opacity } : null}

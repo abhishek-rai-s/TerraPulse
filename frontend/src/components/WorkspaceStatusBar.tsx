@@ -69,8 +69,8 @@ export default function WorkspaceStatusBar({ lastUpdated, view, downloadSummary,
           </> : <>
           <span><i className="coverage-swatch coverage-1" />&lt;2 years</span>
           <span><i className="coverage-swatch coverage-2" />2–&lt;4</span>
-          <span><i className="coverage-swatch coverage-4" />4–&lt;7</span>
-          <span><i className="coverage-swatch coverage-7" />7+</span>
+          <span><i className="coverage-swatch coverage-4" />4–&lt;8</span>
+          <span><i className="coverage-swatch coverage-8" />8+</span>
           </>}
         </div>}
         {coverageVisible && coverageMessage && <span className="coverage-message" role="status">{coverageMessage}</span>}

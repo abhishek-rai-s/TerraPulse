@@ -22,6 +22,7 @@ from pyproj import CRS, Transformer
 import rasterio
 from shapely import transform as shapely_transform
 from shapely.geometry import Point, shape
+from . import references
 from .dates import month_bounds, months_between
 from .terrain_source import Gem15Catalog, TerrainCellStore, GEM15_VERTICAL_DATUM
 
@@ -666,5 +667,5 @@ class GroundwaterService:
         return {"monthly": monthly, "stations": data, "annual_station_values": annual_station_values,
                 "change": change, "processing_version": GROUNDWATER_PROCESSING_VERSION,
                 "aoi_reference": {"latitude":lat0,"longitude":lon0},
-                "source": {"name":"India-WRIS Ground Water Level", "url":API_URL,
+                "source": {"id": "india_wris_groundwater", "name": references.name("india_wris_groundwater"), "url": references.url("india_wris_groundwater"),
                            "method":"HGZ retained; GGZ sign converted; datatype-specific contradictory signs excluded."}}
