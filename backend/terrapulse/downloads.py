@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 import zipfile
 from pathlib import Path
@@ -64,6 +65,10 @@ def _export_zip(S, row):
     return candidates[-1] if row["export_status"] == "ready" and candidates else None
 
 
+# one class raster per month, e.g. water_class_2020-01.tif (seasonal rasters start with "seasonal_")
+MONTHLY_RASTER = re.compile(r"(vegetation|water)_class_\d{4}-\d{2}\.tif")
+
+
 def _add_export_rasters(archive, S, row, dataset):
     source = _export_zip(S, row)
     if source is None:
@@ -72,6 +77,9 @@ def _add_export_rasters(archive, S, row, dataset):
         for info in bundle.infolist():
             parts = info.filename.split("/")
             if info.is_dir() or "rasters" not in parts[:-1]:
+                continue
+            # ZIPs prepared before monthly rasters were switched off still contain them
+            if not S.export.include_monthly_rasters and MONTHLY_RASTER.fullmatch(parts[-1]):
                 continue
             archive.writestr(f"{dataset}/rasters/{parts[-1]}", bundle.read(info), compress_type=zipfile.ZIP_STORED)
 

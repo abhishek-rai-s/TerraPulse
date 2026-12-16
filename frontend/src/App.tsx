@@ -4,6 +4,7 @@ import type { CSSProperties, FormEvent } from "react";
 import L from "leaflet";
 import { get, post, upload, preview, terrainPreview, areaProfilePreview, searchPlaces, ApiError } from "./api";
 import Logo from "./components/Logo";
+import StartupScreen from "./components/StartupScreen";
 import MapView, { CoverageLayer, Overlay, SearchLocation, TerrainOverlay } from "./components/MapView";
 import type { CatchmentFeature, GroundwaterStationPoint, ProfileVector, RunoffFeature, RunoffNetwork, VectorOverlay } from "./components/MapView";
 import VectorOverlayControls from "./components/VectorOverlayControls";
@@ -23,7 +24,13 @@ import { comparisonLeftCandidates, findAvailablePeriod } from "./lib/comparison"
 import { chartDecimalPlaces, chartNumber, formatMeasurement, storeChip } from "./lib/format";
 import { parseCoordinateSearch } from "./lib/coordinates";
 
-const KINDS: [string, string][] = [["class", "Monthly"], ["season", "Season"], ["annual", "Annual"]];
+const KINDS: [string, string][] = [["annual", "Annual"], ["season", "Season"]];
+const BACKEND_RETRY_MS = 1000;
+const BACKEND_SLOW_MS = 60_000; // after this the startup screen also says how to check the backend
+/** No answer at all, or the dev proxy's bare 5xx: the backend is still starting. Its own errors carry a code. */
+function backendNotReady(error: unknown) {
+  return !(error instanceof ApiError) || (error.http >= 500 && error.code === "error");
+}
 const DONE = ["completed", "failed", "interrupted"];
 const ANALYSES = [
   { id: "area_profile", label: "Site Profile" },
@@ -95,12 +102,6 @@ export function fiveStageProgress(batch: Pick<AnalysisBatch, "step" | "status" |
   return { percent: Math.min(maximum, Math.floor((batchUnits + Number(groundwaterDone) + groundwaterFraction) * 100 / selected.length)),
     completed: completed + Number(groundwaterDone) };
 }
-function mapLayer(product: string, kind: string, period: string) {
-  if (product !== "water") return `${kind}:${period}`;
-  if (kind === "annual") return `annual:${period}`;
-  if (kind === "season") return `season:${period}`;
-  return `class:${period}`;
-}
 function defaultComparisonPeriods(kind: string, periods: string[]): [string, string] {
   const latest = periods[periods.length - 1] ?? "";
   return [comparisonLeftCandidates(kind, periods, latest)[0] ?? latest, latest];
@@ -151,7 +152,7 @@ export function ContourToggle({ interval, visible, onChange }: {
 }
 
 export default function App() {
-  const [cfg, setCfg] = useState<any>(null); const [fatal, setFatal] = useState(""); const [store, setStore] = useState<any>(null);
+  const [cfg, setCfg] = useState<any>(null); const [fatal, setFatal] = useState(""); const [startupProblem, setStartupProblem] = useState(""); const [store, setStore] = useState<any>(null);
   const [draw, dispatch] = useReducer(reduce, initial);
   const [geom, setGeom] = useState<any>(null); const [info, setInfo] = useState<any>(null); const [aoiErr, setAoiErr] = useState("");
   const [y0, setY0] = useState<number | "">(""); const [y1, setY1] = useState<number | "">("");
@@ -205,7 +206,7 @@ export default function App() {
   const [runErr, setRunErr] = useState("");
   const [basemapId, setBasemapId] = useState(""); const [layers, setLayers] = useState<any>(null);
   const [showBasemaps, setShowBasemaps] = useState(false);
-  const [kind, setKind] = useState("class"); const [sel, setSel] = useState(""); const [opacity, setOpacity] = useState(0.85);
+  const [kind, setKind] = useState("annual"); const [sel, setSel] = useState(""); const [opacity, setOpacity] = useState(0.85);
   const [mapDisplayMode, setMapDisplayMode] = useState<"timeline" | "compare">("timeline");
   const [showPeriodControls, setShowPeriodControls] = useState(false);
   const [compareLeftPeriod, setCompareLeftPeriod] = useState(""); const [compareRightPeriod, setCompareRightPeriod] = useState("");
@@ -257,7 +258,25 @@ export default function App() {
   const opacityPopover = useRef<HTMLDivElement>(null);
   const analysisChoices = useRef<HTMLDivElement>(null);
 
-  useEffect(() => { get("/api/config").then(c => { setCfg(c); setStore(c.store); setBasemapId(c.default_basemap); setY0(Math.max(c.start_year, c.water_start_year ?? c.start_year)); setY1(new Date().getFullYear()); }).catch(e => setFatal(e.message)); }, []);
+  useEffect(() => {
+    let stopped = false; let timer: number | undefined;
+    const started = Date.now();
+    const load = async () => {
+      try {
+        const c = await get("/api/config");
+        if (stopped) return;
+        setCfg(c); setStore(c.store); setBasemapId(c.default_basemap); setY0(Math.max(c.start_year, c.water_start_year ?? c.start_year)); setY1(new Date().getFullYear());
+      } catch (error) {
+        if (stopped) return;
+        const message = error instanceof Error ? error.message : "no response";
+        if (!backendNotReady(error)) { setFatal(message); return; }
+        if (Date.now() - started >= BACKEND_SLOW_MS) setStartupProblem(message);
+        timer = window.setTimeout(load, BACKEND_RETRY_MS);
+      }
+    };
+    void load();
+    return () => { stopped = true; window.clearTimeout(timer); };
+  }, []);
   useEffect(() => { const h = setInterval(() => get("/api/store/status").then(setStore).catch(() => {}), 8000); return () => clearInterval(h); }, []);
   useEffect(() => {
     if (!analysisChoicesOpen) return;
@@ -719,8 +738,9 @@ export default function App() {
       // Switching product tabs keeps the current map state once layers are loaded.
       if (layersLoaded.current) { setLayers(l); return; }
       layersLoaded.current = true;
-      setLayers(l); setSel(current => current || l.months[l.months.length - 1] || "");
-      const [left, right] = defaultComparisonPeriods("class", l.months);
+      const years: string[] = l.years.map(String);
+      setLayers(l); setSel(current => current || years[years.length - 1] || "");
+      const [left, right] = defaultComparisonPeriods("annual", years);
       setCompareLeftPeriod(left); setCompareRightPeriod(right); setMapDisplayMode("timeline");
     }).catch(() => {});
   }, [a?.id, a?.status]);
@@ -735,11 +755,11 @@ export default function App() {
     setPlaying(false); setKind("annual"); setSel(String(defaultProfileYear));
     setVegetationVisible(false); setWaterVisible(false); setAreaProfileVisible(true);
   }, [areaProfileAnalysis?.id, areaProfileAnalysis?.status, defaultProfileYear]); // eslint-disable-line
-  const mapLayers = layers ?? (areaProfileVisible && profileYears.length ? { years: [], months: [], seasons: [] } : null);
+  const mapLayers = layers ?? (areaProfileVisible && profileYears.length ? { years: [], seasons: [] } : null);
   const options: string[] = useMemo(
     () => !mapLayers ? [] : kind === "annual"
       ? [...new Set<number>([...mapLayers.years, ...(areaProfileVisible ? profileYears : [])])].sort((a, b) => a - b).map(String)
-      : kind === "season" ? mapLayers.seasons : mapLayers.months,
+      : mapLayers.seasons,
     [layers, kind, areaProfileVisible, areaProfileAnalysis?.result?.years],
   );
   useEffect(() => { if (mapLayers && !options.includes(sel)) setSel(options[options.length - 1] ?? ""); }, [layers, options, sel]);
@@ -759,7 +779,7 @@ export default function App() {
     const resolveDefaults = async () => {
       const isAvailable = async (period: string) => {
         try {
-          const image = await preview(a.id, mapLayer(a.product, kind, period));
+          const image = await preview(a.id, `${kind}:${period}`);
           URL.revokeObjectURL(image.url);
           return true;
         } catch (error) {
@@ -801,7 +821,7 @@ export default function App() {
     void Promise.all(products.map(async ({ product, analysis }) => {
       let image: Awaited<ReturnType<typeof preview>> | null = null;
       try {
-        if (analysis?.status === "completed") image = await preview(analysis.id, mapLayer(product, kind, sel));
+        if (analysis?.status === "completed") image = await preview(analysis.id, `${kind}:${sel}`);
       } catch (error) {
         if (!(error instanceof ApiError && error.code === "layer_not_found")) {
           errors.push(`${product === "water" ? "Surface Water" : "Vegetation"}: ${error instanceof Error ? error.message : "Could not load the map layer."}`);
@@ -993,8 +1013,8 @@ export default function App() {
     setCompareOverlays(null); setCompareLegends(null); setCompareError("");
     const requests: Promise<{ product: string; left: PromiseSettledResult<Awaited<ReturnType<typeof preview>> | null>; right: PromiseSettledResult<Awaited<ReturnType<typeof preview>> | null> }>[] = completed.map(async ([product, analysis]) => {
       const [left, right] = await Promise.allSettled([
-        preview(analysis!.id, mapLayer(product, kind, compareLeftPeriod)),
-        preview(analysis!.id, mapLayer(product, kind, compareRightPeriod)),
+        preview(analysis!.id, `${kind}:${compareLeftPeriod}`),
+        preview(analysis!.id, `${kind}:${compareRightPeriod}`),
       ]);
       return { product, left, right };
     });
@@ -1133,8 +1153,8 @@ export default function App() {
     };
   }, [analysisBatch?.id, analysisBatch?.run_id, analysisBatch?.status, showAnalysisPanel,
     vegetationAnalysis?.result, waterAnalysis?.result, terrainAnalysis?.result]);
-  if (fatal) return <div style={{ padding: 32 }}><h2>Backend not reachable</h2><p className="err">{fatal}</p><p>Start it with <code>scripts\start-backend.ps1</code>, then reload.</p></div>;
-  if (!cfg || !basemap) return <div style={{ padding: 32 }} className="muted">Loading…</div>;
+  if (fatal) return <div style={{ padding: 32 }}><h2>TerraPulse could not start</h2><p className="err">{fatal}</p><p>Check the backend window for details, then reload.</p></div>;
+  if (!cfg || !basemap) return <StartupScreen problem={startupProblem} />;
 
   const productLabel = (product: string) => product === "water" ? "Surface Water" : product === "terrain" ? "Terrain" : "Vegetation";
   const legacyBatch = analysisBatch?.sequence_version === 1;
@@ -1314,7 +1334,7 @@ export default function App() {
             {layers && <section className="map-period-selector" aria-label="Map period">
               <label className="layer-period-label">
                 <span>Map period</span>
-                <select value={kind} onChange={event => { setPlaying(false); setKind(event.target.value); }} aria-label="Month, season, or year">
+                <select value={kind} onChange={event => { setPlaying(false); setKind(event.target.value); }} aria-label="Season or year">
                   {KINDS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
                 </select>
               </label>

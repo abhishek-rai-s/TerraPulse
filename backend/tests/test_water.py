@@ -1,5 +1,6 @@
 import datetime as dt
 import io
+import json
 import zipfile
 from types import SimpleNamespace
 import numpy as np
@@ -255,6 +256,9 @@ def test_water_analysis_uses_shared_cell_cache_and_durable_analysis_job(tmp_path
 
     service.water_store.discover = discover
     service.water_store.read_month = read_month
+    # another area's cached cell must not be opened for, or listed in, this analysis's metadata
+    service.db.put_cell_product(S.grid.version, "other-area-cell", "2020-01", service.water_store.product_hash,
+                                "valid", "", 10000, 10000, ["other-scene"], [], 0, product="water")
     client = TestClient(app)
     submitted = client.post("/api/water/analyses", json={
         "geometry": geometry, "start_year": 2020, "end_year": 2020,
@@ -262,6 +266,11 @@ def test_water_analysis_uses_shared_cell_cache_and_durable_analysis_job(tmp_path
     assert submitted.status_code == 202, submitted.text
     analysis_id = submitted.json()["id"]
     service.wait(analysis_id)
+    coverage = json.loads((S.analyses_dir / analysis_id / "metadata.json").read_text())["source_coverage"]
+    cells = {service.grid.cell_id(ix, iy) for ix, iy, _, _ in service.water_store.request_cells(geometry)}
+    assert {(item["cell_id"], item["month"]) for item in coverage} == {
+        (cell, f"2020-{month:02d}") for cell in cells for month in range(1, 13)}
+    assert {image for item in coverage for image in item["source_image_ids"]} == {scene.id for scene in scenes}
 
     response = client.get(f"/api/analyses/{analysis_id}")
     assert response.status_code == 200
@@ -319,6 +328,22 @@ def test_water_analysis_uses_shared_cell_cache_and_durable_analysis_job(tmp_path
             "monthly.csv", "seasonal.csv", "annual.csv", "metadata.json", "aoi.geojson",
             "rasters/annual_water_intensity_2020.tif",
         )}
-        expected.update(root + f"rasters/water_class_2020-{month:02d}.tif" for month in range(1, 13))
         expected.update(root + f"rasters/seasonal_water_class_2020_{season}.tif" for season in SEASON_MONTHS)
         assert names == expected
+
+    # a ZIP prepared while monthly rasters were on is still reused, without its monthly rasters
+    with zipfile.ZipFile(S.analyses_dir / analysis_id / f"terrapulse_water_{analysis_id}_2020-2020_classes.zip", "a") as bundle:
+        bundle.writestr(root + "rasters/water_class_2020-01.tif", b"old")
+    download = client.post("/api/downloads", json={
+        "items": {"water": ["csv", "raster"]}, "analyses": {"water": analysis_id}})
+    assert download.status_code == 200, download.text
+    with zipfile.ZipFile(io.BytesIO(download.content)) as bundle:
+        names = set(bundle.namelist())
+    assert "water/water_monthly.csv" in names and "water/rasters/seasonal_water_class_2020_WN.tif" in names
+    assert not [name for name in names if "/water_class_" in name]
+
+    S.export.include_monthly_rasters = True
+    assert client.post(f"/api/analyses/{analysis_id}/export").status_code == 202
+    service.wait(f"{analysis_id}-x")
+    with zipfile.ZipFile(io.BytesIO(client.get(f"/api/analyses/{analysis_id}/download/zip").content)) as bundle:
+        assert {root + f"rasters/water_class_2020-{month:02d}.tif" for month in range(1, 13)} <= set(bundle.namelist())

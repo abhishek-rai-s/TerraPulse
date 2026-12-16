@@ -46,10 +46,17 @@ gee_collection = "COPERNICUS/S2_SR_HARMONIZED"
 high_ndvi_threshold = 0.40        # per month we store how many valid observations exceed this
 
 [classification]                  # applied when a user runs an analysis (no re-download needed)
+# One test for a month and for a season (season = its months combined: highest max NDVI, summed counts;
+# observations are one per day). A year counts its vegetated seasons (0-4); no data = no valid observation.
+# rule = "max_count":  n >= 2: max NDVI > max_ndvi_threshold AND >= min_high_ndvi_observations observations
+#                      above ndvi.high_ndvi_threshold;  n == 1: max NDVI > max_ndvi_threshold.
+# rule = "amplitude":  earlier rule; max_count plus max - min NDVI > amplitude_threshold (n >= 2).
+rule = "max_count"
 max_ndvi_threshold = 0.45
+min_high_ndvi_observations = 2
+# The settings below apply to rule = "amplitude" only.
 amplitude_threshold = 0.20
 min_ndvi_threshold = 0.40
-min_high_ndvi_observations = 2
 require_min_ndvi = false          # optional extra rule: also require min NDVI >= min_ndvi_threshold
 
 [water]                           # classification-only settings; threshold changes reuse monthly source metrics
@@ -88,7 +95,7 @@ request_timeout_seconds = 60
 max_locations_per_request = 20
 
 [export]
-include_monthly_rasters = true    # ZIP bundle: one class GeoTIFF per month (many files for long periods)
+include_monthly_rasters = false   # true: vegetation and water downloads also get one class GeoTIFF per month (monthly CSVs are always included)
 
 [server]
 host = "127.0.0.1"

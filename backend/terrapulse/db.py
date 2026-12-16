@@ -379,13 +379,15 @@ class DB:
                 "GROUP BY cell_id, substr(month,1,4) ORDER BY cell_id, year")
         return self.q(sql, tuple(args))
 
-    def cell_product_versions(self, grid_version, cell_ids, first_month, last_month, product_hash):
+    def cell_product_versions(self, grid_version, cell_ids, first_month, last_month, product_hash, provenance=False):
+        """Cached cell-months for these cells and months; provenance adds each one's scene IDs and warnings."""
+        extra = ",scene_ids,warnings" if provenance else ""
         results = []
         for offset in range(0, len(cell_ids), 400):
             batch = cell_ids[offset:offset+400]
             if not batch: continue
             marks = ",".join("?" for _ in batch)
-            results.extend(self.q(f"SELECT cell_id,month,status,storage_path,covered_pixels,processed_at FROM cell_products "
+            results.extend(self.q(f"SELECT cell_id,month,status,storage_path,covered_pixels,processed_at{extra} FROM cell_products "
                 f"WHERE grid_version=? AND product_hash=? AND cell_id IN ({marks}) AND month BETWEEN ? AND ? ORDER BY month,cell_id",
                 (grid_version, product_hash, *batch, first_month, last_month)))
         return results

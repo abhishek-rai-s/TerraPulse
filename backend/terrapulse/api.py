@@ -24,7 +24,7 @@ from .groundwater import GroundwaterCancelled, GroundwaterService
 from .boundary_tiles import BoundaryTilesNotBuiltError, active_manifest, archive_path
 from .climatology import OpenMeteoClimateService, OpenMeteoService, SOIL_MOISTURE_VARIABLES
 from .climate_config import OpenMeteoConfig
-from .analysis import ANALYSIS_SELECTIONS, AnalysisService, AnalysisError, HAVE, prepare, normalize_aoi, render_layer, layer_catalog, supported_aoi
+from .analysis import ANALYSIS_SELECTIONS, AnalysisService, AnalysisError, HAVE, prepare, normalize_aoi, render_layer, layer_catalog, supported_aoi, analysis_thresholds
 from .cli import setup_logging
 from .db import DB, hash_json
 from .public_access import PublicAccessMiddleware, public_mode_enabled
@@ -986,7 +986,7 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
                     return None
                 land_cover[year] = _assemble_year(S, grid, db, LULCProvider(settings=S), cache_keys[year], year, cells, ctx, [])
             statuses = {month["month"]: month["status"] for month in veg_result.get("monthly", [])}
-            th = S.thresholds()
+            th = analysis_thresholds(S, veg_row["id"])
             # the vegetation analysis saves each year's season-count map; older analyses rebuild it once from
             # the monthly store (slow: every month of every year is re-read) and save it for next time
             vegetation = {}
@@ -1857,7 +1857,7 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
                 from .water import water_layer_image
                 png, b, lg = water_layer_image(S, svc.water_store, ctx_of(r), layer, statuses)
             else:
-                png, b, lg = render_layer(S, store, ctx_of(r), layer, statuses, today)
+                png, b, lg = render_layer(S, store, ctx_of(r), layer, statuses, today, analysis_thresholds(S, aid))
         except (AnalysisError, KeyError, ValueError) as e: err(404, "layer_not_found", str(e))
         return Response(png, media_type="image/png", headers={"X-Bounds": json.dumps(b), "X-Legend": json.dumps(lg), "Cache-Control": "private, max-age=120"})
 

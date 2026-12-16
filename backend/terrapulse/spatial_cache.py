@@ -275,6 +275,13 @@ class CellRasterStore:
                 if mask.any(): cells.append((ix, iy, cellgrid, mask))
         return cells
 
+    def aoi_products(self, geometry, labels):
+        """Cached cell-months the AOI uses, with provenance (the cache also holds every other area's cells)."""
+        if not labels: return []
+        cell_ids = [self.grid.cell_id(ix, iy) for ix, iy, _, _ in self.request_cells(geometry)]
+        return self.db.cell_product_versions(
+            self.S.grid.version, cell_ids, labels[0], labels[-1], self.product_hash, provenance=True)
+
     def ensure_request(self, geometry, labels, progress=lambda *args: None, today=None):
         cells = self.request_cells(geometry)
         if not cells: raise SpatialCacheError("The AOI does not overlap the India grid")

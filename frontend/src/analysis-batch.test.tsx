@@ -613,7 +613,7 @@ describe("ordered analysis batch", () => {
         if (path.includes("lon=1")) throw new mocks.ApiError("invalid_point", "Cached raster is invalid", 422);
         return new Promise(resolve => { mocks.releaseProfilePoint = resolve; });
       }
-      if (path.endsWith("/layers")) return { months: ["2020-01", "2021-01"], seasons: [], years: [2020, 2021] };
+      if (path.endsWith("/layers")) return { months: ["2020-01", "2021-01"], seasons: ["2020-WN", "2021-WN"], years: [2020, 2021] };
       throw new Error(`Unexpected GET ${path}`);
     });
     mocks.terrainPreview.mockImplementation(async (_id: string, layer: string) => layer === "twi_class"
@@ -712,7 +712,7 @@ describe("ordered analysis batch", () => {
     mocks.phase = 1;
     await screen.findByRole("checkbox", { name: "Vegetation (m)" }, { timeout: 5000 });
     fireEvent.click(screen.getByRole("button", { name: "Show timelapse and compare controls" }));
-    expect((screen.getByRole("combobox", { name: "Month, season, or year" }) as HTMLSelectElement).value).toBe("annual");
+    expect((screen.getByRole("combobox", { name: "Season or year" }) as HTMLSelectElement).value).toBe("annual");
     expect((screen.getByRole("combobox", { name: "Period" }) as HTMLSelectElement).value).toBe("2025");
     expect(mocks.map.fitBounds).toHaveBeenCalledTimes(1);
     await screen.findByText("3/5 finished · Ongoing process: Surface Water, Groundwater · Groundwater groups 1/2, API pages 3 · Queued: None", {}, { timeout: 5000 });
@@ -727,14 +727,14 @@ describe("ordered analysis batch", () => {
     expect(screen.getByTestId("map-layers").getAttribute("data-water")).toBe("false");
     expect(screen.queryByRole("button", { name: "Run Area Profile" })).toBeNull();
     fireEvent.click(landCover);
-    expect((screen.getByRole("combobox", { name: "Month, season, or year" }) as HTMLSelectElement).value).toBe("annual");
-    fireEvent.change(screen.getByRole("combobox", { name: "Month, season, or year" }), { target: { value: "class" } });
-    fireEvent.change(screen.getByRole("combobox", { name: "Period" }), { target: { value: "2020-01" } });
+    expect((screen.getByRole("combobox", { name: "Season or year" }) as HTMLSelectElement).value).toBe("annual");
+    fireEvent.change(screen.getByRole("combobox", { name: "Season or year" }), { target: { value: "season" } });
+    fireEvent.change(screen.getByRole("combobox", { name: "Period" }), { target: { value: "2020-WN" } });
     expect(screen.getByTestId("map-layers").getAttribute("data-profile")).toBe("false");
     fireEvent.click(screen.getByRole("button", { name: "Play timeline" }));
     fireEvent.click(landCover);
     expect(screen.getByRole("button", { name: "Play timeline" })).toBeTruthy();
-    expect((screen.getByRole("combobox", { name: "Month, season, or year" }) as HTMLSelectElement).value).toBe("annual");
+    expect((screen.getByRole("combobox", { name: "Season or year" }) as HTMLSelectElement).value).toBe("annual");
     expect((screen.getByRole("combobox", { name: "Period" }) as HTMLSelectElement).value).toBe("2025");
     fireEvent.change(screen.getByRole("combobox", { name: "Period" }), { target: { value: "2021" } });
     await waitFor(() => expect(mocks.areaProfilePreview).toHaveBeenCalledWith("p", 2021, null));
@@ -763,11 +763,11 @@ describe("ordered analysis batch", () => {
     fireEvent.change(screen.getByRole("combobox", { name: "Left comparison period" }), { target: { value: "2020" } });
     fireEvent.change(screen.getByRole("combobox", { name: "Right comparison period" }), { target: { value: "2021" } });
     await waitFor(() => expect(screen.getByTestId("map-layers").getAttribute("data-profile-compare")).toBe("true"));
-    fireEvent.change(screen.getByRole("combobox", { name: "Month, season, or year" }), { target: { value: "class" } });
-    expect((screen.getByRole("combobox", { name: "Month, season, or year" }) as HTMLSelectElement).value).toBe("class");
+    fireEvent.change(screen.getByRole("combobox", { name: "Season or year" }), { target: { value: "season" } });
+    expect((screen.getByRole("combobox", { name: "Season or year" }) as HTMLSelectElement).value).toBe("season");
     fireEvent.click(landCover);
     fireEvent.click(landCover);
-    expect((screen.getByRole("combobox", { name: "Month, season, or year" }) as HTMLSelectElement).value).toBe("annual");
+    expect((screen.getByRole("combobox", { name: "Season or year" }) as HTMLSelectElement).value).toBe("annual");
     expect((screen.getByRole("combobox", { name: "Right comparison period" }) as HTMLSelectElement).value).toBe("2025");
     await waitFor(() => expect(screen.getByTestId("map-layers").getAttribute("data-profile-compare")).toBe("true"));
     mocks.finished = true;

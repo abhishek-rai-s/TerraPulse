@@ -235,10 +235,6 @@ function WaterResults({ result }: { result: any }) {
   const annual = result.annual ?? [];
   return <div className="water-results">
     {coverageKpis(result, "water_km2", "water")}
-    <ExpandableChart className="chartbox" title="Seasonal | Surface Water Area (km²)"><h4>Seasonal | Surface Water Area (km²)</h4>
-      <SeasonalAreaChart rows={result.seasonal ?? []} keyName="water_km2" palette={WATER_SEASON_COL} noDataColor={WATER_MONTHLY_COVERAGE.none.color} yLabel="Water area (km²)" height={210} tooltip={<SeasonalWaterTooltip />} />
-      <div className="muted" style={{ fontSize: 11 }}>Seasonal Definitions: Winter (WN: Jan–Feb), Summer (SM: Mar–May), Monsoon (MO: Jun–Sep), and Post-Monsoon (PM: Oct–Dec).</div>
-    </ExpandableChart>
     <ExpandableChart className="chartbox" title="Annual | Surface Water Intensity Area (km²)"><h4>Annual | Surface Water Intensity Area (km²)</h4>
       <div className="chart-expandable-plot" style={{ height: 230 }}><ResponsiveContainer><BarChart data={annual}>{grid}
         <XAxis dataKey="year" tick={tick} height={45} label={chartXAxisLabel("Year")} /><YAxis tick={tick} width={85} tickFormatter={value => axisTickNumber(Number(value))} label={chartYAxisLabel("Area (km²)")} {...intensityAxisProps(result.aoi?.area_km2)} /><Tooltip content={<AnnualWaterTooltip />} />
@@ -248,6 +244,10 @@ function WaterResults({ result }: { result: any }) {
         {WATER_INTENSITY.map(item => <span key={item.key}><i style={{ background: item.color }} />{item.label}</span>)}
       </div>
       <div className="muted" style={{ fontSize: 11 }}>Bars show the full analysed area in km².</div>
+    </ExpandableChart>
+    <ExpandableChart className="chartbox" title="Seasonal | Surface Water Area (km²)"><h4>Seasonal | Surface Water Area (km²)</h4>
+      <SeasonalAreaChart rows={result.seasonal ?? []} keyName="water_km2" palette={WATER_SEASON_COL} noDataColor={WATER_MONTHLY_COVERAGE.none.color} yLabel="Water area (km²)" height={210} tooltip={<SeasonalWaterTooltip />} />
+      <div className="muted" style={{ fontSize: 11 }}>Seasonal Definitions: Winter (WN: Jan–Feb), Summer (SM: Mar–May), Monsoon (MO: Jun–Sep), and Post-Monsoon (PM: Oct–Dec).</div>
     </ExpandableChart>
     <ExpandableChart className="chartbox" title="Monthly | Surface Water Area (km²)"><h4>Monthly | Surface Water Area (km²)</h4>
       <MonthlyAreaChart rows={rows} keyName="water_km2" palette={WATER_MONTHLY_COVERAGE} yLabel="Water area (km²)" height={210} tooltip={<MonthlyWaterTooltip />} />
@@ -337,9 +337,6 @@ export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaPr
           onThresholdsChanged={() => onTerrainThresholdsChanged?.()} /> : null
           : selectedProduct === "water" ? r ? <WaterResults result={r} /> : null : r ? <>
     {coverageKpis(r, "vegetation_km2", "vegetation")}
-    <ExpandableChart className="chartbox" title="Seasonal | Area under Vegetation (km²)"><h4>Seasonal | Area under Vegetation (km²)</h4>
-      <SeasonalAreaChart rows={r.seasonal ?? []} keyName="vegetation_km2" palette={SEASON_COL} noDataColor={VEGETATION_MONTHLY_COVERAGE.none.color} yLabel="Vegetation area (km²)" height={220} tooltip={<SeasonalVegetationTooltip />} />
-      <div className="muted" style={{ fontSize: 11 }}>Seasonal Definitions: Winter (WN: Jan–Feb), Summer (SM: Mar–May), Monsoon (MO: Jun–Sep), and Post-Monsoon (PM: Oct–Dec)</div></ExpandableChart>
     <ExpandableChart className="chartbox" title="Annual | vegetation Intensity Area (km²)"><h4>Annual | vegetation Intensity Area (km²)</h4>
       <div className="chart-expandable-plot" style={{ height: 260 }}><ResponsiveContainer><BarChart data={r.annual} reverseStackOrder={false}>{grid}<XAxis dataKey="year" tick={tick} height={45} label={chartXAxisLabel("Year")} /><YAxis tick={tick} width={85} tickFormatter={value => axisTickNumber(Number(value))} label={chartYAxisLabel("Area (km²)")} {...intensityAxisProps(r.aoi?.area_km2)} /><Tooltip content={<AnnualTooltip />} />
         {VEGETATION_INTENSITY.map(category => <Bar isAnimationActive={false} key={category.key} dataKey={category.key} name={category.label} fill={category.color} stackId="seasons" />)}
@@ -348,6 +345,9 @@ export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaPr
         {VEGETATION_INTENSITY.map(category => <span key={category.key}><i style={{ background: category.color }} />{category.label}</span>)}
       </div>
       <div className="muted" style={{ fontSize: 11 }}>Bars show the full analysed area in km².</div></ExpandableChart>
+    <ExpandableChart className="chartbox" title="Seasonal | Area under Vegetation (km²)"><h4>Seasonal | Area under Vegetation (km²)</h4>
+      <SeasonalAreaChart rows={r.seasonal ?? []} keyName="vegetation_km2" palette={SEASON_COL} noDataColor={VEGETATION_MONTHLY_COVERAGE.none.color} yLabel="Vegetation area (km²)" height={220} tooltip={<SeasonalVegetationTooltip />} />
+      <div className="muted" style={{ fontSize: 11 }}>Seasonal Definitions: Winter (WN: Jan–Feb), Summer (SM: Mar–May), Monsoon (MO: Jun–Sep), and Post-Monsoon (PM: Oct–Dec)</div></ExpandableChart>
     <ExpandableChart className="chartbox" title="Monthly | Area under Vegetation (km²)"><h4>Monthly | Area under Vegetation (km²)</h4>
       <MonthlyAreaChart rows={rows} keyName="vegetation_km2" palette={VEGETATION_MONTHLY_COVERAGE} yLabel="Vegetation area (km²)" height={200} tooltip={<MonthlyVegetationTooltip />} />
       </ExpandableChart>

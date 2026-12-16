@@ -159,6 +159,12 @@ describe("analysis results charts", () => {
     expect(screen.getAllByText("Observed, none detected (0)")).toHaveLength(2);
     expect(screen.getByRole("heading", { name: "Seasonal | Area under Vegetation (km²)" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "Annual | vegetation Intensity Area (km²)" })).toBeTruthy();
+    expect([...document.querySelectorAll(".results .chartbox h4")].map(heading => heading.textContent)
+      .filter(title => /vegetation/i.test(title ?? ""))).toEqual([
+      "Annual | vegetation Intensity Area (km²)",
+      "Seasonal | Area under Vegetation (km²)",
+      "Monthly | Area under Vegetation (km²)",
+    ]);
     expect(screen.getByText(/Sentinel-2 Level-2A/)).toBeTruthy();
     expect(screen.getByText(/Monthly NDVI is cloud-masked/)).toBeTruthy();
     expect(screen.getByRole("tab", { name: "Vegetation" })).toBeTruthy();
@@ -186,8 +192,8 @@ describe("analysis results charts", () => {
     expect(ui.getByRole("heading", { name: "Annual | Surface Water Intensity Area (km²)" })).toBeTruthy();
     const waterCharts = [...container.querySelectorAll(".water-results .chartbox h4")].map(heading => heading.textContent);
     expect(waterCharts).toEqual([
-      "Seasonal | Surface Water Area (km²)",
       "Annual | Surface Water Intensity Area (km²)",
+      "Seasonal | Surface Water Area (km²)",
       "Monthly | Surface Water Area (km²)",
     ]);
     expect(ui.queryByRole("heading", { name: "Seasonal mean water probability" })).toBeNull();

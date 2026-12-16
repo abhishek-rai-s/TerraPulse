@@ -73,6 +73,18 @@ Storage is `data/store/vegetation/<grid_version>/<product_hash>/<cell_id>/<year>
 
 Cells are 1 km squares on the fixed EPSG:7755 grid with 10 m pixels. The cache key includes the grid, India boundary fingerprint, Earth Engine collection, and pixel-affecting settings. Analyses classify the stored metrics at request time, so classification thresholds do not invalidate cached imagery.
 
+### Vegetation rule
+
+`[classification] rule` selects how stored metrics are classified (`backend/terrapulse/core.py`, `classify`). The same test is applied to a month and to a season; a season combines its months (highest max NDVI, summed `n_valid` and `n_above`). Observations are one per day: same-day scenes are mosaicked before counting.
+
+| Period observations (n) | `max_count` (default): vegetated when |
+|---|---|
+| n >= 2 | max NDVI > `max_ndvi_threshold` (0.45) and `n_above` >= `min_high_ndvi_observations` (2), where `n_above` counts observations > `ndvi.high_ndvi_threshold` (0.40) |
+| n = 1 | max NDVI > `max_ndvi_threshold` |
+| n = 0 | no data |
+
+A year counts its vegetated seasons (0-4) and is no data if no season has data. A single bright observation among several is not enough to make a period vegetated; evergreen vegetation stays above 0.40 and passes every season. Crop intensity keeps this annual count on Esri LULC "Crops" pixels, using the same year's map or the latest earlier one. `rule = "amplitude"` is the earlier rule: it additionally requires max − min NDVI > `amplitude_threshold` when n >= 2. The rule is part of the analysis cache key, so changing it never reuses results computed with another rule.
+
 For each missing cell-month, Earth Engine builds same-day first-valid mosaics and computes the monthly metrics. Returned four-band GeoTIFFs are validated for dimensions, CRS, affine transform, integer encoding, nodata/count consistency, and month-length limits before the cache is updated. Existing covered pixels are retained.
 
 ## Site Profile (annual land cover)

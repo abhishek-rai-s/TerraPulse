@@ -473,7 +473,9 @@ def build_water_export(settings, db, store, grid, analysis_id, progress=lambda *
 
     years = range(row["start_year"], row["end_year"] + 1)
     months = [month for year in years for month in year_months(year, today)]
-    jobs = [("month", month) for month in months if status_by_month.get(month) in ("valid", "partial")]
+    jobs = []
+    if settings.export.include_monthly_rasters:
+        jobs += [("month", month) for month in months if status_by_month.get(month) in ("valid", "partial")]
     jobs += [("season", f"{year}-{season}") for year in range(row["start_year"], row["end_year"] + 1)
              for season in SEASON_MONTHS]
     jobs += [("annual", str(year)) for year in range(row["start_year"], row["end_year"] + 1)]

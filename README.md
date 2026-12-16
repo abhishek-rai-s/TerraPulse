@@ -14,7 +14,7 @@ India-wide vegetation monitoring from Sentinel-2 imagery. AOIs are processed on 
 
 * **Incremental spatial cache.** Analysis requests inspect coverage per 1 km cell and completed month. The worker fetches only missing pixel coverage, then retains compatible cell-month Zarr products for later AOIs. The app never bootstraps the India raster as one dataset.
   For both vegetation and water, cached `no_imagery` months are rechecked only if they fall within the three most recent completed calendar months; older `no_imagery` results remain cached.
-* **Classification is applied at query time**, from stored per-month max/min NDVI and observation counts. Changing a threshold in `config\settings.toml` takes effect immediately, with no re-download.
+* **Classification is applied at query time**, from stored per-month max/min NDVI and observation counts. Changing a threshold in `config\settings.toml` takes effect immediately, with no re-download. The default rule (`[classification] rule = "max_count"`) marks a month, or a season with its months combined, vegetated when max NDVI is above 0.45 and, with two or more daily observations, at least two of them are above 0.40; a year counts its vegetated seasons (0-4). `rule = "amplitude"` restores the earlier rule, which also requires an NDVI amplitude above 0.20.
 * **Map period controls.** Once map results are available, use the history-clock **Timelapse / Compare** icon at the bottom left of the map canvas to slide the controls in or out beside the button on the same row. Closing pauses playback and retains the selected periods and comparison mode.
 
 ## Quick start (Windows PowerShell, from this folder)
@@ -54,8 +54,8 @@ Every fixed variable lives there, with comments: CRS (`EPSG:7755`), 10 m pixel s
 
 1. **Area**: draw or upload a polygon/rectangle anywhere inside India, or enter coordinates. Large areas remain bounded by the configured per-request limit; there is no whole-country cache operation.
 2. **Years**: select the analysis period (within the configured source date range).
-3. **Run analysis**, then browse the map layers (vegetation, max NDVI, season, year) with period stepper, opacity and legend; read monthly/seasonal/annual charts and four KPIs. The **Administrative Boundaries** checkbox overlays interactive state, district, sub-district, and village boundaries from a versioned PMTiles archive (build it with `.\scripts\update-boundary-tiles.ps1 all`). Basemaps: Light (CARTO, default), OpenStreetMap, Satellite (Esri).
-4. **Download all (ZIP)**: CSVs, `metadata.json` (all settings, thresholds, per-month status and scene IDs, definitions), `aoi.geojson`, and GeoTIFFs (annual, seasonal, monthly classes) in EPSG:7755. The screen shows only what a user needs; the detail is in `metadata.json`.
+3. **Run analysis**, then browse the annual and seasonal map layers with period stepper, opacity and legend; read annual/seasonal/monthly charts and four KPIs. The **Administrative Boundaries** checkbox overlays interactive state, district, sub-district, and village boundaries from a versioned PMTiles archive (build it with `.\scripts\update-boundary-tiles.ps1 all`). Basemaps: Light (CARTO, default), OpenStreetMap, Satellite (Esri).
+4. **Download all (ZIP)**: CSVs, `metadata.json` (all settings, thresholds, per-month status and scene IDs, definitions), `aoi.geojson`, and GeoTIFFs (annual and seasonal; set `include_monthly_rasters = true` in `config/settings.toml` to add monthly classes) in EPSG:7755. The screen shows only what a user needs; the detail is in `metadata.json`.
 
 The Analysis results panel includes **Vegetation**, the chapter-based **Summary report**, and **Climatology**. Climatology inherits the same AOI and global year range, with Rainfall, Temperature and Soil Moisture views. Values are weather-model/reanalysis estimates, not physical rain-gauge measurements.
 

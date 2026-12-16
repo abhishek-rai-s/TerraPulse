@@ -832,6 +832,19 @@ def test_layers_and_previews(world):
     aid2, _ = run(world, tri); im = np.array(Image.open(io.BytesIO(c.get(f"/api/analyses/{aid2}/preview", params={"layer": "class:2020-01"}).content)))
     assert 0.2 < (im[..., 3] == 0).mean() < 0.8                                           # outside the polygon is transparent
 
+def test_vegetation_metadata_lists_only_the_areas_own_scenes(world):
+    S, db = world["S"], world["app"].state.db
+    db.put_cell_product(S.grid.version, "other-area-cell", "2020-01", S.store_hash,
+                        "valid", "", 10000, 10000, ["other-scene"], [], 0, product="vegetation")
+    try:
+        x, y = S.region.center_lonlat
+        aid, _ = run(world, mapping(box(x - 0.001, y - 0.001, x + 0.001, y + 0.001)))
+        months = json.loads((S.analyses_dir / aid / "metadata.json").read_text())["stored_months"]
+        scenes = {m["month"]: m["scene_ids"] for m in months}
+        assert scenes["2020-01"] and not any("other-scene" in ids for ids in scenes.values())
+    finally:
+        with db.tx() as c: c.execute("DELETE FROM cell_products WHERE cell_id='other-area-cell'")
+
 def test_zip_export_contents_and_download(world):
     c, S = world["client"], world["S"]; aid, a = run(world, region_geom(S))
     assert c.get(f"/api/analyses/{aid}/download/zip").status_code == 409
@@ -839,8 +852,9 @@ def test_zip_export_contents_and_download(world):
     st = c.get(f"/api/analyses/{aid}").json()["export"]; assert st["status"] == "ready", st
     r = c.get(f"/api/analyses/{aid}/download/zip"); assert r.status_code == 200 and f"terrapulse_{aid}_2020-2020.zip" in r.headers["content-disposition"]
     z = zipfile.ZipFile(io.BytesIO(r.content)); names = z.namelist(); root = f"terrapulse_{aid}/"
-    for n in ("monthly.csv", "seasonal.csv", "annual.csv", "metadata.json", "aoi.geojson", "rasters/annual_vegetation_seasons_2020.tif", "rasters/annual_vegetation_months_2020.tif", "rasters/annual_valid_months_2020.tif", "rasters/seasonal_vegetation_class_2020_WN.tif", "rasters/seasonal_vegetation_share_2020_WN.tif", "rasters/vegetation_class_2020-01.tif"):
+    for n in ("monthly.csv", "seasonal.csv", "annual.csv", "metadata.json", "aoi.geojson", "rasters/annual_vegetation_seasons_2020.tif", "rasters/annual_vegetation_months_2020.tif", "rasters/annual_valid_months_2020.tif", "rasters/seasonal_vegetation_class_2020_WN.tif", "rasters/seasonal_vegetation_share_2020_WN.tif"):
         assert root + n in names, n
+    assert not [n for n in names if "/vegetation_class_" in n]                                    # monthly rasters are off by default
     assert root + "rasters/seasonal_vegetation_share_2020_PM.tif" not in names                    # no data -> no file, not an empty raster
     meta = json.loads(z.read(root + "metadata.json")); assert meta["settings"]["grid"]["crs"] == "EPSG:7755" and meta["settings"]["data_source"]["max_cloud_percent"] == S.data_source.max_cloud_percent
     assert {m["month"]: m["status"] for m in meta["stored_months"]}["2020-05"] == "all_invalid" and meta["definitions"]["vegetation"]

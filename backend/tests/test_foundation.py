@@ -46,16 +46,16 @@ def test_from_i16_decodes_scaled_ndvi_and_nodata():
     assert np.allclose(r[[0, 1, 3]], [0.5, -0.1234, 1.0], atol=1e-4) and np.isnan(r[2])
 
 def test_classification_rules():
-    th = Thresholds(); f = lambda mx, mn, n, h, t=th: classify(np.array([mx], np.float32), np.array([mn], np.float32), np.array([n]), np.array([h]), t)
+    th = Thresholds(rule=RULE_AMPLITUDE); f = lambda mx, mn, n, h, t=th: classify(np.array([mx], np.float32), np.array([mn], np.float32), np.array([n]), np.array([h]), t)
     assert f(.75, .09, 3, 2)[0][0] == CLASS_VEG
     assert f(.55, .50, 2, 2)[0][0] == CLASS_NONVEG                  # amplitude too small
     assert f(.60, .1, 2, 1)[0][0] == CLASS_NONVEG                   # only 1 obs > 0.4
     c, lim = f(.6, .6, 1, 1); assert c[0] == CLASS_VEG and lim[0] == 1
     assert f(np.nan, np.nan, 0, 0)[0][0] == CLASS_NODATA
-    assert f(.75, .30, 3, 3)[0][0] == CLASS_VEG and f(.75, .30, 3, 3, Thresholds(require_min_ndvi=True))[0][0] == CLASS_NONVEG
+    assert f(.75, .30, 3, 3)[0][0] == CLASS_VEG and f(.75, .30, 3, 3, Thresholds(require_min_ndvi=True, rule=RULE_AMPLITUDE))[0][0] == CLASS_NONVEG
 
 def test_season_classification_aggregates_monthly_metrics_and_handles_single_observation():
-    th = Thresholds()
+    th = Thresholds(rule=RULE_AMPLITUDE)
     acc = new_season_acc((1, 1))
     first = classify(np.array([[.7]]), np.array([[.6]]), np.array([[2]]), np.array([[1]]), th)[0]
     second = classify(np.array([[.5]]), np.array([[.3]]), np.array([[2]]), np.array([[1]]), th)[0]
@@ -68,6 +68,53 @@ def test_season_classification_aggregates_monthly_metrics_and_handles_single_obs
     only = classify(np.array([[.6]]), np.array([[.6]]), np.array([[1]]), np.array([[1]]), th)[0]
     add_season_month(single, only, np.array([[.6]]), np.array([[.6]]), np.array([[1]], np.uint8), np.array([[1]], np.uint8))
     assert season_class(single, th)[0, 0] == CLASS_VEG
+
+def test_max_count_rule_is_the_default_and_needs_two_high_observations():
+    assert Thresholds().rule == RULE_MAX_COUNT and load().thresholds().rule == RULE_MAX_COUNT
+    th = Thresholds(); f = lambda mx, mn, n, h: classify(np.array([mx], np.float32), np.array([mn], np.float32), np.array([n]), np.array([h]), th)[0][0]
+    assert f(.55, .50, 2, 2) == CLASS_VEG                           # no amplitude requirement
+    assert f(.80, .10, 5, 1) == CLASS_NONVEG                        # one bright observation among several is not enough
+    assert f(.46, .46, 1, 1) == CLASS_VEG and f(.45, .45, 1, 1) == CLASS_NONVEG   # single observation: max only, strict
+    assert f(.45, .42, 4, 4) == CLASS_NONVEG                        # max must exceed the threshold
+    assert f(np.nan, np.nan, 0, 0) == CLASS_NODATA
+    with pytest.raises(ValueError): classify(np.array([.5]), np.array([.5]), np.array([1]), np.array([1]), Thresholds(rule="nope"))
+    with pytest.raises(SettingsError): load(overrides={"classification": {"rule": "nope"}})
+
+def test_max_count_season_combines_months_before_testing():
+    th = Thresholds()
+    def season(*months):                                            # (max, n_valid, n_above) per month, None = no data
+        acc = new_season_acc((1, 1))
+        for m in months:
+            mx, n, h = (np.nan, 0, 0) if m is None else m
+            v = np.array([[mx]], np.float32); nv = np.array([[n]], np.uint8); nh = np.array([[h]], np.uint8)
+            add_season_month(acc, classify(v, v, nv, nh, th)[0], v, v, nv, nh)
+        return season_class(acc, th)[0, 0]
+    assert season((.70, 3, 1), (.50, 2, 1)) == CLASS_VEG             # neither month passes alone; combined they do
+    assert season((.70, 3, 1), (.30, 2, 0)) == CLASS_NONVEG          # only one high observation in the season
+    assert season(None, (.60, 1, 1), None) == CLASS_VEG
+    assert season(None, None, None) == CLASS_NODATA
+    seasons = {name: new_season_acc((1, 1)) for name in ("WN", "SM", "MO", "PM")}
+    for name, (mx, n, h) in (("WN", (.6, 3, 2)), ("MO", (.7, 4, 3)), ("PM", (.8, 4, 1))):   # SM has no data
+        v = np.array([[mx]], np.float32); nv = np.array([[n]], np.uint8); nh = np.array([[h]], np.uint8)
+        add_season_month(seasons[name], classify(v, v, nv, nh, th)[0], v, v, nv, nh)
+    assert annual_category_map(seasons, th).tolist() == [[2]]
+
+def test_saved_analyses_keep_the_rule_they_were_computed_with(tmp_path):
+    import json
+    from terrapulse.analysis import analysis_thresholds
+    S = make_settings(tmp_path)
+    assert S.thresholds({"max_ndvi_threshold": 0.45}).rule == RULE_AMPLITUDE        # saved before the rule setting
+    assert S.thresholds({"rule": "monthly_max", "max_ndvi_threshold": 0.5}).max_ndvi == 0.5
+    def save(aid, classification):
+        (S.analyses_dir / aid).mkdir(parents=True)
+        (S.analyses_dir / aid / "metadata.json").write_text(json.dumps({"settings": {"classification": classification}}))
+    save("old", {"max_ndvi_threshold": 0.45, "amplitude_threshold": 0.2})
+    save("first", {"rule": "monthly_max", "max_ndvi_threshold": 0.45})
+    assert analysis_thresholds(S, "old").rule == RULE_AMPLITUDE
+    assert analysis_thresholds(S, "first").rule == RULE_MONTHLY_MAX
+    assert analysis_thresholds(S, "missing").rule == S.thresholds().rule == RULE_MAX_COUNT
+    f = lambda mx, n, h, rule: classify(np.array([mx], np.float32), np.array([.1], np.float32), np.array([n]), np.array([h]), Thresholds(rule=rule))[0][0]
+    assert f(.8, 5, 1, RULE_MONTHLY_MAX) == CLASS_VEG and f(.8, 5, 1, RULE_MAX_COUNT) == CLASS_NONVEG
 
 def test_annual_category_counts_known_seasons_and_keeps_all_missing_as_nodata():
     th = Thresholds()

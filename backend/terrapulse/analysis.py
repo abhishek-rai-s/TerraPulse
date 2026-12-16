@@ -248,9 +248,9 @@ def compute(S, grid, store, geometry, y0, y1, progress=lambda *a: None, today=No
             "coverage": {"months_expected": total, "months_with_data": sum(1 for r in monthly if r["status"] in HAVE), "months_not_downloaded": [r["month"] for r in monthly if r["status"] == "not_downloaded"]}}, ctx
 
 
-def metadata_doc(S, db, store, row, result):
+def metadata_doc(S, store, row, result):
     products = {}
-    for product in db.list_cell_products(S.store_hash):
+    for product in store.aoi_products(json.loads(row["geometry"]), [month["month"] for month in result["monthly"]]):
         record = products.setdefault(product["month"], {"scene_ids": set(), "warnings": [], "processed_at": None})
         record["scene_ids"].update(json.loads(product["scene_ids"] or "[]"))
         record["warnings"].extend(json.loads(product["warnings"] or "[]"))
@@ -268,7 +268,7 @@ def metadata_doc(S, db, store, row, result):
             "definitions": {"vegetation": "Rule-based indicator (see settings.classification), not a validated land-cover class.",
                             "vegetation_km2": "Area of pixels classified as vegetation; projected EPSG:7755 pixel areas are corrected using local projection scale factors.",
                             "observed_pct": "Share of AOI area with at least one valid (cloud-free) observation in that month.",
-                            "seasonal_vegetation_km2": "Area classified as vegetation by applying the monthly classification rules to the season's aggregated monthly NDVI metrics.",
+                            "seasonal_vegetation_km2": "Area classified as vegetation by applying the monthly classification rule to the season's combined monthly metrics (highest max NDVI, summed observation counts).",
                             "vegetation_share": "Mean share of valid months classified as vegetation; descriptive statistic, separate from the seasonal vegetation classification.",
                             "vegetation_months_mean": "Mean number of monthly vegetation classifications per observed pixel.",
                             "vegetation_seasons_mean": "Mean number of seasons classified as vegetation among pixels with at least one known season.",
@@ -276,8 +276,19 @@ def metadata_doc(S, db, store, row, result):
 
 
 # ---------------------------------------------------------------------------------------------- layers
-def layer_image(S, store, ctx, layer, statuses, today=None):
-    th = S.thresholds(); kind, _, arg = layer.partition(":")
+def analysis_thresholds(S, analysis_id: str):
+    """The thresholds a saved vegetation analysis was computed with, so its maps, exports and crop intensity
+    match its saved statistics after the settings change. Current settings if the analysis has no metadata."""
+    try:
+        meta = json.loads((S.analyses_dir / analysis_id / "metadata.json").read_text(encoding="utf-8"))
+        saved = meta["settings"]["classification"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return S.thresholds()
+    return S.thresholds(saved)
+
+
+def layer_image(S, store, ctx, layer, statuses, today=None, th=None):
+    th = th or S.thresholds(); kind, _, arg = layer.partition(":")
     shp = ctx.mask.shape
     def need(label):
         if statuses.get(label) not in VALID_DATA: raise AnalysisError(f"No data for {label}")
@@ -296,8 +307,8 @@ def layer_image(S, store, ctx, layer, statuses, today=None):
     else: raise AnalysisError(f"unknown layer '{layer}'")
     rgba[~ctx.mask] = 0; return rgba, lg
 
-def render_layer(S, store, ctx, layer, statuses, today=None):
-    rgba, lg = layer_image(S, store, ctx, layer, statuses, today); png, b = to_png_mercator(rgba, ctx.crs, ctx.transform); return png, b, lg
+def render_layer(S, store, ctx, layer, statuses, today=None, th=None):
+    rgba, lg = layer_image(S, store, ctx, layer, statuses, today, th); png, b = to_png_mercator(rgba, ctx.crs, ctx.transform); return png, b, lg
 
 def layer_catalog(S, result, today=None):
     st = {m["month"]: m["status"] for m in result["monthly"]}
@@ -321,7 +332,7 @@ def csv_text(rows):
 
 def build_export(S, db, store, grid, aid, progress=lambda *a: None, today=None):
     row = db.get_analysis(aid); out = S.analyses_dir / aid; result = json.loads((out / "result.json").read_text())
-    ctx = prepare(S, grid, json.loads(row["geometry"])); th = S.thresholds(); y0, y1 = result["years"]
+    ctx = prepare(S, grid, json.loads(row["geometry"])); th = analysis_thresholds(S, aid); y0, y1 = result["years"]
     st = {m["month"]: m["status"] for m in result["monthly"]}
     work = out / "bundle"; shutil.rmtree(work, ignore_errors=True); (work / "rasters").mkdir(parents=True)
     (work / "monthly.csv").write_text(csv_text(result["monthly"])); (work / "seasonal.csv").write_text(csv_text(result["seasonal"])); (work / "annual.csv").write_text(csv_text(result["annual"]))
@@ -744,7 +755,7 @@ class AnalysisService:
                 "annual_intensity": "season-count-v1",
             })
         else:
-            full = hash_json({"g": h, "y": [y0, y1], "c": S.raw["classification"], "s": S.seasons, "n": S.raw["ndvi"], "annual_categories": "season-count-v2"})
+            full = hash_json({"g": h, "y": [y0, y1], "c": S.raw["classification"], "rule": S.thresholds().rule, "s": S.seasons, "n": S.raw["ndvi"], "annual_categories": "season-count-v2"})
         ex = self.db.find_analysis(full, sig)
         if ex and (ex["status"] != "completed" or (
             not retry_unavailable and (S.analyses_dir / ex["id"] / "result.json").exists()
@@ -858,10 +869,8 @@ class AnalysisService:
             from .water import compute_water
             result, ctx = compute_water(self.S, self.grid, source_store, json.loads(row["geometry"]),
                                         row["start_year"], row["end_year"], prog, self.today, statuses)
-            products = self.db.list_cell_products(source_store.product_hash)
-            months = [item for item in products if item["month"] in {m["month"] for m in result["monthly"]}]
             source_coverage = []
-            for item in months:
+            for item in source_store.aoi_products(json.loads(row["geometry"]), labels):
                 group = source_store._open_group(item["cell_id"], item["month"], item["storage_path"])
                 attrs = dict(group.attrs) if group is not None else {}
                 source_coverage.append({
@@ -891,7 +900,7 @@ class AnalysisService:
             result, ctx = compute(self.S, self.grid, source_store, json.loads(row["geometry"]),
                                   row["start_year"], row["end_year"], prog, self.today, statuses,
                                   on_annual_categories=lambda year, categories: save_annual_categories(self.S, aid, year, categories))
-            metadata = metadata_doc(self.S, self.db, source_store, row, result)
+            metadata = metadata_doc(self.S, source_store, row, result)
         response_stage_id = self.run_logger.start_stage(
             run_id,
             "Result and metadata preparation",

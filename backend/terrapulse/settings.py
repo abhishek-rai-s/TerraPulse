@@ -86,6 +86,8 @@ class Settings:
         need(0 < self.data_source.max_cloud_percent <= 100, "data_source.max_cloud_percent must be in (0,100]")
         need(self.data_source.valid_scl_classes and all(0 <= c <= 11 for c in self.data_source.valid_scl_classes), "data_source.valid_scl_classes must be SCL codes 0-11")
         c = self.classification
+        from .core import RULES
+        need(getattr(c, "rule", "max_count") in RULES, f"classification.rule must be one of {', '.join(RULES)}")
         need(all(isinstance(getattr(c, k), (int, float)) for k in ("max_ndvi_threshold", "amplitude_threshold", "min_ndvi_threshold")), "classification thresholds must be numbers")
         need(int(c.min_high_ndvi_observations) >= 1, "classification.min_high_ndvi_observations must be >= 1")
         used = [m for ms in self.seasons.values() for m in ms]
@@ -193,11 +195,16 @@ class Settings:
         }
         return hashlib.sha256(json.dumps(blob, sort_keys=True).encode()).hexdigest()[:16]
 
-    def thresholds(self):
-        from .core import Thresholds
-        c = self.classification
+    def thresholds(self, saved: dict | None = None):
+        """Classification thresholds: current settings, or `saved` (a saved analysis's settings.classification).
+        A saved classification without a rule predates the rule setting and used the amplitude rule."""
+        from .core import LEGACY_RULE, Thresholds
+        if saved is None:
+            c = self.classification; rule = str(getattr(c, "rule", "max_count"))
+        else:
+            c = SimpleNamespace(**{**vars(self.classification), **saved}); rule = str(saved.get("rule", LEGACY_RULE))
         return Thresholds(c.max_ndvi_threshold, c.amplitude_threshold, c.min_ndvi_threshold, int(c.min_high_ndvi_observations),
-                          self.ndvi.high_ndvi_threshold, bool(c.require_min_ndvi))
+                          self.ndvi.high_ndvi_threshold, bool(c.require_min_ndvi), rule)
 
     def public(self) -> dict:
         self.load_india_boundary()
