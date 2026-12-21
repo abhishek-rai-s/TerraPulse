@@ -439,6 +439,28 @@ def test_amsl_idw_and_change_use_available_valid_stations(tmp_path):
     assert next(row for row in audit["stations"] if row["station_id"] == "paired")["groundwater_mbgl"] == 10
 
 
+def test_station_search_buffers_the_aoi_edge_not_the_centroid(tmp_path):
+    service = GroundwaterService(tmp_path / "groundwater.sqlite", "missing.gpkg", "missing.json",
+                                 tmp_path / "data", SimpleNamespace(version="test_grid"))
+    with service.connect() as db:
+        db.executemany("""INSERT INTO groundwater_stations(station_id,station_code,latitude,longitude,
+                          dem_elevation_m,elevation_status,dem_vertical_datum) VALUES(?,?,?,?,?,?,?)""", [
+            ("inside", "I", 23.25, 77.45, 100, "valid", "EGM96"),
+            ("edge", "E", 23.25, 77.53, 100, "valid", "EGM96"),   # ~3 km outside, ~13 km from centroid
+            ("far", "F", 23.25, 77.62, 100, "valid", "EGM96"),    # ~12 km outside
+        ])
+        db.executemany("INSERT INTO groundwater_monthly VALUES(?,?,?,?,?,?,?,?)", [
+            (station, "2020-01", 10, None, 1, "qc_approved", "low", "HGZ") for station in ("inside", "edge", "far")])
+    result = service.result(box(77.3, 23.15, 77.5, 23.35).__geo_interface__)
+    stations = {row["station_id"]: row for row in result["stations"]}
+    assert set(stations) == {"inside", "edge"}
+    assert stations["inside"]["distance_km"] == 0
+    assert stations["edge"]["distance_km"] == pytest.approx(3.07, abs=0.1)
+    assert stations["edge"]["centroid_distance_km"] > 10
+    assert result["monthly"][0]["stations_used"] == 2
+    assert result["monthly"][0]["selection_radius_km"] == 10
+
+
 def test_change_without_common_stations_uses_each_years_idw(tmp_path):
     service = GroundwaterService(tmp_path / "groundwater.sqlite", "missing.gpkg", "missing.json",
                                  tmp_path / "data", SimpleNamespace(version="test_grid"))

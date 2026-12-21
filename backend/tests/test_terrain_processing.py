@@ -25,6 +25,7 @@ from terrapulse.terrain_processing import (
 )
 from terrapulse.runoff import (
     build_runoff,
+    automatic_threshold,
     contributing_area_distribution,
     corridor_length_distribution,
     extract_runoff,
@@ -368,6 +369,12 @@ def test_runoff_job_persists_longest_corridor_summary(tmp_path):
     assert result["longest_corridor"]["upstream_aoi_area_km2"] == pytest.approx(0.000675)
 
 
+def test_automatic_threshold_follows_the_aoi_area_above_the_p90_floor():
+    assert automatic_threshold(0.0086, 0.5) == (0.0086, "p90")
+    assert automatic_threshold(0.0086, 5) == (pytest.approx(0.025), "aoi_share")
+    assert automatic_threshold(0.0086, 875) == (pytest.approx(4.375), "aoi_share")
+
+
 @pytest.mark.parametrize(
     ("values", "expected_threshold", "expected_count"),
     [
@@ -394,7 +401,7 @@ def test_automatic_runoff_threshold_uses_valid_context_p90(tmp_path, values, exp
 
     result = json.loads((tmp_path / "runoff" / "test.geojson").read_text(encoding="utf-8"))
     assert result["threshold_km2"] == pytest.approx(expected_threshold)
-    assert result["threshold_method"] == "context_p90_v1"
+    assert result["threshold_method"] == "aoi_share_v1" and result["threshold_basis"] == "p90"
     assert result["qualified_cells"] == expected_count
     distribution = result["contributing_area_distribution"]
     assert distribution["binning"] == "log_v1"

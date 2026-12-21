@@ -5,6 +5,7 @@ import { Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis
 import { chartNumber, chartXAxisLabel, chartYAxisLabel, fmtKm2 } from "../lib/format";
 import ExpandableChart from "./ExpandableChart";
 import ChartTooltip from "./ChartTooltip";
+import PlaceNames from "./PlaceNames";
 import { INTERPRETATION_PLACEHOLDER } from "../lib/profile-interpretations";
 
 type ClassRecord = { code: number; name: string; color: string; interpretation?: string };
@@ -573,7 +574,7 @@ export default function AreaProfilePanel({ result, year, selectedClass, onSelect
       <h4>Administrative Profile</h4>
       <table className="site-admin-table"><tbody>
         {([["Village", "village"], ["Sub-district", "subdistrict"], ["District", "district"], ["State", "state"]] as const).map(([label, key]) =>
-          <tr key={key}><th scope="row">{label}</th><td>{result.administrative_areas?.[key]?.join(", ") || "None identified"}</td></tr>)}
+          <tr key={key}><th scope="row">{label}</th><td><PlaceNames label={label} names={result.administrative_areas?.[key]} /></td></tr>)}
       </tbody></table>
       {result.administrative_warnings?.map((warning: string) => <p className="err" role="status" key={warning}>{warning}</p>)}
     </div>

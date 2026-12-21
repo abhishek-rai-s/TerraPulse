@@ -14,6 +14,19 @@ from rasterio.features import geometry_mask
 from shapely import transform as transform_geometry
 from shapely.geometry import LineString, Point, mapping
 
+# Automatic corridor threshold: a corridor must drain at least this share of the AOI, so a map shows a similar
+# number of corridors (roughly 50-75) whether the AOI is 2 or 900 km2. Raise it for fewer corridors.
+# The 90th percentile of contributing area is the floor: it is about 0.01 km2 on any terrain grid, which keeps
+# very small AOIs from filling with pixel-scale flow paths but, used alone, let corridors grow with the AOI area.
+MIN_AOI_SHARE = 0.005
+THRESHOLD_METHOD = "aoi_share_v1"
+
+
+def automatic_threshold(p90_km2, aoi_km2):
+    """-> (threshold in km2, what set it: "aoi_share" or "p90")."""
+    share = MIN_AOI_SHARE * aoi_km2
+    return (share, "aoi_share") if share > p90_km2 else (p90_km2, "p90")
+
 
 def upstream_cells(downstream, valid, outlet, check_cancel=lambda: None):
     """Find all valid cells draining to the outlet, including the outlet."""
@@ -322,20 +335,26 @@ def build_runoff(output_dir, geometry, threshold_km2, job_id, check_cancel=lambd
         area = contributing.read(1)
         valid = (contributing.read_masks(1) > 0) & np.isfinite(area)
         threshold_method = "explicit"
-        distribution = None
+        distribution = basis = None
         if threshold_km2 is None:
             values = area[valid]
             if not values.size or np.any(values <= 0):
                 raise ValueError("Contributing-area grid has no valid positive values")
             check_cancel()
             distribution = contributing_area_distribution(values)
-            threshold_km2 = distribution["p90"]
-            threshold_method = "context_p90_v1"
+            project = Transformer.from_crs(4326, flow.crs, always_xy=True)
+            aoi_km2 = transform_geometry(
+                geometry, lambda coords: np.column_stack(project.transform(coords[:, 0], coords[:, 1]))
+            ).area / 1e6
+            threshold_km2, basis = automatic_threshold(distribution["p90"], aoi_km2)
+            threshold_method = THRESHOLD_METHOD
         result = extract_runoff(downstream, area, valid, flow.transform, flow.crs,
                                 geometry, threshold_km2, check_cancel)
         result["threshold_method"] = threshold_method
         if distribution is not None:
             result["contributing_area_distribution"] = distribution
+            result["threshold_basis"] = basis
+            result["threshold_aoi_share_pct"] = 100 * MIN_AOI_SHARE
     directory = output_dir / "runoff"
     directory.mkdir(exist_ok=True)
     path = directory / f"{job_id}.geojson"

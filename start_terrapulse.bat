@@ -1,6 +1,7 @@
 @echo off
 rem Starts the TerraPulse backend and frontend (dev mode), each in its own window,
-rem then opens the app in the browser. Close the two windows to stop them.
+rem then opens the app in the browser. Close the two windows to stop them;
+rem closing the backend window also stops the hidden analysis worker.
 setlocal
 cd /d "%~dp0"
 

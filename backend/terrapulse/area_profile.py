@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -10,11 +11,12 @@ from pyproj import Transformer
 from shapely.geometry import Point, shape
 
 from . import __version__
+from .blocks import block_grid, block_settings, cell_slices, fetch_splitting, group_cells, run_parallel
 from .db import hash_json
 from .grid import build_cell_grid
 from .lulc_source import GEE_COLLECTION, INTERNAL_VALUES, LULCProvider, SOURCE_VALUES
 from .run_logging import timed_operation
-from .render import to_png_mercator
+from .render import OUTLINE_COLOR, hexc, outline_png_mercator, to_png_mercator
 
 CLASS_NAMES = {
     1: "Water",
@@ -73,11 +75,17 @@ def year_product_hash(S, year) -> str:
 
 def year_cache_state(S, db, grid, cells, year, cache_key) -> str:
     """'available' when every cell is cached with data, 'empty' when cached without data, else 'missing'."""
-    rows = [db.get_cell_product(S.grid.version, grid.cell_id(ix, iy), f"{int(year):04d}-01", cache_key)
-            for ix, iy, _grid, _mask in cells]
-    if not rows or not all(row and Path(row["storage_path"]).is_file() for row in rows):
+    cell_ids = {grid.cell_id(ix, iy) for ix, iy, _grid, _mask in cells}
+    rows = _cached_rows(S, db, cell_ids, year, cache_key)
+    if not cell_ids or len(rows) < len(cell_ids) or not all(Path(row["storage_path"]).is_file() for row in rows.values()):
         return "missing"
-    return "available" if any((row["valid_pixels"] or 0) > 0 for row in rows) else "empty"
+    return "available" if any((row["valid_pixels"] or 0) > 0 for row in rows.values()) else "empty"
+
+
+def _cached_rows(S, db, cell_ids, year, cache_key) -> dict:
+    month = f"{int(year):04d}-01"
+    return {row["cell_id"]: row for row in
+            db.cell_product_versions(S.grid.version, sorted(cell_ids), month, month, cache_key)}
 
 
 def discover_year(provider, aoi, year):
@@ -88,58 +96,98 @@ def _cache_path(S, cache_key: str, cell_id: str, year: int) -> Path:
     return S.data_dir / "store" / "area_profile" / S.grid.version / cache_key / cell_id / f"{year}.npy"
 
 
-def _read_or_fetch_cell(S, db, provider, cache_key, cell_id, year, cell_grid, items):
-    cache_row = db.get_cell_product(S.grid.version, cell_id, f"{year:04d}-01", cache_key)
-    if cache_row:
-        path = Path(cache_row["storage_path"])
-        if path.is_file():
-            values = np.load(path, allow_pickle=False)
-            if values.shape != (cell_grid.height, cell_grid.width) or values.dtype != np.uint8:
-                raise AreaProfileError(f"Cached LULC cell {cell_id} for {year} has an invalid raster shape.")
-            return values
-
-    if not items:
-        raise AreaProfileError(f"Land-cover cell {cell_id} for {year} is not cached and no source items were discovered.")
-    values = provider.read_cell(items, cell_grid)
-    if values.shape != (cell_grid.height, cell_grid.width):
-        raise AreaProfileError(f"LULC source returned an invalid raster shape for cell {cell_id}.")
-    path = _cache_path(S, cache_key, cell_id, year)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
-    try:
-        with timed_operation("Cache write", "Cache"):
-            with temporary.open("wb") as stream:
-                np.save(stream, values, allow_pickle=False)
-            os.replace(temporary, path)
-    finally:
-        if temporary.exists():
-            temporary.unlink()
-    valid_pixels = int(np.count_nonzero(values != UNCLASSIFIED))
-    db.put_cell_product(
-        S.grid.version, cell_id, f"{year:04d}-01", cache_key,
-        "valid" if valid_pixels == values.size else "partial" if valid_pixels else "all_invalid",
-        path, int(values.size), valid_pixels, [item.item_id for item in items], [], 0,
-        product="area_profile",
-    )
+def _read_cached_cell(path, cell_id, year, cell_grid):
+    values = np.load(path, allow_pickle=False)
+    if values.shape != (cell_grid.height, cell_grid.width) or values.dtype != np.uint8:
+        raise AreaProfileError(f"Cached LULC cell {cell_id} for {year} has an invalid raster shape.")
     return values
+
+
+def _fetch_block(S, provider, cache_key, year, block, items):
+    """Download uncached cells together and cache each one; returns {cell_id: values} and their index records."""
+    pixels = int(S.grid.cell_size_m / S.grid.pixel_size)
+    tiles, records = {}, []
+
+    def read(cells):
+        grid = block_grid(S, cells)
+        values = provider.read_cell(items, grid)
+        if values.shape != (grid.height, grid.width):
+            raise AreaProfileError(f"LULC source returned an invalid raster shape for cell {cells[0][2]}.")
+        return values
+
+    for cells, values in fetch_splitting(block, read):
+        with timed_operation("Cache write", "Cache"):
+            for cell in cells:
+                tile = np.ascontiguousarray(values[cell_slices(cells, cell, pixels)])
+                path = _cache_path(S, cache_key, cell[2], year)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
+                try:
+                    with temporary.open("wb") as stream:
+                        np.save(stream, tile, allow_pickle=False)
+                    os.replace(temporary, path)
+                finally:
+                    if temporary.exists():
+                        temporary.unlink()
+                valid_pixels = int(np.count_nonzero(tile != UNCLASSIFIED))
+                tiles[cell[2]] = tile
+                records.append({
+                    "cell_id": cell[2], "storage_path": path, "covered_pixels": int(tile.size), "valid_pixels": valid_pixels,
+                    "status": "valid" if valid_pixels == tile.size else "partial" if valid_pixels else "all_invalid",
+                    "scene_ids": [item.item_id for item in items], "warnings": [], "seconds": 0,
+                })
+    return tiles, records
+
+
+def _fetch_missing(S, db, provider, cache_key, year, missing, items, report):
+    """Download every uncached cell of a year, in blocks and several blocks at a time."""
+    if missing and not items:
+        raise AreaProfileError(
+            f"Land-cover cell {missing[0][2]} for {year} is not cached and no source items were discovered.")
+    fetched = {}
+    block_cells, workers = block_settings(S)
+
+    def on_done(_block, result):
+        tiles, records = result
+        db.put_cell_products(S.grid.version, f"{year:04d}-01", cache_key, records, product="area_profile")
+        fetched.update(tiles)
+        report(len(fetched))
+
+    run_parallel(group_cells(missing, block_cells),
+                 lambda block: _fetch_block(S, provider, cache_key, year, block, items),
+                 workers, on_start=lambda _block: report(len(fetched)), on_done=on_done)
+    return fetched
 
 
 def _assemble_year(S, grid, db, provider, cache_key, year, cells, ctx, items, progress=None):
     r0, r1, c0, c1 = ctx.window
     result = np.full(ctx.mask.shape, UNCLASSIFIED, dtype=np.uint8)
-    columns = np.arange(c0, c1)
-    rows = np.arange(r0, r1)
-    x_centres = grid.transform.c + grid.transform.a * (columns + 0.5)
-    y_centres = grid.transform.f + grid.transform.e * (rows + 0.5)
+    x_centres = grid.transform.c + grid.transform.a * (np.arange(c0, c1) + 0.5)
+    y_centres = grid.transform.f + grid.transform.e * (np.arange(r0, r1) + 0.5)
     ox, oy = S.grid.origin_m
     size, resolution = float(S.grid.cell_size_m), float(S.grid.pixel_size)
     cell_x = np.floor((x_centres - ox) / size).astype(int)
     cell_y = np.floor((y_centres - oy) / size).astype(int)
-    for cell_index, (ix, iy, cell_grid, _mask) in enumerate(cells, start=1):
+    rows = _cached_rows(S, db, {grid.cell_id(ix, iy) for ix, iy, _grid, _mask in cells}, year, cache_key)
+    paths = {cell_id: Path(row["storage_path"]) for cell_id, row in rows.items()}
+    missing = [(ix, iy, grid.cell_id(ix, iy)) for ix, iy, _grid, _mask in cells]
+    missing = [cell for cell in missing if cell[2] not in paths or not paths[cell[2]].is_file()]
+    cached = len(cells) - len(missing)
+
+    def report(fetched):
         if progress:
-            progress("lulc_cells", cell_index, len(cells), f"{year} · cell {cell_index}/{len(cells)}")
-        cell_id = grid.cell_id(ix, iy)
-        tile = _read_or_fetch_cell(S, db, provider, cache_key, cell_id, year, cell_grid, items)
+            progress("lulc_cells", cached + fetched, len(cells), f"{year} · cell {cached + fetched}/{len(cells)}")
+
+    report(0)
+    fetched = _fetch_missing(S, db, provider, cache_key, int(year), missing, items, report)
+
+    def read(cell):
+        cell_id = grid.cell_id(cell[0], cell[1])
+        return fetched[cell_id] if cell_id in fetched else _read_cached_cell(paths[cell_id], cell_id, year, cell[2])
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        tiles = list(pool.map(read, cells))
+    for (ix, iy, _grid, _mask), tile in zip(cells, tiles):
         row_positions = np.flatnonzero(cell_y == iy)
         col_positions = np.flatnonzero(cell_x == ix)
         if not len(row_positions) or not len(col_positions):
@@ -318,7 +366,8 @@ def compute_area_profile(S, grid, db, cell_store, provider: LULCProvider, geomet
     }
 
 
-def render_area_profile(S, grid, db, cell_store, provider, row, year, selected_class=None, cache_key=None):
+def _saved_year_raster(S, grid, db, cell_store, provider, row, year, cache_key=None):
+    """The analysis context and the class raster of one year of a saved profile."""
     geometry = json.loads(row["geometry"])
     from .analysis import prepare
     ctx = prepare(S, grid, geometry)
@@ -335,7 +384,21 @@ def render_area_profile(S, grid, db, cell_store, provider, row, year, selected_c
             raise AreaProfileError(f"No annual LULC map is available for {year} in the selected area.")
     elif state == "empty":
         raise AreaProfileError(f"No annual LULC map is available for {year} in the selected area.")
-    values = _assemble_year(S, grid, db, provider, discovered_key, int(year), cells, ctx, items)
+    return ctx, _assemble_year(S, grid, db, provider, discovered_key, int(year), cells, ctx, items)
+
+
+def render_crop_outline(S, grid, db, cell_store, provider, row, year, cache_key=None):
+    """Transparent overlay outlining the Crops class of `year` and fading the rest of the AOI."""
+    from .crop_intensity import crops_class_code
+    ctx, values = _saved_year_raster(S, grid, db, cell_store, provider, row, year, cache_key)
+    crops = ctx.mask & (values == crops_class_code())
+    png, bounds = outline_png_mercator(crops, ctx.mask, grid.crs, ctx.transform)
+    return png, bounds, {"title": f"Crop area · {year}", "type": "outline", "color": hexc(OUTLINE_COLOR[:3]),
+                         "mask_year": int(year), "has_crops": bool(crops.any())}
+
+
+def render_area_profile(S, grid, db, cell_store, provider, row, year, selected_class=None, cache_key=None):
+    ctx, values = _saved_year_raster(S, grid, db, cell_store, provider, row, year, cache_key)
     rgba = np.zeros(values.shape + (4,), dtype=np.uint8)
     for code, color in CLASS_COLORS.items():
         rgb = tuple(int(color[index:index + 2], 16) for index in (1, 3, 5))

@@ -1,6 +1,11 @@
 import concurrent.futures
 import datetime as dt
+import os
 import re
+import subprocess
+import sys
+import threading
+from pathlib import Path
 
 from terrapulse.run_logging import RunLogger, collect_timings, timed_operation
 
@@ -328,3 +333,40 @@ def test_wait_for_eecu_metrics_diagnoses_permission_denied(monkeypatch):
     )
     assert result["status"] == "UNAVAILABLE"
     assert "monitoring.timeSeries.list" in result["note"]
+
+
+def test_background_usage_lookup_does_not_delay_the_run(tmp_path, monkeypatch):
+    release = threading.Event()
+    def monitoring(*_args, **_kwargs):
+        assert release.wait(20)
+        return {"seconds": 2.5, "status": "VERIFIED"}
+    monkeypatch.setattr("terrapulse.eecu.wait_for_eecu_metrics", monitoring)
+    logger = RunLogger(tmp_path)
+    run_id = logger.create({"type": "Polygon"}, 2020, 2021, {},
+                           workload_tag="test-tag", gee_project_id="test-project")
+    parent = logger.start_processing(run_id)
+    logger.update_cache(run_id, "water", 100, 0, 100, gee_monthly_operations=1)
+    logger.finish_stage(run_id, parent)
+    logger.finish_run(run_id, "Completed", background=True)   # returns while the lookup is still waiting
+    data = logger._read(logger._path(run_id))
+    assert data["status"] == "Completed" and data["eecu"]["seconds"] is None
+    release.set()
+    logger.wait_for_usage()
+    data = logger._read(logger._path(run_id))
+    assert data["eecu"]["status"] == "VERIFIED" and data["eecu"]["seconds"] == 2.5
+
+
+def test_two_processes_can_write_the_same_report(tmp_path):
+    logger = RunLogger(tmp_path)
+    run_id = logger.create({"type": "Polygon"}, 2020, 2021, {})
+    code = ("import sys; from pathlib import Path; from terrapulse.run_logging import RunLogger\n"
+            "logger = RunLogger(Path(sys.argv[1]))\n"
+            "for i in range(40): logger.add_error(sys.argv[2], f'{sys.argv[3]}-{i}')")
+    backend = Path(__file__).resolve().parents[1]
+    writers = [subprocess.Popen([sys.executable, "-c", code, str(tmp_path), run_id, name],
+                                stderr=subprocess.PIPE, text=True, env={**os.environ, "PYTHONPATH": str(backend)})
+               for name in ("a", "b")]
+    for writer in writers:
+        _, problem = writer.communicate(timeout=90)
+        assert writer.returncode == 0, problem
+    assert len(logger._read(logger._path(run_id))["errors"]) == 80

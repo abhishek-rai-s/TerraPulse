@@ -338,11 +338,12 @@ describe("annual intensity chart scales", () => {
         })),
       };
       const runoff = { type: "FeatureCollection" as const, features, threshold_km2: 0.5, qualified_cells: 30,
+        threshold_basis: "aoi_share" as const, threshold_aoi_share_pct: 0.5,
         corridor_length_distribution: distribution };
       const view = render(<ResultsPanel a={null} terrainAnalysis={terrain} runoff={runoff} runoffStatus="ready" />);
       fireEvent.click(within(view.container).getByRole("tab", { name: "Terrain" }));
       const section = within(view.container).getByRole("heading", { name: "Potential Runoff Corridors" }).closest("section")!;
-      expect(section.textContent).toContain("4 corridor(s) shown at the 90th-percentile cell threshold of 0.50 km².");
+      expect(section.textContent).toContain("4 corridor(s) shown, where at least 0.50 km² drains to the line (0.5% of the AOI).");
       expect(section.textContent).toContain("Map-visible corridor length (km, log scale)");
       expect(section.textContent).toContain("Corridors (log₁₀(count + 1))");
       expect(section.textContent).toContain("Bar color: median catchment area per length bin (log scale)");

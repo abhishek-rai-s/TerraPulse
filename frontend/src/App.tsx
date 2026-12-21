@@ -1,8 +1,8 @@
 import { DATASETS } from "./lib/references";
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
-import type { CSSProperties, FormEvent } from "react";
+import type { CSSProperties, FormEvent, ReactNode } from "react";
 import L from "leaflet";
-import { get, post, upload, preview, terrainPreview, areaProfilePreview, searchPlaces, ApiError } from "./api";
+import { get, post, upload, preview, terrainPreview, areaProfilePreview, cropOutlinePreview, searchPlaces, ApiError } from "./api";
 import Logo from "./components/Logo";
 import StartupScreen from "./components/StartupScreen";
 import MapView, { CoverageLayer, Overlay, SearchLocation, TerrainOverlay } from "./components/MapView";
@@ -114,11 +114,13 @@ export function fitGroundwaterStations(map: Pick<L.Map, "invalidateSize" | "fitB
   map.fitBounds(L.latLngBounds(points), { padding: [40, 40], maxZoom: 14 });
 }
 
-export function MapLayerLegend({ name, legend, visible, onChange }: {
+export function MapLayerLegend({ name, legend, visible, onChange, children }: {
   name: string;
   legend: any;
   visible: boolean;
   onChange: () => void;
+  /** Sub-options shown under the layer name while the layer is on. */
+  children?: ReactNode;
 }) {
   const unit = legend?.type === "ramp" && legend.unit ? ` (${legend.unit})` : "";
   const title = `${name}${unit}`;
@@ -129,6 +131,7 @@ export function MapLayerLegend({ name, legend, visible, onChange }: {
     ? preciseLimits ? chartNumber(label, chartDecimalPlaces(limits)) : formatMeasurement(label) : label;
   return <>
     <label className="map-layer-toggle"><input type="checkbox" checked={visible} onChange={onChange} /><span>{title}</span></label>
+    {visible && children}
     {visible && legend && <div className="layer-legend">
       {legend.type === "classes" ? legend.items.map((item: any) => <div key={item.label}><span className={item.color ? "sw" : "sw no-data"} style={{ background: item.color ?? "repeating-linear-gradient(45deg,#d5dad7,#d5dad7 2px,#fff 2px,#fff 4px)" }} />{item.label}</div>)
         : <><div className="grad" style={{ background: `linear-gradient(90deg, ${legend.stops.map((stop: any) => stop[1]).join(",")})` }} /><div className="lbls"><span>{formatLabel(legend.min)}</span><span>{formatLabel(legend.max)}</span></div></>}
@@ -216,6 +219,9 @@ export default function App() {
   const [compareError, setCompareError] = useState("");
   const [showOpacity, setShowOpacity] = useState(false);
   const [vegetationVisible, setVegetationVisible] = useState(true);
+  const [cropOutlineVisible, setCropOutlineVisible] = useState(false);
+  const [cropOutlines, setCropOutlines] = useState<(Awaited<ReturnType<typeof cropOutlinePreview>> | null)[] | null>(null);
+  const [cropOutlineError, setCropOutlineError] = useState("");
   const [waterVisible, setWaterVisible] = useState(true);
   const [boundariesVisible, setBoundariesVisible] = useState(false);
   const [coverageVisible, setCoverageVisible] = useState(true);
@@ -680,6 +686,36 @@ export default function App() {
   useEffect(() => () => {
     if (areaProfileOverlay?.url) URL.revokeObjectURL(areaProfileOverlay.url);
   }, [areaProfileOverlay?.url]);
+  // Crop outline of the period on the map (both periods in compare mode), from the land cover of the same year.
+  const cropOutlineId: string | null = areaProfileAnalysis?.status === "completed" && areaProfileAnalysis.result?.years?.length ? areaProfileAnalysis.id : null;
+  const cropOutlineYears = (mapDisplayMode === "compare" ? [compareLeftPeriod, compareRightPeriod] : [sel]).map(period => period.slice(0, 4)).join(",");
+  const cropOutlineShown = cropOutlineVisible && vegetationVisible && !!cropOutlineId;
+  useEffect(() => {
+    setCropOutlines(null); setCropOutlineError("");
+    if (!cropOutlineShown || !cropOutlineId) return;
+    let disposed = false;
+    const urls: string[] = [];
+    void Promise.all(cropOutlineYears.split(",").map(async year => {
+      if (!year) return null;
+      try {
+        const image = await cropOutlinePreview(cropOutlineId, Number(year));
+        if (disposed) URL.revokeObjectURL(image.url); else urls.push(image.url);
+        return image;
+      } catch (error) {
+        if (!disposed) setCropOutlineError(error instanceof Error ? error.message : "Could not load the crop area.");
+        return null;
+      }
+    })).then(images => { if (!disposed) setCropOutlines(images); });
+    return () => { disposed = true; urls.forEach(url => URL.revokeObjectURL(url)); };
+  }, [cropOutlineId, cropOutlineShown, cropOutlineYears]);
+  const cropOutlineImages = cropOutlineShown ? cropOutlines ?? [] : [];
+  const cropOutlineNotes = [...new Set(cropOutlineImages.flatMap((image, index) => {
+    if (!image) return [];
+    const year = Number(cropOutlineYears.split(",")[index]);
+    const { mask_year: maskYear, has_crops: hasCrops } = image.legend;
+    return [...(maskYear !== year ? [`No ${year} land-cover map; using ${maskYear} crops.`] : []),
+      ...(hasCrops ? [] : [`No crop area mapped in ${maskYear}.`])];
+  }))];
   useEffect(() => { setGroundwaterMapData(null); setGroundwaterStationsVisible(false); }, [geom]);
   useEffect(() => () => { areaProfileIdentifyRequest.current++; },
     [areaProfileAnalysis?.id, areaProfileYear, mapDisplayMode, compareLeftPeriod, compareRightPeriod]);
@@ -929,7 +965,7 @@ export default function App() {
             );
             if (cancelled) return;
             if (response.status === "completed" && response.result) {
-              if (!("longest_corridor" in response.result) || response.result.threshold_method !== "context_p90_v1" ||
+              if (!("longest_corridor" in response.result) || response.result.threshold_method !== "aoi_share_v1" ||
                   response.result.network_method !== "longest_branch_aoi_v1" ||
                   !Array.isArray(response.result.confluences) ||
                   response.result.contributing_area_distribution?.binning !== "log_v1" ||
@@ -1352,7 +1388,19 @@ export default function App() {
                 </div>
                 {(mapDisplayMode === "timeline" ? vegetationOverlay : compareOverlays?.vegetation) && <div className="map-product-legend">
                   <MapLayerLegend name="Vegetation" visible={vegetationVisible} onChange={() => setVegetationVisible(value => !value)}
-                    legend={mapDisplayMode === "timeline" ? vegetationLegend : compareLegends?.vegetation?.left ?? compareLegends?.vegetation?.right} />
+                    legend={mapDisplayMode === "timeline" ? vegetationLegend : compareLegends?.vegetation?.left ?? compareLegends?.vegetation?.right}>
+                    <label className="map-layer-toggle layer-suboption" title={cropOutlineId ? "Outline the land-cover Crops class and fade everything else" : "Needs a completed land-cover (Site Profile) analysis"}>
+                      <input type="checkbox" checked={cropOutlineVisible && !!cropOutlineId} disabled={!cropOutlineId} onChange={() => setCropOutlineVisible(value => !value)} />
+                      <span>Crop area outline</span>
+                    </label>
+                    {!cropOutlineId && <div className="muted layer-suboption-note">Needs land-cover results</div>}
+                    {cropOutlineShown && <div className="layer-suboption-note">
+                      {!cropOutlines && <span className="muted" role="status">Loading crop area…</span>}
+                      {cropOutlineImages.some(image => image?.legend.has_crops) && <div className="crop-outline-key"><i style={{ borderColor: cropOutlineImages.find(image => image)?.legend.color }} />Crop area (outside is faded)</div>}
+                      {cropOutlineNotes.map(note => <div className="muted" key={note}>{note}</div>)}
+                      {cropOutlineError && <span className="err" role="alert">{cropOutlineError}</span>}
+                    </div>}
+                  </MapLayerLegend>
                 </div>}
                 {(mapDisplayMode === "timeline" ? waterOverlay : compareOverlays?.water) && <div className="map-product-legend">
                   <MapLayerLegend name="Surface Water" visible={waterVisible} onChange={() => setWaterVisible(value => !value)}
@@ -1455,6 +1503,7 @@ export default function App() {
             <MapView nav={cfg.nav_bounds as Box} region={cfg.region_bounds as Box} basemap={basemap} zoomFallback={zoomFallback} onBasemapChange={setBasemapId} aoi={geom}
               profileVectors={visibleProfileVectors} vectorOverlays={vectorOverlays}
               vegetationOverlay={mapDisplayMode === "timeline" && vegetationVisible && vegetationOverlay ? { ...vegetationOverlay, opacity } : null}
+              cropOutline={mapDisplayMode === "timeline" && vegetationOverlay && cropOutlineImages[0] ? { ...cropOutlineImages[0], opacity: 1 } : null}
               waterOverlay={mapDisplayMode === "timeline" && waterVisible && waterOverlay ? { ...waterOverlay, opacity } : null}
               areaProfileOverlay={mapDisplayMode === "timeline" && areaProfileVisible && areaProfileOverlay ? { ...areaProfileOverlay, opacity } : null}
               groundwaterStations={groundwaterStationsVisible ? groundwaterMapData?.stations ?? null : null}
@@ -1478,7 +1527,10 @@ export default function App() {
                 ...(vegetationVisible && compareOverlays.vegetation ? [{ id: "vegetation", zIndex: 350, ...compareOverlays.vegetation }] : []),
                 ...(waterVisible && compareOverlays.water ? [{ id: "water", zIndex: 355, ...compareOverlays.water }] : []),
                 ...(areaProfileVisible && compareOverlays.area_profile ? [{ id: "area_profile", zIndex: 358, ...compareOverlays.area_profile }] : []),
-              ].map(layer => ({ ...layer, left: layer.left && { ...layer.left, opacity }, right: layer.right && { ...layer.right, opacity } })) } : null}
+              ].map(layer => ({ ...layer, left: layer.left && { ...layer.left, opacity }, right: layer.right && { ...layer.right, opacity } })).concat(
+                compareOverlays.vegetation && cropOutlineImages.some(Boolean) ? [{ id: "crop_outline", zIndex: 352,
+                  left: cropOutlineImages[0] ? { ...cropOutlineImages[0], opacity: 1 } : null,
+                  right: cropOutlineImages[1] ? { ...cropOutlineImages[1], opacity: 1 } : null }] : []) } : null}
               onComparisonPositionChange={setComparePosition} compareLeftPeriod={compareLeftPeriod} compareRightPeriod={compareRightPeriod}
               boundaryTiles={boundaryTileManifest} boundariesVisible={boundariesVisible} boundariesInteractive={draw.tool === "none"}
               onBoundaryTileError={message => setBoundaryError(message)} coverage={coverageVisible ? coverage : null} draw={draw} dispatch={dispatch}

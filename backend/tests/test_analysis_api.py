@@ -917,3 +917,33 @@ def test_spatial_cache_error_is_returned_without_retry(world, monkeypatch):
     assert analysis["status"] == "failed"
     assert analysis["error"] == message
     assert world["db"].job(aid)["status"] == "failed"
+
+
+def test_cancel_all_works_when_run_logs_are_missing(tmp_path):
+    settings = make_settings(tmp_path)
+    app = create_app(settings, today=TODAY)
+    client, logger = TestClient(app), app.state.run_logger
+
+    def submit():
+        response = client.post("/api/analysis-batches", json={
+            "geometry": region_geom(settings), "start_year": 2020, "end_year": 2020,
+            "selected_analyses": ["terrain"],
+        })
+        assert response.status_code == 202, response.text
+        return response.json()
+
+    old = submit()
+    logger._path(old["run_id"]).unlink()
+    response = client.post("/api/jobs/cancel-all", json={})
+    assert response.status_code == 200 and response.json() == {"cancelled": 1, "requested": 0}
+    assert app.state.db.job(old["id"])["status"] == "cancelled"
+
+    new = submit()
+    response = client.post("/api/jobs/cancel-all", json={})
+    assert response.status_code == 200 and response.json() == {"cancelled": 1, "requested": 0}
+    assert logger._read(logger._path(new["run_id"]))["status"] == "Cancelled"
+
+    single = submit()
+    logger._path(single["run_id"]).unlink(missing_ok=True)
+    response = client.post(f"/api/analysis-batches/{single['id']}/cancel", json={})
+    assert response.status_code == 200 and response.json() == {"status": "cancelled"}

@@ -4,8 +4,9 @@ import pytest
 from terrapulse.core import CLASS_NODATA
 from terrapulse.crop_intensity import (
     NOT_CROPLAND, compute_crop_intensity, crop_intensity_array, crop_intensity_layer, crops_class_code, mask_year_for,
+    monthly_crop_green,
 )
-from terrapulse.report import build_report, crop_intensity_finding
+from terrapulse.report import annual_anomalies, build_report, crop_intensity_finding, water_cycle_timing
 
 CROPS, TREES, FLOODED = 4, 2, 3
 ND = CLASS_NODATA
@@ -139,3 +140,57 @@ def test_build_report_inserts_crp_after_veg():
     assert ids[ids.index("VEG-01") + 1] == "CRP-01"
     assert report["crop_intensity"] is crop
     assert any(rule["rules"] == "CRP-01" for rule in report["confidence_rules"])
+
+
+def test_monthly_crop_green_uses_the_years_crop_mask_and_skips_unusable_months():
+    mask, row_area = _grid()
+    land_cover = {2024: np.array([[CROPS, CROPS, TREES], [TREES, TREES, TREES]], np.uint8),
+                  2025: np.array([[CROPS, TREES, TREES], [TREES, TREES, TREES]], np.uint8)}
+    green = np.array([[1, 1, 1], [1, 0, 0]], np.uint8)
+    cloudy_crops = np.array([[ND, ND, 1], [1, 0, 0]], np.uint8)
+    classes = {"2024-01": green, "2024-02": cloudy_crops, "2025-01": green, "2026-01": green}
+    monthly = [{"month": label, "status": "valid", "observed_pct": 80.0, "vegetation_km2": 0.04}
+               for label in ("2023-01", "2024-01", "2024-02", "2025-01", "2026-01")]
+    monthly.append({"month": "2025-02", "status": "no_imagery", "observed_pct": 0.0, "vegetation_km2": None})
+    rows = {row["month"]: row for row in monthly_crop_green(monthly, classes.__getitem__, land_cover, CROPS, mask, row_area)}
+    # 2023 precedes the first map, 2024-02 has no clear cropland, 2025-02 has no imagery
+    assert sorted(rows) == ["2024-01", "2025-01", "2026-01"]
+    assert [rows[m]["crop_green_km2"] for m in sorted(rows)] == [0.02, 0.01, 0.01]
+    assert rows["2026-01"]["mask_year"] == 2025
+
+
+def test_water_cycle_adds_crop_green_with_the_same_cloud_screening():
+    vegetation, crop = [], []
+    for year in (2023, 2024, 2025):
+        for month in range(1, 13):
+            row = {"month": f"{year}-{month:02d}", "status": "valid", "observed_pct": 20.0 if month == 7 else 90.0}
+            vegetation.append({**row, "vegetation_km2": 2.0 + month})
+            crop.append({**row, "crop_green_km2": 1.0 + (month if month < 4 else 0)})
+    common = {"climate": None, "water": {}, "vegetation": {"monthly": vegetation}, "groundwater_data": {}}
+    cycle = water_cycle_timing(**common, crop_green_monthly=crop)
+    by_key = {row["key"]: row for row in cycle["variables"]}
+    assert by_key["green_km2"]["peak_month"] == "December"
+    assert by_key["crop_green_km2"]["peak_month"] == "March"
+    assert cycle["months"][6]["crop_green_km2"] is None and cycle["months"][6]["green_km2"] is None
+    assert "Crops-only" in cycle["note"]
+    plain = water_cycle_timing(**common)
+    assert "crop_green_km2" not in {row["key"] for row in plain["variables"]} and "Crops-only" not in plain["note"]
+
+
+def test_annual_anomalies_separate_crop_green_from_all_vegetation():
+    vegetation, crop = [], []
+    for year, total, crops in ((2022, 4.0, 1.0), (2023, 4.0, 2.0), (2024, 4.0, 3.0)):
+        for month in range(1, 13):
+            row = {"month": f"{year}-{month:02d}", "status": "valid", "observed_pct": 90.0}
+            vegetation.append({**row, "vegetation_km2": total})
+            crop.append({**row, "crop_green_km2": crops})
+    common = {"climate": None, "water": {}, "vegetation": {"monthly": vegetation}, "groundwater_data": {},
+              "complete_years": [2022, 2023, 2024]}
+    data = annual_anomalies(**common, crop_green_monthly=crop)
+    assert [(row["key"], row["label"]) for row in data["rows"]] == [
+        ("green_km2", "Green cover, all vegetation"), ("crop_green_km2", "Green cover, crops only")]
+    assert data["rows"][0]["anomalies"] == {"2022": 0.0, "2023": 0.0, "2024": 0.0}
+    assert data["rows"][1]["anomalies"] == {"2022": -50.0, "2023": 0.0, "2024": 50.0}
+    assert "Crops-only" in data["note"]
+    plain = annual_anomalies(**common)
+    assert [row["key"] for row in plain["rows"]] == ["green_km2"] and "Crops-only" not in plain["note"]

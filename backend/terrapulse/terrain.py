@@ -1,6 +1,7 @@
 """GEM-15 raster assembly and terrain derivative production."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import math
 
@@ -8,8 +9,8 @@ import numpy as np
 import rasterio
 from pyproj import CRS, Transformer
 from rasterio.features import geometry_mask
-from rasterio.transform import from_origin
-from rasterio.warp import reproject, Resampling
+from rasterio.transform import array_bounds, from_origin
+from rasterio.warp import reproject, Resampling, transform_bounds
 from shapely import transform as transform_geometry
 from shapely.geometry import mapping
 
@@ -97,21 +98,30 @@ def assemble_dtm(windows, grid: TerrainGrid) -> tuple[np.ndarray, np.ndarray]:
     elevation = np.full((grid.height, grid.width), np.nan, dtype=np.float32)
     for window in windows:
         source = window.values.filled(np.nan).astype(np.float32, copy=False)
-        warped = np.full(elevation.shape, np.nan, dtype=np.float32)
+        # Warp only the part of the AOI grid this window can reach; warping all of it for every 1 km
+        # window made the time grow with the square of the area.
+        bounds = transform_bounds(window.crs, grid.crs, *array_bounds(*source.shape, window.transform), densify_pts=21)
+        corner_a, corner_b = ~grid.transform @ (bounds[0], bounds[3]), ~grid.transform @ (bounds[2], bounds[1])
+        col0, row0 = max(0, math.floor(corner_a[0]) - 2), max(0, math.floor(corner_a[1]) - 2)
+        col1, row1 = min(grid.width, math.ceil(corner_b[0]) + 2), min(grid.height, math.ceil(corner_b[1]) + 2)
+        if col0 >= col1 or row0 >= row1:
+            continue
+        target = elevation[row0:row1, col0:col1]
+        warped = np.full(target.shape, np.nan, dtype=np.float32)
         reproject(
             source=source,
             destination=warped,
             src_transform=window.transform,
             src_crs=window.crs,
             src_nodata=np.nan,
-            dst_transform=grid.transform,
+            dst_transform=grid.transform @ rasterio.Affine.translation(col0, row0),
             dst_crs=grid.crs,
             dst_nodata=np.nan,
             resampling=Resampling.bilinear,
             init_dest_nodata=True,
         )
-        fill = ~np.isfinite(elevation) & np.isfinite(warped)
-        elevation[fill] = warped[fill]
+        fill = ~np.isfinite(target) & np.isfinite(warped)
+        target[fill] = warped[fill]
     valid = np.isfinite(elevation)
     if not valid.any():
         raise ValueError("GEM-15 source windows contain no valid elevation pixels for this AOI")
@@ -263,9 +273,8 @@ def fetch_terrain_windows(geometry, national_grid, data_dir, progress=lambda *_a
 
     store = TerrainCellStore(data_dir, national_grid)
     cell_transformer = Transformer.from_crs(national_grid.crs, 4326, always_xy=True)
-    windows = []
+    requests = []
     total = max(1, len(cells) * len(items))
-    done = 0
     for cell_id in cells:
         _, x_text, y_text = cell_id.rsplit("_", 2)
         x_index, y_index = int(x_text), int(y_text)
@@ -275,10 +284,19 @@ def fetch_terrain_windows(geometry, national_grid, data_dir, progress=lambda *_a
             left, bottom, left + cell_size, bottom + cell_size, densify_pts=21
         )
         for source_item in items:
-            done += 1
-            progress(done, total, f"{source_item.item_id}/{cell_id}")
             if intersects(source_item.bounds, geographic):
-                windows.append(store.read_cell(source_item, cell_id))
+                requests.append((source_item, cell_id))
+    skipped = total - len(requests)
+    windows = []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        pending = [pool.submit(store.read_cell, *request) for request in requests]
+        try:
+            for (source_item, cell_id), future in zip(requests, pending):   # results keep the cell order
+                windows.append(future.result())
+                progress(skipped + len(windows), total, f"{source_item.item_id}/{cell_id}")
+        except BaseException:
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
     if not windows:
         raise ValueError("GEM-15 source windows do not intersect the terrain processing grid")
     return grid, windows, items

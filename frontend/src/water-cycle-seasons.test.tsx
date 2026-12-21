@@ -41,6 +41,19 @@ describe("water-cycle seasons processing", () => {
   });
 });
 
+describe("crops-only green cover", () => {
+  const withCrops = months.map((m, i) => ({ ...m, crop_green_km2: GREEN[i] == null ? null : GREEN[i]! * (i > 8 || i < 3 ? 0.8 : 0.2) }));
+  it("is its own series with its own legend entry, and is absent without crop data", () => {
+    expect(processWaterCycle(withCrops).series.map(s => s.key)).toContain("crop_green_km2");
+    const { unmount } = render(<WaterCycleSeasonsChart months={withCrops} />);
+    expect(screen.getByText(/Green cover, all vegetation/)).toBeTruthy();
+    expect(screen.getByText(/Green cover, crops only/)).toBeTruthy();
+    unmount();
+    render(<WaterCycleSeasonsChart months={months} />);
+    expect(screen.queryByText(/crops only \(/)).toBeNull();
+  });
+});
+
 describe("crop-season lanes", () => {
   it("switches stage halfway between months and wraps Rabi over the year end", () => {
     const kharif = laneGeometry(CROP_SEASONS[0]);

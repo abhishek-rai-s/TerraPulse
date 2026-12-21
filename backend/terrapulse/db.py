@@ -121,6 +121,10 @@ class DB:
             v = c.execute("PRAGMA user_version").fetchone()[0]
             if v > len(MIGRATIONS): raise RuntimeError(f"database schema v{v} is newer than this software")
             for i in range(v, len(MIGRATIONS)): c.executescript("BEGIN;" + MIGRATIONS[i] + f"PRAGMA user_version={i+1};COMMIT;")
+            # Indexes only affect speed, so they are added without a schema version: older code can still open the database.
+            c.execute("CREATE INDEX IF NOT EXISTS cell_products_processed ON cell_products(processed_at)")
+            c.execute("CREATE INDEX IF NOT EXISTS cell_products_years "
+                      "ON cell_products(grid_version, product, cell_id, month, status, valid_pixels)")
             if v < 5:
                 for row in c.execute("SELECT DISTINCT grid_version,product_hash,cell_id FROM cell_products").fetchall():
                     try:
@@ -300,7 +304,8 @@ class DB:
                       (message, stamp))
             for row in queued:
                 self._set_cancelled_analysis(c, row["kind"], row["id"], message, stamp)
-            return {"cancelled": len(queued), "requested": len(running)}
+            return {"cancelled": len(queued), "requested": len(running),
+                    "cancelled_batches": [row["id"] for row in queued if row["kind"] == "batch"]}
 
     @staticmethod
     def _set_cancelled_analysis(connection, kind, job_id, message, stamp):
@@ -335,19 +340,31 @@ class DB:
 
     def put_cell_product(self, grid_version, cell_id, month, product_hash, status, storage_path,
                          covered_pixels, valid_pixels, scene_ids, warnings, seconds, product="vegetation"):
+        self.put_cell_products(grid_version, month, product_hash, [{
+            "cell_id": cell_id, "status": status, "storage_path": storage_path, "covered_pixels": covered_pixels,
+            "valid_pixels": valid_pixels, "scene_ids": scene_ids, "warnings": warnings, "seconds": seconds}], product)
+
+    def put_cell_products(self, grid_version, month, product_hash, records, product="vegetation"):
+        """Index one month's cells in a single transaction."""
+        with self.tx() as c:
+            for record in records: self._put_cell_product(c, grid_version, month, product_hash, record, product)
+
+    @staticmethod
+    def _put_cell_product(c, grid_version, month, product_hash, record, product):
+        cell_id = record["cell_id"]
         try:
             _, cell_x, cell_y = cell_id.rsplit("_", 2)
             cell_x, cell_y = int(cell_x), int(cell_y)
         except (ValueError, AttributeError):
             cell_x = cell_y = None
-        with self.tx() as c:
-            c.execute("INSERT INTO cell_products(grid_version,cell_id,month,product_hash,status,storage_path,covered_pixels,valid_pixels,scene_ids,warnings,processed_at,seconds,product) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
-                      "ON CONFLICT(grid_version,cell_id,month,product_hash) DO UPDATE SET status=excluded.status,storage_path=excluded.storage_path,covered_pixels=excluded.covered_pixels,valid_pixels=excluded.valid_pixels,scene_ids=excluded.scene_ids,warnings=excluded.warnings,processed_at=excluded.processed_at,seconds=excluded.seconds,product=excluded.product",
-                      (grid_version, cell_id, month, product_hash, status, str(storage_path), int(covered_pixels), valid_pixels,
-                       json.dumps(scene_ids), json.dumps(warnings), now(), seconds, product))
-            if cell_x is not None:
-                c.execute("INSERT OR IGNORE INTO spatial_cells VALUES(?,?,?,?,?)",
-                          (grid_version, product_hash, cell_id, cell_x, cell_y))
+        c.execute("INSERT INTO cell_products(grid_version,cell_id,month,product_hash,status,storage_path,covered_pixels,valid_pixels,scene_ids,warnings,processed_at,seconds,product) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                  "ON CONFLICT(grid_version,cell_id,month,product_hash) DO UPDATE SET status=excluded.status,storage_path=excluded.storage_path,covered_pixels=excluded.covered_pixels,valid_pixels=excluded.valid_pixels,scene_ids=excluded.scene_ids,warnings=excluded.warnings,processed_at=excluded.processed_at,seconds=excluded.seconds,product=excluded.product",
+                  (grid_version, cell_id, month, product_hash, record["status"], str(record["storage_path"]),
+                   int(record["covered_pixels"]), record["valid_pixels"], json.dumps(record["scene_ids"]),
+                   json.dumps(record["warnings"]), now(), record["seconds"], product))
+        if cell_x is not None:
+            c.execute("INSERT OR IGNORE INTO spatial_cells VALUES(?,?,?,?,?)",
+                      (grid_version, product_hash, cell_id, cell_x, cell_y))
 
     def cached_cells_in_window(self, grid_version, product_hash, month, x0, x1, y0, y1):
         """Return cached cell coordinates intersecting a grid window via the spatial index."""
@@ -361,6 +378,11 @@ class DB:
         sql = "SELECT * FROM cell_products"; args = ()
         if product_hash is not None: sql += " WHERE product_hash=?"; args = (product_hash,)
         return self.q(sql + " ORDER BY month,cell_id", args)
+
+    def cell_products_version(self):
+        """Changes whenever a cell-month is added, replaced or removed."""
+        row = self.q("SELECT COUNT(*) AS n, MAX(processed_at) AS latest FROM cell_products")[0]
+        return row["n"], row["latest"]
 
     def cell_coverage_years(self, grid_version, product_hash=None, product=None):
         """One row per cached cell/year with valid pixels, optionally across product versions."""
@@ -387,7 +409,7 @@ class DB:
             batch = cell_ids[offset:offset+400]
             if not batch: continue
             marks = ",".join("?" for _ in batch)
-            results.extend(self.q(f"SELECT cell_id,month,status,storage_path,covered_pixels,processed_at{extra} FROM cell_products "
+            results.extend(self.q(f"SELECT cell_id,month,status,storage_path,covered_pixels,valid_pixels,processed_at{extra} FROM cell_products "
                 f"WHERE grid_version=? AND product_hash=? AND cell_id IN ({marks}) AND month BETWEEN ? AND ? ORDER BY month,cell_id",
                 (grid_version, product_hash, *batch, first_month, last_month)))
         return results

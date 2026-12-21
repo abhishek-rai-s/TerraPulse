@@ -110,6 +110,25 @@ describe("Area Profile linked transitions", () => {
     view.unmount();
   });
 
+  it("shows ten villages and opens the full list on hover", () => {
+    const village = Array.from({ length: 12 }, (_, index) => `Village ${index + 1}`);
+    const view = render(<AreaProfilePanel result={{ ...result, administrative_areas: { village, district: village.slice(0, 10) } }}
+      year={2021} selectedClass={null} onSelectClass={() => {}} />);
+    const more = screen.getByRole("button", { name: "Show all 12 names for Village" });
+    expect(more.textContent).toContain("... +2");
+    expect(screen.queryByRole("button", { name: /names for District/ })).toBeNull();
+    expect(screen.queryByText("Village 12")).toBeNull();
+    fireEvent.mouseEnter(more.parentElement!);
+    expect(screen.getByRole("region", { name: "All names for Village" }).querySelectorAll("li")).toHaveLength(12);
+    fireEvent.mouseLeave(more.parentElement!);
+    expect(screen.queryByText("Village 12")).toBeNull();
+    fireEvent.focus(more);
+    expect(screen.getByText("Village 12")).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByText("Village 12")).toBeNull();
+    view.unmount();
+  });
+
   it("explains that transitions need multiple years", () => {
     const singleYear = { ...result, years: [2020], annual: [result.annual[0]] };
     const view = render(<AreaProfilePanel result={singleYear} year={2020}

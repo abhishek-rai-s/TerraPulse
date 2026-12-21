@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   searchPlaces: vi.fn(),
   preview: vi.fn(),
   areaProfilePreview: vi.fn(),
+  cropOutlinePreview: vi.fn(),
   terrainPreview: vi.fn(),
   upload: vi.fn(),
   map: {
@@ -35,11 +36,11 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("./api", () => ({
   get: mocks.get, post: mocks.post, upload: mocks.upload, preview: mocks.preview,
-  terrainPreview: mocks.terrainPreview, areaProfilePreview: mocks.areaProfilePreview, searchPlaces: mocks.searchPlaces, ApiError: mocks.ApiError,
+  terrainPreview: mocks.terrainPreview, areaProfilePreview: mocks.areaProfilePreview, cropOutlinePreview: mocks.cropOutlinePreview, searchPlaces: mocks.searchPlaces, ApiError: mocks.ApiError,
 }));
 vi.mock("./components/MapView", () => ({
-  default: ({ vegetationOverlay, waterOverlay, areaProfileOverlay, profileVectors, comparison, terrainOverlays, catchment, runoffVisible, onSelectRunoff, onClearRunoff, onAreaProfileClick, onMap, searchLocation }: {
-    vegetationOverlay: Overlay | null; waterOverlay: Overlay | null; terrainOverlays: TerrainOverlay[];
+  default: ({ vegetationOverlay, cropOutline, waterOverlay, areaProfileOverlay, profileVectors, comparison, terrainOverlays, catchment, runoffVisible, onSelectRunoff, onClearRunoff, onAreaProfileClick, onMap, searchLocation }: {
+    vegetationOverlay: Overlay | null; cropOutline?: Overlay | null; waterOverlay: Overlay | null; terrainOverlays: TerrainOverlay[];
     areaProfileOverlay?: Overlay | null; comparison?: { layers: Array<{ id: string; left: Overlay | null; right: Overlay | null }> } | null;
     profileVectors?: { id: string; data: ProfileVector; opacity: number }[];
     catchment?: CatchmentFeature | null; runoffVisible?: boolean; onSelectRunoff?: (feature: RunoffFeature) => void; onClearRunoff?: () => void;
@@ -48,7 +49,7 @@ vi.mock("./components/MapView", () => ({
     searchLocation?: { lat: number; lon: number; inside_region: boolean } | null;
   }) => {
     useEffect(() => { onMap(mocks.map); }, []);
-    return <div data-testid="map-layers" data-vegetation={!!vegetationOverlay} data-water={!!waterOverlay}
+    return <div data-testid="map-layers" data-vegetation={!!vegetationOverlay} data-crop-outline={!!cropOutline} data-water={!!waterOverlay}
       data-terrain={terrainOverlays.some(layer => layer.id === "elevation_m")}
       data-profile={!!areaProfileOverlay}
       data-vectors={JSON.stringify(profileVectors?.map(layer => ({ id: layer.id, colors: layer.data.features.map(feature => feature.properties.color) })) ?? [])}
@@ -587,7 +588,7 @@ describe("ordered analysis batch", () => {
         { id: "twi_class", label: "Wetness class" }, { id: "hillshade", label: "Hillshade" },
       ] };
       if (path === "/api/terrain/analyses/t/runoff/r") return { status: "completed", result: {
-        type: "FeatureCollection", threshold_km2: 1, threshold_method: "context_p90_v1", features: [],
+        type: "FeatureCollection", threshold_km2: 1, threshold_method: "aoi_share_v1", features: [],
         network_method: "longest_branch_aoi_v1",
         confluences: [],
         longest_corridor: { aoi_length_km: 99, upstream_aoi_area_km2: 1 },
@@ -595,7 +596,7 @@ describe("ordered analysis batch", () => {
           bins: [{ start: 1, end: 1, count: 1 }] },
       } };
       if (path === "/api/terrain/analyses/t/runoff/r-new") return { status: "completed", result: {
-        type: "FeatureCollection", threshold_km2: 1, threshold_method: "context_p90_v1", features: [],
+        type: "FeatureCollection", threshold_km2: 1, threshold_method: "aoi_share_v1", features: [],
         network_method: "longest_branch_aoi_v1",
         confluences: [],
         corridor_length_distribution: { binning: "log_length_v1", length_basis: "aoi_length_km",
@@ -838,8 +839,27 @@ describe("ordered analysis batch", () => {
     fireEvent.click(screen.getByRole("button", { name: "Run analysis" }));
     await screen.findByText("Groundwater refresh failed: WRIS unavailable");
     await screen.findByRole("checkbox", { name: "Annual Land cover" }, { timeout: 5000 });
+    fireEvent.click(await screen.findByRole("button", { name: "Show timelapse and compare controls" }));
     await waitFor(() => expect((screen.getByRole("combobox", { name: "Period" }) as HTMLSelectElement).value).toBe("2021"));
     await waitFor(() => expect(mocks.areaProfilePreview).toHaveBeenCalledWith("p", 2021, null));
+
+    mocks.cropOutlinePreview.mockImplementation(async (_id: string, year: number) => ({ ...image,
+      legend: { type: "outline", color: "#c2187a", mask_year: Math.min(year, 2021), has_crops: true } }));
+    expect(screen.queryByRole("checkbox", { name: "Crop area outline" })).toBeNull();
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Vegetation" }));
+    const cropToggle = screen.getByRole("checkbox", { name: "Crop area outline" }) as HTMLInputElement;
+    expect(cropToggle.checked).toBe(false);
+    expect(mocks.cropOutlinePreview).not.toHaveBeenCalled();
+    fireEvent.click(cropToggle);
+    await waitFor(() => expect(screen.getByTestId("map-layers").getAttribute("data-crop-outline")).toBe("true"));
+    expect(mocks.cropOutlinePreview).toHaveBeenLastCalledWith("p", 2021);
+    expect(screen.queryByText(/No 2021 land-cover map/)).toBeNull();
+    // Vegetation years after the last land-cover map say which crop year is drawn.
+    fireEvent.change(screen.getByRole("combobox", { name: "Period" }), { target: { value: "2026" } });
+    await screen.findByText("No 2026 land-cover map; using 2021 crops.");
+    expect(mocks.cropOutlinePreview).toHaveBeenLastCalledWith("p", 2026);
+    fireEvent.click(screen.getByRole("checkbox", { name: "Vegetation" }));
+    expect(screen.getByTestId("map-layers").getAttribute("data-crop-outline")).toBe("false");
     view.unmount();
   }, 10000);
 });

@@ -437,12 +437,13 @@ class AnalysisService:
         return requested_pixels, cached_pixels, requested_operations, cached_operations, fresh_operations
 
     def enqueue_terrain_runoff(self, aid):
+        from .runoff import MIN_AOI_SHARE, THRESHOLD_METHOD
         output = self.S.analyses_dir / aid
         result = json.loads((output / "result.json").read_text(encoding="utf-8"))
         rasters = result.get("rasters", {})
         versions = [(output / rasters[name]).stat().st_mtime_ns
                     for name in ("downstream_index", "contributing_area_km2")]
-        job_id = "runoff-" + hash_json([aid, "context-p90", versions, 15])
+        job_id = "runoff-" + hash_json([aid, THRESHOLD_METHOD, MIN_AOI_SHARE, versions, 15])
         result_file = output / "runoff" / f"{job_id}.geojson"
         self.db.enqueue_runoff(job_id, aid, None, result_file.is_file())
         return job_id
@@ -612,17 +613,17 @@ class AnalysisService:
                 self.run_logger.finish_stage(run_id, parent_stage_id, "Completed")
                 parent_stage_id = None
                 self.run_logger.finish_run(
-                    run_id, "Completed with errors" if final_errors else "Completed"
+                    run_id, "Completed with errors" if final_errors else "Completed", background=True
                 )
         except JobCancelled as exc:
             if run_id:
                 self.run_logger.close_open_stages(run_id, "Cancelled", str(exc))
-                self.run_logger.finish_run(run_id, "Cancelled", str(exc))
+                self.run_logger.finish_run(run_id, "Cancelled", str(exc), background=True)
             raise
         except Exception as exc:
             if run_id:
                 self.run_logger.close_open_stages(run_id, "Failed", str(exc))
-                self.run_logger.finish_run(run_id, "Failed", str(exc))
+                self.run_logger.finish_run(run_id, "Failed", str(exc), background=True)
             raise
         finally:
             self._active_run_id = previous_run_id
@@ -770,14 +771,22 @@ class AnalysisService:
         run_id = self._active_run_id
         active_stage_id = None
         active_stage = None
+        reported_at = 0.0
         def prog(stage, i, n, label):
-            nonlocal active_stage_id, active_stage
+            nonlocal active_stage_id, active_stage, reported_at
+            # A large area reports tens of thousands of cell checks and each report is a database write,
+            # so steps of one stage are recorded at most twice a second.
+            if stage == active_stage and stage != "cache" and i < n and time.monotonic() - reported_at < 0.5:
+                return
+            reported_at = time.monotonic()
             if self.db.cancellation_requested(aid): raise JobCancelled("Cancelled from terminal.")
             if stage == "cache":
                 self._active_gee_operations += 1
             elif stage == "gee_discovery":
                 self._active_gee_discoveries += 1
-            if run_id and stage != active_stage:
+            if stage != active_stage and not run_id:
+                active_stage = stage
+            elif stage != active_stage:
                 if active_stage_id:
                     self.run_logger.finish_stage(run_id, active_stage_id)
                 module = row.get("product", "vegetation")

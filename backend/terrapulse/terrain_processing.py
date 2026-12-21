@@ -1,13 +1,13 @@
 """Numerical terrain products on a single projected raster grid."""
 from __future__ import annotations
 
-from collections import deque
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 import heapq
 import math
 
 import numpy as np
 from affine import Affine
+from shapely import linestrings
 from shapely.geometry import LineString
 from shapely.ops import linemerge, unary_union
 
@@ -80,38 +80,42 @@ def priority_flood(elevation: np.ndarray, valid: np.ndarray, epsilon: float = 1e
     valid = valid & np.isfinite(elevation)
     if not valid.any():
         raise TerrainProcessingError("No valid terrain cells are available for conditioning")
-    filled = elevation.astype(np.float64, copy=True)
-    visited = np.zeros(valid.shape, dtype=bool)
-    heap: list[tuple[float, int, int]] = []
+    # A barrier border lets every cell look at its eight neighbours without bounds checks.
+    stride = width + 2
+    padded = np.zeros((height + 2, stride), dtype=bool)
+    padded[1:-1, 1:-1] = valid
+    enclosed = np.ones(valid.shape, dtype=bool)
+    for dr in (-1, 0, 1):
+        for dc in (-1, 0, 1):
+            enclosed &= padded[1 + dr:height + 1 + dr, 1 + dc:width + 1 + dc]
+    outlets = np.zeros(padded.shape, dtype=bool)
+    outlets[1:-1, 1:-1] = valid & ~enclosed
+    levels = np.zeros(padded.shape, dtype=np.float64)
+    levels[1:-1, 1:-1] = np.where(valid, elevation, 0)
 
-    for row, col in zip(*np.nonzero(valid)):
-        if row == 0 or col == 0 or row == height - 1 or col == width - 1:
-            is_outlet = True
-        else:
-            is_outlet = not (
-                valid[row - 1, col - 1] and valid[row - 1, col] and valid[row - 1, col + 1]
-                and valid[row, col - 1] and valid[row, col + 1]
-                and valid[row + 1, col - 1] and valid[row + 1, col] and valid[row + 1, col + 1]
-            )
-        if is_outlet:
-            visited[row, col] = True
-            heapq.heappush(heap, (filled[row, col], int(row), int(col)))
-
+    # Plain lists and bytes: indexing NumPy arrays one cell at a time is several times slower.
+    closed = bytearray((~padded | outlets).astype(np.uint8).tobytes())
+    level_of = levels.ravel().tolist()
+    heap = [(level_of[index], index) for index in np.flatnonzero(outlets).tolist()]
+    heapq.heapify(heap)
+    neighbours = (-stride - 1, -stride, -stride + 1, -1, 1, stride - 1, stride, stride + 1)
+    push, pop = heapq.heappush, heapq.heappop
     while heap:
-        level, row, col = heapq.heappop(heap)
-        for dr in (-1, 0, 1):
-            for dc in (-1, 0, 1):
-                if dr == 0 and dc == 0:
-                    continue
-                nr, nc = row + dr, col + dc
-                if nr < 0 or nc < 0 or nr >= height or nc >= width or visited[nr, nc] or not valid[nr, nc]:
-                    continue
-                visited[nr, nc] = True
-                filled[nr, nc] = max(filled[nr, nc], level + epsilon)
-                heapq.heappush(heap, (filled[nr, nc], nr, nc))
+        level, index = pop(heap)
+        raised = level + epsilon
+        for offset in neighbours:
+            neighbour = index + offset
+            if closed[neighbour]:
+                continue
+            closed[neighbour] = 1
+            current = level_of[neighbour]
+            if current < raised:
+                level_of[neighbour] = current = raised
+            push(heap, (current, neighbour))
 
-    if not np.array_equal(visited, valid):
+    if not all(closed):
         raise TerrainProcessingError("Hydrological conditioning could not reach every valid terrain cell")
+    filled = np.array(level_of, dtype=np.float64).reshape(padded.shape)[1:-1, 1:-1]
     filled[~valid] = np.nan
     return filled.astype(np.float32)
 
@@ -130,44 +134,36 @@ def d8_flow_accumulation(
 
     height, width = conditioned.shape
     valid = valid & np.isfinite(conditioned)
-    downstream = np.full(conditioned.size, -1, dtype=np.int64)
-    indegree = np.zeros(conditioned.size, dtype=np.int32)
-    flat = conditioned.ravel()
-    mask = valid.ravel()
-    distances = {
-        (dr, dc): math.hypot(dr * pixel_height, dc * pixel_width)
-        for dr in (-1, 0, 1) for dc in (-1, 0, 1) if dr or dc
-    }
-
-    for row, col in zip(*np.nonzero(valid)):
-        source = row * width + col
-        best_drop = 0.0
-        target = -1
-        for (dr, dc), distance in distances.items():
-            nr, nc = row + dr, col + dc
-            if nr < 0 or nc < 0 or nr >= height or nc >= width or not valid[nr, nc]:
+    best_drop = np.zeros(conditioned.shape, dtype=conditioned.dtype)
+    downstream = np.full(conditioned.shape, -1, dtype=np.int64)
+    index = np.arange(conditioned.size, dtype=np.int64).reshape(conditioned.shape)
+    for dr in (-1, 0, 1):
+        for dc in (-1, 0, 1):
+            if not dr and not dc:
                 continue
-            neighbor = nr * width + nc
-            drop = (flat[source] - flat[neighbor]) / distance
-            if drop > best_drop:
-                best_drop, target = drop, neighbor
-        downstream[source] = target
-        if target >= 0:
-            indegree[target] += 1
+            here = (slice(max(0, -dr), height - max(0, dr)), slice(max(0, -dc), width - max(0, dc)))
+            there = (slice(max(0, dr), height - max(0, -dr)), slice(max(0, dc), width - max(0, -dc)))
+            with np.errstate(invalid="ignore"):
+                drop = (conditioned[here] - conditioned[there]) / math.hypot(dr * pixel_height, dc * pixel_width)
+                steeper = valid[here] & valid[there] & (drop > best_drop[here])
+            best_drop[here][steeper] = drop[steeper]
+            downstream[here][steeper] = index[there][steeper]
+    downstream = downstream.ravel()
 
-    accumulation = np.zeros(conditioned.size, dtype=np.int64)
-    accumulation[mask] = 1
-    queue = deque(np.flatnonzero(mask & (indegree == 0)).tolist())
+    # Pass each cell's count on once everything upstream of it has arrived, one wave of cells at a time.
+    mask = valid.ravel()
+    indegree = np.bincount(downstream[downstream >= 0], minlength=conditioned.size)
+    accumulation = mask.astype(np.int64)
+    wave = np.flatnonzero(mask & (indegree == 0))
     processed = 0
-    while queue:
-        source = queue.popleft()
-        processed += 1
-        target = downstream[source]
-        if target >= 0:
-            accumulation[target] += accumulation[source]
-            indegree[target] -= 1
-            if indegree[target] == 0:
-                queue.append(int(target))
+    while wave.size:
+        processed += wave.size
+        targets = downstream[wave]
+        flowing = targets >= 0
+        targets = targets[flowing]
+        np.add.at(accumulation, targets, accumulation[wave[flowing]])
+        np.subtract.at(indegree, targets, 1)
+        wave = np.unique(targets[indegree[targets] == 0])
     if processed != int(mask.sum()):
         raise TerrainProcessingError("D8 flow network contains a cycle")
 
@@ -329,36 +325,40 @@ def contour_lines(
         raise TerrainProcessingError("Contour interval would create too many lines; increase the interval")
     levels = np.array([float(index * decimal_interval) for index in range(first, last + 1)])
 
+    # Corner values of every 2 x 2 pixel square, clockwise from the top left; squares touching NoData are left out.
+    corner_offsets = ((0, 0), (0, 1), (1, 1), (1, 0))
     height, width = elevation.shape
-    segments_by_level: dict[float, list[LineString]] = {}
-    edge_pairs = ((0, 1), (1, 2), (2, 3), (3, 0))
-    for row in range(height - 1):
-        for col in range(width - 1):
-            corners = (
-                (row, col), (row, col + 1),
-                (row + 1, col + 1), (row + 1, col),
-            )
-            if not all(valid[r, c] and np.isfinite(elevation[r, c]) for r, c in corners):
-                continue
-            corner_values = [float(elevation[r, c]) for r, c in corners]
-            low, high = min(corner_values), max(corner_values)
-            for level in levels[(levels > low) & (levels <= high)]:
-                crossings = []
-                for start, end in edge_pairs:
-                    a, b = corner_values[start], corner_values[end]
-                    if (a < level <= b) or (b < level <= a):
-                        fraction = (level - a) / (b - a)
-                        r0, c0 = corners[start]
-                        r1, c1 = corners[end]
-                        col_at = c0 + (c1 - c0) * fraction
-                        row_at = r0 + (r1 - r0) * fraction
-                        crossings.append(transform @ (col_at + 0.5, row_at + 0.5))
-                if len(crossings) == 2:
-                    segments_by_level.setdefault(float(level), []).append(LineString(crossings))
-                elif len(crossings) == 4:
-                    segments_by_level.setdefault(float(level), []).extend(
-                        (LineString(crossings[:2]), LineString(crossings[2:]))
-                    )
+    usable = valid & np.isfinite(elevation)
+    corners = [elevation[dr:height - 1 + dr, dc:width - 1 + dc] for dr, dc in corner_offsets]
+    complete = np.logical_and.reduce([usable[dr:height - 1 + dr, dc:width - 1 + dc] for dr, dc in corner_offsets])
+    rows, cols = np.nonzero(complete & (np.minimum.reduce(corners) < np.maximum.reduce(corners)))
+    values = np.stack([corner[rows, cols].astype(np.float64) for corner in corners], axis=1)
+    # One entry per (square, level it crosses), square by square.
+    first_level = np.searchsorted(levels, values.min(axis=1), side="right")
+    crossings = np.searchsorted(levels, values.max(axis=1), side="right") - first_level
+    square = np.repeat(np.arange(len(rows)), crossings)
+    level_index = np.arange(len(square)) - np.repeat(np.cumsum(crossings) - crossings, crossings) + first_level[square]
+
+    segments_by_level: dict[float, np.ndarray] = {}
+    codes, first_seen = np.unique(level_index, return_index=True)
+    order = np.argsort(level_index, kind="stable")
+    groups = dict(zip(codes.tolist(), np.split(order, np.cumsum(np.bincount(level_index)[codes])[:-1]))) if len(codes) else {}
+    for code in codes[np.argsort(first_seen)].tolist():
+        level, members = float(levels[code]), square[groups[code]]
+        points, crossed = [], []
+        for start, end in ((0, 1), (1, 2), (2, 3), (3, 0)):
+            a, b = values[members, start], values[members, end]
+            crossed.append(((a < level) & (level <= b)) | ((b < level) & (level <= a)))
+            fraction = np.divide(level - a, b - a, out=np.zeros_like(a), where=crossed[-1])
+            (r0, c0), (r1, c1) = corner_offsets[start], corner_offsets[end]
+            x = (cols[members] + c0) + (c1 - c0) * fraction + 0.5
+            y = (rows[members] + r0) + (r1 - r0) * fraction + 0.5
+            points.append(np.stack([x * transform.a + y * transform.b + transform.c,
+                                    x * transform.d + y * transform.e + transform.f], axis=1))
+        # A level crosses two edges of a square (one segment) or all four (two segments), so the crossings
+        # taken in edge order pair up into segments.
+        ends = np.stack(points, axis=1)[np.stack(crossed, axis=1)].reshape(-1, 2, 2)
+        segments_by_level[level] = linestrings(ends)
     contours = []
     for level, segments in segments_by_level.items():
         merged = linemerge(unary_union(segments))

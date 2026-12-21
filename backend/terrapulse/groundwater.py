@@ -46,18 +46,39 @@ GROUNDWATER_SEASONS = ((1, 2), (3, 4, 5), (6, 7, 8, 9), (10, 11, 12))
 log = logging.getLogger(__name__)
 
 
+def _aoi_local(geom):
+    """Project the AOI to a metre-based azimuthal grid centred on its centroid."""
+    aoi = shape(geom)
+    lon, lat = aoi.centroid.x, aoi.centroid.y
+    local = CRS.from_proj4(f"+proj=aeqd +lat_0={lat} +lon_0={lon} +datum=WGS84 +units=m +no_defs")
+    project = Transformer.from_crs("EPSG:4326", local, always_xy=True).transform
+    local_aoi = shapely_transform(aoi, lambda coordinates: np.column_stack(project(coordinates[:,0],coordinates[:,1])))
+    return aoi, local_aoi, project
+
+
+def _padded_bounds(aoi, pad_km):
+    """AOI lon/lat bounds grown by pad_km on every side."""
+    west, south, east, north = aoi.bounds
+    lat_pad = pad_km / 111.32
+    widest = max(abs(south), abs(north))
+    lon_pad = min(180.0, pad_km / max(111.32 * math.cos(math.radians(min(widest, 89.9))), 1e-6))
+    return west - lon_pad, south - lat_pad, east + lon_pad, north + lat_pad
+
+
 def _idw_rows(rows):
+    # Selection uses distance from the AOI edge (0 inside the AOI).
     primary = [row for row in rows if row["distance_km"] <= 5]
     chosen = primary if len(primary) >= 3 else rows
     radius = 5 if len(primary) >= 3 else 10 if chosen else None
-    exact = [row for row in chosen if row["distance_km"] < 1e-6]
+    exact = [row for row in chosen if row["centroid_distance_km"] < 1e-6]
     return exact[:1] if exact else chosen, radius
 
 
 def _idw_value(rows, field):
     if not rows:
         return None
-    distances = np.array([row["distance_km"] for row in rows], dtype=float)
+    # Weights interpolate to the AOI reference point (centroid).
+    distances = np.array([row["centroid_distance_km"] for row in rows], dtype=float)
     values = np.array([row[field] for row in rows], dtype=float)
     exact = np.where(distances < 1e-6)[0]
     return float(values[exact[0]]) if len(exact) else float(np.average(values, weights=1 / np.maximum(distances, .001)**2))
@@ -208,18 +229,14 @@ class GroundwaterService:
             raise RuntimeError("Groundwater cache is incompatible with the current processing version; back up and clear the groundwater cache before running analysis.")
 
     def _districts(self, geom):
-        aoi = shape(geom)
-        lon, lat = aoi.centroid.x, aoi.centroid.y
-        local = CRS.from_proj4(f"+proj=aeqd +lat_0={lat} +lon_0={lon} +datum=WGS84 +units=m +no_defs")
-        project = Transformer.from_crs("EPSG:4326", local, always_xy=True).transform
-        center = Point(*project(lon, lat))
+        aoi, local_aoi, project = _aoi_local(geom)
         frame = pyogrio.read_dataframe(self.boundary_path, columns=["state_name", "district"],
-                                       bbox=(lon-.2, lat-.2, lon+.2, lat+.2))
+                                       bbox=_padded_bounds(aoi, 12))
         frame["geometry"] = frame.geometry.map(lambda geometry: shapely_transform(
             geometry, lambda coordinates: np.column_stack(project(coordinates[:,0],coordinates[:,1]))
         ))
         boundary_units = sorted({(str(row["state_name"]).strip(), str(row["district"]).strip())
-                                 for _, row in frame.iterrows() if row.geometry.distance(center) <= 10000})
+                                 for _, row in frame.iterrows() if row.geometry.distance(local_aoi) <= 10000})
         state_aliases, district_aliases = load_wris_mappings(self.mapping_path)
         api_units = []
         for state, district in boundary_units:
@@ -227,6 +244,11 @@ class GroundwaterService:
             api_districts = district_aliases.get((state.casefold(), district.casefold()), [district])
             api_units.extend((api_state, api_district, state, district) for api_district in api_districts)
         return sorted(set(api_units))
+
+    def coverage_version(self):
+        """Changes whenever the record of completed WRIS requests changes."""
+        with closing(self.connect()) as db:
+            return tuple(db.execute("SELECT COUNT(*), MAX(updated_at), SUM(status='complete') FROM groundwater_coverage").fetchone())
 
     def coverage_districts(self, bounds):
         """Return district geometries and months completely fetched for all WRIS groups."""
@@ -600,17 +622,16 @@ class GroundwaterService:
 
     def result(self, geometry, start_year=None, end_year=None, include_audit=False):
         self._require_processing_version()
-        aoi = shape(geometry).centroid
-        lat0, lon0 = aoi.y, aoi.x
-        lat_pad = 10 / 111.32
-        lon_pad = min(180.0, 10 / max(111.32 * math.cos(math.radians(lat0)), 1e-6))
+        aoi, local_aoi, project = _aoi_local(geometry)
+        lat0, lon0 = aoi.centroid.y, aoi.centroid.x
+        west, south, east, north = _padded_bounds(aoi, 10)
         rows = self.connect()
         try:
             query = """SELECT s.*,m.month,m.groundwater_mbgl,
                 m.valid_observation_count,m.qc_status,m.confidence,m.datatype_code
                 FROM groundwater_stations s JOIN groundwater_monthly m USING(station_id)
                 WHERE s.latitude BETWEEN ? AND ? AND s.longitude BETWEEN ? AND ?"""
-            params = (lat0 - lat_pad, lat0 + lat_pad, lon0 - lon_pad, lon0 + lon_pad)
+            params = (south, north, west, east)
             if start_year is not None and end_year is not None:
                 query += " AND m.month BETWEEN ? AND ?"
                 params += (f"{start_year}-01", f"{end_year}-12")
@@ -621,7 +642,8 @@ class GroundwaterService:
         for r in data:
             lat, lon = math.radians(r["latitude"]), math.radians(r["longitude"])
             a, b = math.radians(lat0), math.radians(lon0)
-            r["distance_km"] = 6371 * 2 * math.asin(math.sqrt(math.sin((lat-a)/2)**2 + math.cos(a)*math.cos(lat)*math.sin((lon-b)/2)**2))
+            r["distance_km"] = local_aoi.distance(Point(*project(r["longitude"], r["latitude"]))) / 1000
+            r["centroid_distance_km"] = 6371 * 2 * math.asin(math.sqrt(math.sin((lat-a)/2)**2 + math.cos(a)*math.cos(lat)*math.sin((lon-b)/2)**2))
             elevation, depth = r["dem_elevation_m"], r["groundwater_mbgl"]
             if r["station_status"] != "active":
                 status = "station_excluded"

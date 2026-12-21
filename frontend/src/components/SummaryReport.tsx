@@ -1,4 +1,5 @@
-import { useCallback, useContext, useEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import type { CSSProperties, ReactNode } from "react";
 import { Bar, BarChart, CartesianGrid, Cell, ComposedChart, Line, LineChart, ReferenceArea, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import type { YAxisTickContentProps } from "recharts";
@@ -772,7 +773,8 @@ const WATER_CYCLE_ROWS: Array<{ key: string; label: string; unit: string; digits
   { key: "sm0", label: "Soil moisture 0–7 cm", unit: "m³/m³", digits: 2, color: [...WATER_CYCLE_COLORS.soil] },
   { key: "sm1", label: "Soil moisture 7–28 cm", unit: "m³/m³", digits: 2, color: [...WATER_CYCLE_COLORS.soil] },
   { key: "sm2", label: "Soil moisture 28–100 cm", unit: "m³/m³", digits: 2, color: [...WATER_CYCLE_COLORS.soil] },
-  { key: "green_km2", label: "Green cover", unit: "km²", digits: 2, color: [...WATER_CYCLE_COLORS.green] },
+  { key: "green_km2", label: "Green cover, all vegetation", unit: "km²", digits: 2, color: [...WATER_CYCLE_COLORS.green] },
+  { key: "crop_green_km2", label: "Green cover, crops only", unit: "km²", digits: 2, color: [...WATER_CYCLE_COLORS.crop] },
   { key: "water_km2", label: "Surface water", unit: "km²", digits: 2, color: [...WATER_CYCLE_COLORS.water] },
   { key: "well_level_m", label: "Well level vs mean", unit: "m", digits: 1, color: [...WATER_CYCLE_COLORS.well] },
 ];
@@ -849,7 +851,7 @@ function WaterCycleFigure({ cycle }: { cycle: WaterCycle }) {
       </div>
       <FigureNotes
         note={`${cycle.note ?? ""} Shading is relative within each row, so compare timing between rows; the numbers give the actual monthly means. Wells are read only a few times a year, so most well months are empty.`}
-        source={`${SOURCES.era5Combined.label}; ${SOURCES.water.label}; ${SOURCES.ndvi.label}; ${SOURCES.groundwater.label}`}
+        source={`${SOURCES.era5Combined.label}; ${SOURCES.water.label}; ${SOURCES.ndvi.label}; ${byKey.has("crop_green_km2") ? `${SOURCES.lulc.label}; ` : ""}${SOURCES.groundwater.label}`}
       />
     </figure>
   );
@@ -868,7 +870,7 @@ function WaterCycleSeasonsFigure({ cycle }: { cycle: WaterCycle }) {
       <figcaption>Water-cycle indicators and crop seasons by calendar month</figcaption>
       <WaterCycleSeasonsChart months={cycle.months} />
       <FigureNotes
-        note={`Each indicator is a 3-month rolling average scaled between its own lowest (0) and highest (1) month. Soil moisture line: 0–100 cm; shaded band: range of the 0–7, 7–28 and 28–100 cm layers. Gaps indicate insufficient data.${smallWater} Crop-season timelines are general national timelines; actual planting and harvest dates vary by region, state, district, crop and production system.`}
+        note={`Each indicator is a 3-month rolling average scaled between its own lowest (0) and highest (1) month. Soil moisture line: 0–100 cm; shaded band: range of the 0–7, 7–28 and 28–100 cm layers. Gaps indicate insufficient data.${series.some(s => s.key === "crop_green_km2") ? " The two green-cover lines have separate scales, so compare their timing here and their areas in the calendar below." : ""}${smallWater} Crop-season timelines are general national timelines; actual planting and harvest dates vary by region, state, district, crop and production system.`}
         source={`Indicator data as in the water-cycle calendar below; crop seasons adapted from ${LITERATURE.fewsNetIndia.cite.replace(", ", " (")})`}
       />
     </figure>
@@ -982,7 +984,7 @@ function WaterAnomalyFigure({ data }: { data: WaterAnomalies }) {
       </div>
       <FigureNotes
         note={`${data.note ?? ""} Shading is scaled within each row. Hover a cell for the actual value.`}
-        source={`${SOURCES.era5Combined.label}; ${SOURCES.water.label}; ${SOURCES.ndvi.label}; ${SOURCES.groundwater.label}`}
+        source={`${SOURCES.era5Combined.label}; ${SOURCES.water.label}; ${SOURCES.ndvi.label}; ${data.rows.some(row => row.key === "crop_green_km2") ? `${SOURCES.lulc.label}; ` : ""}${SOURCES.groundwater.label}`}
       />
     </figure>
   );
@@ -1023,6 +1025,24 @@ function SoilMoistureDistributionFigures({ soil, panelWidth }: { soil: Row; pane
 
 type GroundwaterAxis = ReturnType<typeof groundwaterAxis>;
 
+/** True while the web report is being printed ("Print report" button). */
+const ReportPrinting = createContext(false);
+
+/** True while printing: from the Print report button or the browser's own print (Ctrl+P). */
+function usePrinting() {
+  const fromButton = useContext(ReportPrinting);
+  const [fromBrowser, setFromBrowser] = useState(false);
+  useEffect(() => {
+    // flushSync so the chart re-renders before the browser captures the page
+    const before = () => flushSync(() => setFromBrowser(true));
+    const after = () => setFromBrowser(false);
+    window.addEventListener("beforeprint", before);
+    window.addEventListener("afterprint", after);
+    return () => { window.removeEventListener("beforeprint", before); window.removeEventListener("afterprint", after); };
+  }, []);
+  return STATIC_RENDER || fromButton || fromBrowser;
+}
+
 function groundwaterTick(axis: GroundwaterAxis) {
   return ({ x, y, payload }: YAxisTickContentProps) =>
     axis.broken && payload.value === 0.1
@@ -1031,6 +1051,10 @@ function groundwaterTick(axis: GroundwaterAxis) {
 }
 
 function GroundwaterElevationTrend({ rows, stations, axis }: { rows: Row[]; stations: Array<{ key: string; label: string; color: string }>; axis: GroundwaterAxis }) {
+  // legend toggles are web-only; print and PDF always show every line
+  const [hiddenOnScreen, setHidden] = useState<string[]>([]);
+  const printing = usePrinting();
+  const hidden = printing ? [] : hiddenOnScreen;
   if (!rows.some(row => ["aoi_elevation_idw", ...stations.map(station => station.key)].some(key => num(row[key]) != null))) return null;
   const plotted = rows.map(row => {
     const encoded: Row = { ...row, t: monthIndex(String(row.month)) };
@@ -1046,6 +1070,8 @@ function GroundwaterElevationTrend({ rows, stations, axis }: { rows: Row[]; stat
   // lines bridge gaps of up to 6 months between readings; longer gaps are left open
   const split = splitSeriesAtGaps(plotted, Object.keys(lineStyle), 6);
   const time = monthTimeAxis(rows.map(row => String(row.month)));
+  const allKeys = Object.keys(lineStyle);
+  const allHidden = allKeys.every(key => hidden.includes(key));
   return (
     <figure className="report-chart report-chart-wide">
       <figcaption>Monthly groundwater elevation (m AMSL)</figcaption>
@@ -1058,17 +1084,29 @@ function GroundwaterElevationTrend({ rows, stations, axis }: { rows: Row[]; stat
             <Tooltip content={<ReportTooltip decode={axis.decode} formatLabel={monthLabel} />} />
             {split.segments.map(segment => {
               const style = lineStyle[segment.base];
-              // a reading with no neighbouring month gets a dot so it stays visible without a line
-              const dot = segment.points === 1 ? { r: Math.max(2, style.strokeWidth / 2), fill: style.stroke, fillOpacity: style.strokeOpacity ?? 1, stroke: "none" } : false;
-              return <Line key={segment.key} dataKey={segment.key} {...style} dot={dot} activeDot={false} connectNulls={false} isAnimationActive={false} />;
+              // every reading gets a dot; lines join readings only within the gap rule above
+              const dot = { r: Math.max(2, style.strokeWidth / 2), fill: style.stroke, fillOpacity: style.strokeOpacity ?? 1, stroke: "none" };
+              return <Line key={segment.key} dataKey={segment.key} {...style} hide={hidden.includes(segment.base)} dot={dot} activeDot={false} connectNulls={false} isAnimationActive={false} />;
             })}
           </LineChart>
         </ResponsiveContainer>
       </div>
-      <div className="report-chart-legend">
-        <span><i style={{ background: "#172f43", opacity: 0.25, height: 5 }} />AOI IDW average</span>
-        {stations.map(station => <span key={station.key}><i style={{ background: station.color }} />{station.label}</span>)}
-      </div>
+      {printing ? (
+        <div className="report-chart-legend">
+          <span><i style={{ background: "#172f43", opacity: 0.25, height: 5 }} />AOI IDW average</span>
+          {stations.map(station => <span key={station.key}><i style={{ background: station.color }} />{station.label}</span>)}
+        </div>
+      ) : (
+        <div className="report-chart-legend">
+          <button type="button" className="report-legend-all" onClick={() => setHidden(allHidden ? [] : allKeys)}>{allHidden ? "Show all" : "Hide all"}</button>
+          {[{ key: "aoi_elevation_idw", label: "AOI IDW average", swatch: { background: "#172f43", opacity: 0.25, height: 5 } },
+            ...stations.map(station => ({ key: station.key, label: station.label, swatch: { background: station.color } }))].map(item => (
+            <button type="button" key={item.key} aria-pressed={!hidden.includes(item.key)} onClick={() => setHidden(value => value.includes(item.key) ? value.filter(key => key !== item.key) : [...value, item.key])}>
+              <i style={item.swatch} />{item.label}
+            </button>
+          ))}
+        </div>
+      )}
       <FigureNotes
         note={`The AOI line is an inverse-distance-weighted estimate from available monitoring wells; station records may have gaps.${axis.broken ? " An axis break compresses the unused lower elevation range." : ""}`}
         source={SOURCES.groundwater.label}
@@ -1079,7 +1117,7 @@ function GroundwaterElevationTrend({ rows, stations, axis }: { rows: Row[]; stat
 }
 
 function GroundwaterSeasonalElevation({ rows, axis }: { rows: Row[]; axis: GroundwaterAxis }) {
-  if (!rows.length) return null;
+  if (!rows.some(row => num(row.value) != null)) return null;
   const plotted = rows.map(row => ({ ...row, value: typeof row.value === "number" && Number.isFinite(row.value) ? axis.encode(row.value) : null }));
   return (
     <figure className="report-chart report-chart-wide">
@@ -1091,7 +1129,7 @@ function GroundwaterSeasonalElevation({ rows, axis }: { rows: Row[]; axis: Groun
             <XAxis dataKey="label" height={45} label={chartXAxisLabel("Year-Season")} tick={{ fontSize: 11, fill: "#69756f" }} minTickGap={24} />
             <YAxis width={85} label={chartYAxisLabel("Elevation (m AMSL)")} domain={axis.domain} ticks={axis.ticks} interval={0} allowDataOverflow tick={groundwaterTick(axis)} />
             <Tooltip content={<ReportTooltip decode={axis.decode} />} />
-            <Bar dataKey="value" name="Groundwater elevation (m AMSL)" maxBarSize={36} isAnimationActive={ANIMATE}>
+            <Bar dataKey="value" name="Groundwater elevation (m AMSL)" maxBarSize={36} minPointSize={2} isAnimationActive={false}>
               {rows.map((row, index) => <Cell key={index} fill={SEASON_PALETTES.groundwater[row.season as keyof typeof SEASON_PALETTES.groundwater]} />)}
             </Bar>
           </BarChart>
@@ -1101,7 +1139,7 @@ function GroundwaterSeasonalElevation({ rows, axis }: { rows: Row[]; axis: Groun
         {Object.entries(SEASON_PALETTES.groundwater).map(([season, color]) => <span key={season}><i style={{ background: color }} />{SEASON_SHORT[season] ? `${SEASON_SHORT[season]} (${season})` : season}</span>)}
       </div>
       <FigureNotes
-        note={`Seasonal means of available monthly AOI groundwater elevation estimates.${axis.broken ? " An axis break compresses the unused lower elevation range." : ""}`}
+        note={`Seasonal means of available monthly AOI groundwater elevation estimates; a season with one estimate uses that value, and seasons without data are left blank.${axis.broken ? " An axis break compresses the unused lower elevation range." : ""}`}
         source={SOURCES.groundwater.label}
         sourceUrl={SOURCES.groundwater.url}
       />
@@ -1255,6 +1293,7 @@ function GroundwaterStationInventory({ rows, colors }: { rows: Row[]; colors: Ma
           ))}
         </tbody>
       </table>
+      <p className="report-table-note">Distance is measured from the AOI boundary; stations inside the AOI show 0 km.</p>
     </div>
   );
 }
@@ -2500,13 +2539,15 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
     row.aoi_elevation_idw = num(groundwaterMonthly.find(item => String(item.month) === month)?.groundwater_elevation_idw);
     return row;
   });
+  // every season from the first to the last year is kept, so seasons without readings show as gaps
+  const gwYears = groundwaterMonthly.map(row => Number(String(row.month).slice(0, 4))).filter(Number.isFinite);
   const gwSeasonElevationRows = [{ season: "WN", months: [1, 2] }, { season: "SM", months: [3, 4, 5] }, { season: "MO", months: [6, 7, 8, 9] }, { season: "PM", months: [10, 11, 12] }].flatMap(({ season, months }) =>
-    [...new Set(groundwaterMonthly.map(row => Number(String(row.month).slice(0, 4))))].sort((a, b) => a - b).map(year => {
+    (gwYears.length ? Array.from({ length: Math.max(...gwYears) - Math.min(...gwYears) + 1 }, (_, i) => Math.min(...gwYears) + i) : []).map(year => {
       const values = groundwaterMonthly
         .filter(row => Number(String(row.month).slice(0, 4)) === year && months.includes(Number(String(row.month).slice(5, 7))))
         .map(row => num(row.groundwater_elevation_idw));
       return { year, season, label: `${year} ${season}`, value: average(values) };
-    }).filter(row => row.value != null)
+    })
   ).sort((a, b) => a.year - b.year || ["WN", "SM", "MO", "PM"].indexOf(a.season) - ["WN", "SM", "MO", "PM"].indexOf(b.season));
   const gwAxis = groundwaterAxis([
     ...gwDepthRows.flatMap(row => [num(row.aoi_elevation_idw), ...gwStationSeries.map(series => num(row[series.key]))]),
@@ -2683,6 +2724,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
   );
 
   return (
+    <ReportPrinting.Provider value={printing}>
     <ReportMapResources.Provider value={mapResources}>
       <article ref={reportRef} id="report-top" className={`summary-report${printMode ? " is-print-route" : ""}`} style={{ "--report-panel-width": chartWidth ?? 600 } as CSSProperties}>
         {/* before the report loads there is no section bar, so the export buttons sit above the content */}
@@ -3887,12 +3929,13 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
                 {(() => {
                   const vars = report.water_cycle!.variables;
                   const find = (key: string) => vars.find(v => v.key === key);
-                  const rain = find("rain"), deep = find("sm2") ?? find("sm1"), waterV = find("water_km2"), well = find("well_level_m"), green = find("green_km2");
+                  const rain = find("rain"), deep = find("sm2") ?? find("sm1"), waterV = find("water_km2"), well = find("well_level_m"), green = find("green_km2"), cropGreen = find("crop_green_km2");
                   const lag = (v?: WaterCycleVariable) => v?.lag_after_rain_peak_months == null ? "" : v.lag_after_rain_peak_months === 0 ? " (same month)" : ` (${v.lag_after_rain_peak_months} month${v.lag_after_rain_peak_months === 1 ? "" : "s"} after rainfall)`;
                   const parts = [
                     rain && `Rainfall peaks in ${rain.peak_month}`,
                     deep && `deep soil moisture in ${deep.peak_month}${lag(deep)}`,
                     green && `green cover in ${green.peak_month}${lag(green)}`,
+                    cropGreen && `green cover on cropland in ${cropGreen.peak_month}${lag(cropGreen)}`,
                     waterV && `surface-water area in ${waterV.peak_month}${lag(waterV)}`,
                     well && `well levels are highest in ${well.peak_month}${lag(well)}`,
                   ].filter(Boolean);
@@ -4228,5 +4271,6 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
         </>}
       </article>
     </ReportMapResources.Provider>
+    </ReportPrinting.Provider>
   );
 }

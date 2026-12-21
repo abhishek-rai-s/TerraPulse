@@ -138,7 +138,10 @@
   height: 13px;
   margin: 0;
 }
-.flow-symbol-toggle { padding-left: 19px; }
+.flow-symbol-toggle, .layer-suboption { padding-left: 19px; }
+.layer-suboption-note { padding-left: 38px; font-size: 11px; }
+.crop-outline-key { display: flex; align-items: center; gap: 6px; }
+.crop-outline-key i { flex: none; width: 12px; height: 12px; border: 2px solid; box-sizing: border-box; }
 .map-product-legend .layer-legend { min-width: 0; padding: 0 0 0 19px; }
 
 
@@ -388,6 +391,11 @@
 .site-admin-table { width: 100%; border-collapse: collapse; font-size: 11px; }
 .site-admin-table th, .site-admin-table td { text-align: left; vertical-align: top; padding: 5px 8px; border-bottom: 1px solid var(--line); }
 .site-admin-table th { width: 110px; }
+.place-names-more { display: inline-block; }
+.place-names-more > button { height: auto; padding: 0 6px; border-radius: 4px; color: var(--accent); font-size: 11px; line-height: 1.5; }
+.place-names-list { position: fixed; z-index: 4000; width: min(360px, calc(100vw - 16px)); max-height: min(320px, calc(100vh - 16px)); overflow: auto; overscroll-behavior: contain; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); box-shadow: 0 6px 24px #10251c40; color: var(--ink); font-size: 12px; }
+.place-names-list ul { columns: 2; column-gap: 16px; margin: 6px 0 0; padding: 0; list-style: none; }
+.place-names-list li { break-inside: avoid; padding: 2px 0; overflow-wrap: anywhere; }
 .lulc-kpis .kpi b { font-size: 16px; }
 .lulc-change-kpi span, .lulc-prominent-kpi span { display: block; }
 .lulc-change-kpi .lulc-change-label, .lulc-prominent-kpi .lulc-change-label { text-transform: uppercase; letter-spacing: .04em; }
@@ -2108,6 +2116,9 @@
 .groundwater-controls .segmented button { border: 0; border-radius: 5px; padding: 6px 10px; background: transparent; color: #506057; font-size: 11px; cursor: pointer; }
 .groundwater-controls .segmented button.selected { background: #245c45; color: white; }
 .groundwater-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.groundwater-stations tr.groundwater-station-selected td { background: #eef5f0; font-weight: 600; }
+.groundwater-stations tr.groundwater-station-faded td { opacity: .4; }
+.groundwater-table-note { margin: 6px 0 0; font-size: 11px; }
 .groundwater-stations { max-height: 270px; overflow: auto; border: 1px solid #e2e8e3; border-radius: 6px; }
 .groundwater-stations table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 11px; }
 .groundwater-stations th, .groundwater-stations td { padding: 7px 9px; border-bottom: 1px solid #edf0ed; text-align: left; white-space: nowrap; }
@@ -2126,6 +2137,7 @@
 .groundwater-chart-legend span { display: inline-flex; align-items: center; gap: 4px; }
 .groundwater-chart-legend button { display: inline-flex; align-items: center; gap: 3px; min-height: 18px; max-width: 100%; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; white-space: normal; overflow-wrap: anywhere; text-align: left; }
 .groundwater-chart-legend button[aria-pressed="false"] { opacity: .4; }
+.groundwater-chart-legend .groundwater-legend-all { font-weight: 600; color: var(--text, #172f43); text-decoration: underline; cursor: pointer; }
 .groundwater-chart-legend i { width: 10px; height: 3px; flex: none; }
 .groundwater-results .chart-window.is-expanded .chart-expandable-plot { height: min(500px, max(240px, 55vh)) !important; }
 @media (max-width: 600px) { .groundwater-kpis { grid-template-columns: 1fr; } }

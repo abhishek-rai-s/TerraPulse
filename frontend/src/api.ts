@@ -36,6 +36,10 @@ export async function areaProfilePreview(id: string, year: number, classCode: nu
   if (classCode != null) params.set("class_code", String(classCode));
   return imagePreview(`/api/area-profiles/${id}/preview?${params}`);
 }
+/** Outline of the land-cover Crops class for a year; `legend.mask_year` is the land-cover year actually used. */
+export async function cropOutlinePreview(id: string, year: number) {
+  return imagePreview(`/api/area-profiles/${id}/crop-outline?year=${year}`);
+}
 export async function downloadBundle(body: unknown, onProgress?: (received: number, total: number) => void): Promise<Blob> {
   const response = await parse(await fetch("/api/downloads", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }));
   const total = Number(response.headers.get("Content-Length") ?? 0);

@@ -25,16 +25,16 @@ describe("coverage grid navigation", () => {
     const coverage: CoverageLayer = { type: "FeatureCollection", features: [feature] };
     try {
       const view = render(<MapView {...props} coverage={coverage} />);
-      fireEvent.mouseOver(view.container.querySelector(".leaflet-overlay-pane path")!);
+      fireEvent.mouseOver(view.container.querySelector(".leaflet-dataCoverage-pane path")!);
       expect(view.container.textContent).toContain("Groundwater*: 2 years");
       expect(view.container.textContent).toContain("* District request coverage does not guarantee observations");
       const updated = { ...feature, properties: { ...feature.properties, groundwater_years: [2021] } };
       view.rerender(<MapView {...props} coverage={{ ...coverage, features: [updated] }} />);
-      fireEvent.mouseOver(view.container.querySelector(".leaflet-overlay-pane path")!);
+      fireEvent.mouseOver(view.container.querySelector(".leaflet-dataCoverage-pane path")!);
       expect(view.container.textContent).toContain("Groundwater*: 1 year");
       const aggregate = { ...updated, properties: { ...updated.properties, aggregated: true } };
       view.rerender(<MapView {...props} coverage={{ ...coverage, aggregated: true, features: [aggregate] }} />);
-      fireEvent.mouseOver(view.container.querySelector(".leaflet-overlay-pane path")!);
+      fireEvent.mouseOver(view.container.querySelector(".leaflet-dataCoverage-pane path")!);
       expect(view.container.textContent).not.toContain("Groundwater*");
       expect(view.container.textContent).not.toContain("coverage does not guarantee observations");
       view.unmount();
@@ -98,7 +98,7 @@ describe("coverage grid navigation", () => {
       const fitBounds = vi.spyOn(map!, "fitBounds").mockImplementation(() => map!);
       const mapDoubleClick = vi.fn();
       map!.on("dblclick", mapDoubleClick);
-      fireEvent.doubleClick(view.container.querySelector(".leaflet-overlay-pane path")!);
+      fireEvent.doubleClick(view.container.querySelector(".leaflet-dataCoverage-pane path")!);
       const [bounds, options] = fitBounds.mock.calls[0];
       expect((bounds as L.LatLngBounds).getSouthWest()).toEqual(L.latLng(27, 75));
       expect((bounds as L.LatLngBounds).getNorthEast()).toEqual(L.latLng(27.03, 75.02));
@@ -109,16 +109,16 @@ describe("coverage grid navigation", () => {
       const single: CoverageLayer["features"][number] = { ...feature, properties: { ...feature.properties, cell_id: "single", aggregated: false,
         cached_bounds: [75.01, 27.01, 75.02, 27.02] } };
       view.rerender(<MapView {...props} coverage={{ ...coverage, aggregated: false, features: [single] }} />);
-      fireEvent.doubleClick(view.container.querySelector(".leaflet-overlay-pane path")!);
+      fireEvent.doubleClick(view.container.querySelector(".leaflet-dataCoverage-pane path")!);
       const singleBounds = fitBounds.mock.calls[1][0] as L.LatLngBounds;
       expect(singleBounds.getSouthWest()).toEqual(L.latLng(27.01, 75.01));
       expect(singleBounds.getNorthEast()).toEqual(L.latLng(27.02, 75.02));
       const { cached_bounds: _bounds, ...legacyProperties } = feature.properties;
       view.rerender(<MapView {...props} coverage={{ ...coverage, features: [{ ...feature, properties: legacyProperties }] }} />);
-      fireEvent.doubleClick(view.container.querySelector(".leaflet-overlay-pane path")!);
+      fireEvent.doubleClick(view.container.querySelector(".leaflet-dataCoverage-pane path")!);
       expect(fitBounds).toHaveBeenCalledTimes(2);
       view.rerender(<MapView {...props} draw={{ ...initial, tool: "polygon" }} coverage={coverage} />);
-      fireEvent.doubleClick(view.container.querySelector(".leaflet-overlay-pane path")!);
+      fireEvent.doubleClick(view.container.querySelector(".leaflet-dataCoverage-pane path")!);
       expect(fitBounds).toHaveBeenCalledTimes(2);
       expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ t: "dblClick" }));
       view.unmount();

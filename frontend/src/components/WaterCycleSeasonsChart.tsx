@@ -10,13 +10,14 @@ const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
 const SOIL_LAYERS = ["sm0", "sm1", "sm2"] as const;
 
 type Indicator = {
-  key: string; name: string; unit: string; short: string; color: string; digits: number;
+  key: string; name: string; legend?: string; unit: string; short: string; color: string; digits: number;
   dash?: string; cap?: "butt" | "round"; band?: boolean;
 };
 const WATER_CYCLE_INDICATORS: Indicator[] = [
   { key: "rain", name: "Rainfall", unit: "mm", short: "Rain", color: rgb(WATER_CYCLE_COLORS.rain), digits: 0 },
   { key: "sm_root", name: "Soil moisture", unit: "m³/m³", short: "Soil", color: rgb(WATER_CYCLE_COLORS.soil), digits: 2, band: true },
-  { key: "green_km2", name: "Green cover", unit: "km²", short: "Green", color: rgb(WATER_CYCLE_COLORS.green), digits: 2, dash: "10 5" },
+  { key: "green_km2", name: "Green cover", legend: "Green cover, all vegetation", unit: "km²", short: "Green", color: rgb(WATER_CYCLE_COLORS.green), digits: 2, dash: "10 5" },
+  { key: "crop_green_km2", name: "Green cover on cropland", legend: "Green cover, crops only", unit: "km²", short: "Crops", color: rgb(WATER_CYCLE_COLORS.crop), digits: 2, dash: "4 3" },
   { key: "water_km2", name: "Surface water", unit: "km²", short: "Water", color: rgb(WATER_CYCLE_COLORS.water), digits: 2, dash: "0.5 5", cap: "round" },
   { key: "well_level_m", name: "Well level vs mean", unit: "m", short: "Wells", color: rgb(WATER_CYCLE_COLORS.well), digits: 1, dash: "7 6 0.5 6", cap: "round" },
 ];
@@ -82,7 +83,7 @@ export function WaterCycleSeasonsChart({ months }: { months: Row[] }) {
   return (
     <div className="report-wcs">
       <svg className="report-wcs-svg" viewBox={`0 0 ${W} ${H}`} role="img"
-        aria-label="Line chart of rainfall, soil moisture, green cover, surface water and well level by calendar month, each scaled from its own low to high, with Kharif, Rabi and Zaid crop-season timelines below">
+        aria-label="Line chart of rainfall, soil moisture, green cover (all vegetation and crops only), surface water and well level by calendar month, each scaled from its own low to high, with Kharif, Rabi and Zaid crop-season timelines below">
         {/* gridlines and y labels */}
         {[0, 1].map(v => (
           <g key={v}>
@@ -158,7 +159,7 @@ export function WaterCycleSeasonsChart({ months }: { months: Row[] }) {
               {s.band && band && <rect x={0} y={1} width={30} height={10} fill={s.color} fillOpacity={0.14} />}
               <line x1={1} x2={29} y1={6} y2={6} stroke={s.color} strokeWidth={2.5} strokeDasharray={s.dash} strokeLinecap={s.cap ?? "butt"} />
             </svg>
-            {s.name} ({s.unit}{s.key === "sm_root" ? ", 0–100 cm; band = layer range" : ""})
+            {s.legend ?? s.name} ({s.unit}{s.key === "sm_root" ? ", 0–100 cm; band = layer range" : ""})
           </span>
         ))}
         {!series.some(s => s.key === "sm_root") && band && (

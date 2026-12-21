@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import json
 import math
+import shutil
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,6 +17,7 @@ from numcodecs import Blosc
 from rasterio.features import geometry_mask
 from shapely.geometry import box, mapping, shape
 
+from .blocks import block_grid, block_settings, cell_slices, fetch_splitting, group_cells, run_parallel
 from .dates import month_bounds, retry_no_imagery
 from .grid import RegionGrid, build_cell_grid
 from .products import VARS as VEGETATION_VARS
@@ -24,6 +27,30 @@ from .water import COUNT_NODATA, SOURCE_PROCESSING_VERSION, WATER_COLLECTION, WA
 
 class SpatialCacheError(RuntimeError):
     pass
+
+
+class CellGroup:
+    """Read access to one cell-month Zarr (v2) group: its attributes, and its arrays by name.
+
+    An area has tens of thousands of these small groups and opening one through the zarr library takes
+    longer than fetching it, so the single-chunk layout write_cell produces is decoded directly.
+    Any other layout is read with zarr."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.attrs = json.loads((self.path / ".zattrs").read_text(encoding="utf-8"))
+
+    def __getitem__(self, name):
+        meta = json.loads((self.path / name / ".zarray").read_text(encoding="utf-8"))
+        shape, codec = tuple(meta["shape"]), meta.get("compressor") or {}
+        if (meta.get("zarr_format") != 2 or meta.get("chunks") != meta["shape"] or codec.get("id") != "blosc"
+                or meta.get("filters") or meta.get("order") != "C"):
+            return np.asarray(zarr.open_group(str(self.path), mode="r", zarr_format=2)[name][:])
+        try:
+            payload = (self.path / name / ".".join("0" for _ in shape)).read_bytes()
+        except FileNotFoundError:          # Zarr leaves out a chunk that only holds the fill value
+            return np.full(shape, meta["fill_value"], dtype=np.dtype(meta["dtype"]))
+        return np.frombuffer(Blosc().decode(payload), dtype=np.dtype(meta["dtype"])).reshape(shape)
 
 
 class CellRasterStore:
@@ -63,6 +90,7 @@ class CellRasterStore:
         self.root = S.data_dir / "store" / product / S.grid.version / self.product_hash
         self.discover = discover_fn
         self._write_lock = threading.Lock()
+        self._request_cells = {}
         self.g = SimpleNamespace(attrs={"store_hash": self.product_hash, "crs": grid.crs,
             "grid_version": S.grid.version, "grid_origin_m": list(S.grid.origin_m),
             "cell_size_m": S.grid.cell_size_m, "pixel_size": S.grid.pixel_size,
@@ -77,7 +105,7 @@ class CellRasterStore:
         if not (candidate / ".zgroup").exists():
             return None
         try:
-            group = zarr.open_group(str(candidate), mode="r", zarr_format=2)
+            group = CellGroup(candidate)
             if group.attrs.get("product_hash") == self.product_hash or self._compatible_gee_group(group):
                 return group
         except (OSError, ValueError, zarr.errors.ZarrError):
@@ -101,13 +129,24 @@ class CellRasterStore:
         # pixels. Search other product hashes only when the direct cache misses.
         if self.root.parent.exists():
             for root in self.root.parent.iterdir():
-                if not root.is_dir() or root == self.root:
+                if root == self.root or not (root / cell_id).is_dir():
                     continue
                 candidate = root / cell_id / label[:4] / f"{label[5:]}.zarr"
                 group = self._open_group_path(candidate)
                 if group is not None:
                     return group
         return None
+
+    def _is_stored(self, cell_id, label, storage_path):
+        """Whether an indexed cell-month's files are where the index says (without opening them)."""
+        return any((Path(path) / ".zgroup").is_file() for path in (storage_path, self.cell_path(cell_id, label)) if path)
+
+    def _cells_with_files(self, cell_ids):
+        """The cells that have any month on disk, under this or an earlier product version."""
+        if not cell_ids or not self.root.parent.exists():
+            return set()
+        roots = [root for root in self.root.parent.iterdir() if root.is_dir()]
+        return {cell_id for cell_id in cell_ids if any((root / cell_id).is_dir() for root in roots)}
 
     def _compatible_gee_group(self, group):
         attrs = group.attrs
@@ -141,7 +180,7 @@ class CellRasterStore:
             seconds = old_row["seconds"] or 0
         else:
             status = attrs.get("status", "valid")
-            storage_path = str(group.store_path.store.root)
+            storage_path = str(group.path)
             covered_pixels = int(attrs.get("covered_pixels", 0))
             valid_pixels = int(attrs.get("valid_pixels", 0))
             scene_ids, warnings, seconds = [], [], 0
@@ -158,10 +197,11 @@ class CellRasterStore:
             self.S.grid.version, cell_ids, labels[0], labels[-1], self.product_hash
         ) if labels else []
         present = {(row["cell_id"], row["month"]) for row in rows}
+        stored = self._cells_with_files({cell_id for cell_id in cell_ids
+                                         if any((cell_id, label) not in present for label in labels)})
         for label in labels:
-            for ix, iy, _, _ in cells:
-                cell_id = self.grid.cell_id(ix, iy)
-                if (cell_id, label) in present:
+            for cell_id in cell_ids:
+                if cell_id not in stored or (cell_id, label) in present:
                     continue
                 group = self._open_group(cell_id, label)
                 if group is not None:
@@ -175,8 +215,10 @@ class CellRasterStore:
         if group is None:
             arrays = {k: np.full((h, h), fill, dtype=np.dtype(dtype)) for k, (dtype, fill) in self.vars.items()}
             return arrays, np.zeros((h, h), dtype=bool)
-        arrays = {name: np.asarray(group[name][:]) for name in self.vars}
-        return arrays, np.asarray(group["coverage"][:], dtype=bool)
+        return self._read_group(group)
+
+    def _read_group(self, group):
+        return {name: np.array(group[name]) for name in self.vars}, np.array(group["coverage"], dtype=bool)
 
     def write_cell(self, cell_id, label, arrays, coverage, metadata):
         path = self.cell_path(cell_id, label)
@@ -184,7 +226,7 @@ class CellRasterStore:
         stage = path.with_name(path.name + ".stage-" + uuid.uuid4().hex)
         comp = Blosc(cname="zstd", clevel=int(self.S.processing.compression_level), shuffle=Blosc.BITSHUFFLE)
         try:
-            group = zarr.open_group(str(stage), mode="w", zarr_format=2)
+            stage.mkdir()
             attrs = {"cell_id": cell_id, "grid_version": self.S.grid.version,
                 "crs": self.S.grid.crs, "origin_m": list(self.S.grid.origin_m),
                 "cell_size_m": self.S.grid.cell_size_m, "pixel_size": self.S.grid.pixel_size,
@@ -200,10 +242,20 @@ class CellRasterStore:
                     "valid_scl_classes": list(self.S.data_source.valid_scl_classes),
                     "high_ndvi_threshold": float(self.S.ndvi.high_ndvi_threshold),
                 })
-            group.attrs.update(attrs)
-            for name in self.vars:
-                group.create_array(name, data=arrays[name], chunks=(100, 100), compressors=comp)
-            group.create_array("coverage", data=coverage.astype(np.uint8), chunks=(100, 100), compressors=comp)
+            # Zarr v2 files, written directly: the zarr library needs about 0.1 s for these five small arrays.
+            (stage / ".zgroup").write_text('{"zarr_format": 2}', encoding="utf-8")
+            (stage / ".zattrs").write_text(json.dumps(attrs), encoding="utf-8")
+            for name, values in (*((name, arrays[name]) for name in self.vars), ("coverage", coverage.astype(np.uint8))):
+                values = np.ascontiguousarray(values)
+                folder = stage / name
+                folder.mkdir()
+                (folder / ".zarray").write_text(json.dumps({
+                    "zarr_format": 2, "shape": list(values.shape), "chunks": list(values.shape),
+                    "dtype": values.dtype.str, "fill_value": 0, "order": "C", "filters": None,
+                    "dimension_separator": ".", "compressor": comp.get_config(),
+                }), encoding="utf-8")
+                if values.any():
+                    (folder / "0.0").write_bytes(comp.encode(values))
             # The stage is a complete replacement group. Rename keeps readers from seeing a partial Zarr group.
             with self._write_lock:
                 backup = path.with_name(path.name + ".old-" + uuid.uuid4().hex)
@@ -213,11 +265,9 @@ class CellRasterStore:
                     if backup.exists() and not path.exists(): backup.rename(path)
                     raise
                 if backup.exists():
-                    import shutil
                     shutil.rmtree(backup, ignore_errors=True)
         finally:
             if stage.exists():
-                import shutil
                 shutil.rmtree(stage, ignore_errors=True)
 
     def read_all(self, label, win=None):
@@ -237,20 +287,34 @@ class CellRasterStore:
         xc = self.grid.transform.c + self.grid.transform.a * (cols + .5)
         yc = self.grid.transform.f + self.grid.transform.e * (rows + .5)
         ix = np.floor((xc - ox) / cell).astype(int); iy = np.floor((yc - oy) / cell).astype(int)
-        for item in cached:
+
+        def place(item):                   # cells do not overlap, so threads never write the same pixels
             cx, cy = item["cell_x"], item["cell_y"]
             group = self._open_group(item["cell_id"], label)
-            if group is None: continue
+            if group is None: return
             row_positions, col_positions = np.flatnonzero(iy == cy), np.flatnonzero(ix == cx)
-            if not len(row_positions) or not len(col_positions): continue
+            if not len(row_positions) or not len(col_positions): return
             local_cols = np.floor((xc[col_positions]-(ox+cx*cell))/res).astype(int)
             local_rows = np.floor(((oy+(cy+1)*cell)-yc[row_positions])/res).astype(int)
             for name in self.vars:
-                tile = np.asarray(group[name][np.ix_(local_rows, local_cols)])
-                out[name][np.ix_(row_positions, col_positions)] = tile
+                out[name][np.ix_(row_positions, col_positions)] = group[name][np.ix_(local_rows, local_cols)]
+
+        if len(cached) < 16:
+            for item in cached: place(item)
+        else:
+            with ThreadPoolExecutor(max_workers=8) as pool: list(pool.map(place, cached))
         return out
 
     def request_cells(self, geometry):
+        """Grid cells the AOI touches, as (ix, iy, cell grid, AOI mask). Every step of a run asks for them again."""
+        key = json.dumps(geometry, sort_keys=True)
+        if key not in self._request_cells:
+            while len(self._request_cells) >= 4:
+                self._request_cells.pop(next(iter(self._request_cells)), None)
+            self._request_cells[key] = self._find_request_cells(geometry)
+        return list(self._request_cells[key])
+
+    def _find_request_cells(self, geometry):
         geom = shape(geometry); projected = self.grid.to_grid(geom)
         r0, r1, c0, c1 = self.grid.window_for_bounds(projected.bounds)
         cell = self.grid.cell_size_m
@@ -287,15 +351,14 @@ class CellRasterStore:
         if not cells: raise SpatialCacheError("The AOI does not overlap the India grid")
         # A cell is the cache unit: populate every 10 m pixel in each cell the
         # AOI touches so later AOIs in those cells can reuse the same imagery.
-        full_cell = np.ones((int(self.S.grid.cell_size_m / self.S.grid.pixel_size),) * 2, dtype=bool)
-        required = len(cells) * int(full_cell.sum())
-        if required * 100 / (1000*1000) > self.S.limits.max_aoi_km2 * 1.25:
+        pixels = int(self.S.grid.cell_size_m / self.S.grid.pixel_size)
+        full = pixels * pixels
+        if len(cells) * full * 100 / (1000*1000) > self.S.limits.max_aoi_km2 * 2:
             raise SpatialCacheError("The AOI intersects too many grid cells for one request")
         # Scene discovery must include the whole touched cells, not just the AOI.
         bboxes = [cellgrid.bounds_lonlat for _, _, cellgrid, _ in cells]
         bbox = (min(b[0] for b in bboxes), min(b[1] for b in bboxes),
                 max(b[2] for b in bboxes), max(b[3] for b in bboxes))
-        discover = self.discover
         product_rows = self.db.cell_product_versions(
             self.S.grid.version,
             [self.grid.cell_id(ix, iy) for ix, iy, _, _ in cells],
@@ -304,45 +367,64 @@ class CellRasterStore:
             self.product_hash,
         ) if labels else []
         products = {(row["cell_id"], row["month"]): row for row in product_rows}
+        stored = self._cells_with_files({self.grid.cell_id(ix, iy) for ix, iy, _, _ in cells
+                                         if any((self.grid.cell_id(ix, iy), label) not in products for label in labels)})
+        block_cells, workers = block_settings(self.S)
         result_status = {}
         total = max(1, len(cells)*len(labels)); done = 0
         for label in labels:
-            tasks = []; month_states = []
+            whole = []; partial = []; month_states = []
             for ix, iy, cellgrid, _aoi_mask in cells:
-                requested = full_cell
-                done += 1; progress("cache_check", done, total, f"{label} {self.grid.cell_id(ix, iy)}")
                 cid = self.grid.cell_id(ix, iy)
+                progress("cache_check", done, total, f"{label} {cid}")
                 # A completed cell-month is represented in SQLite by its
-                # covered-pixel count. Avoid opening and decompressing all five
-                # Zarr arrays just to discover that a repeat request is a hit.
+                # covered-pixel count, so a repeat request opens no raster.
                 row = products.get((cid, label))
-                group = self._open_group(cid, label, row["storage_path"] if row else None) if row else None
                 retry_unavailable = row and row["status"] == "no_imagery" and retry_no_imagery(label, today)
-                if row and not retry_unavailable and int(row["covered_pixels"] or 0) >= full_cell.size and group is not None:
-                    month_states.append(row["status"])
+                if row and not retry_unavailable and int(row["covered_pixels"] or 0) >= full and self._is_stored(cid, label, row["storage_path"]):
+                    month_states.append(row["status"]); done += 1
                     continue
-                arrays, coverage = self.read_cell(cid, label)
+                group = self._open_group(cid, label) if not retry_unavailable and (row or cid in stored) else None
+                if group is None:
+                    whole.append((ix, iy, cid))
+                    continue
+                arrays, coverage = self._read_group(group)
                 if row is None and np.all(coverage):
-                    group = self._open_group(cid, label)
-                    if group is not None:
-                        row = self._index_compatible_group(cid, label, group)
-                        retry_unavailable = row["status"] == "no_imagery" and retry_no_imagery(label, today)
-                if retry_unavailable:
-                    coverage[:] = False
-                missing = requested & ~coverage
-                if not missing.any():
-                    month_states.append(row["status"] if row else (group.attrs.get("status", "valid") if group is not None else "valid"))
-                    continue
-                tasks.append((cid, cellgrid, arrays, coverage, missing))
-            if tasks:
+                    row = self._index_compatible_group(cid, label, group)
+                    if not (row["status"] == "no_imagery" and retry_no_imagery(label, today)):
+                        month_states.append(row["status"]); done += 1
+                        continue
+                    whole.append((ix, iy, cid))
+                elif coverage.all():
+                    month_states.append(row["status"]); done += 1
+                else:
+                    partial.append((cid, cellgrid, arrays, coverage, ~coverage))
+            if whole or partial:
                 first, last = month_bounds(label)
                 progress("gee_discovery", done, total, f"{label} Earth Engine scene discovery")
-                scenes, skipped = discover(bbox, first, last)
+                scenes, skipped = self.discover(bbox, first, last)
                 if scenes and self.product == "vegetation":
                     self.db.log_scenes(scenes)
-                for cid, cellgrid, arrays, coverage, missing in tasks:
-                    status = self._process_missing(cid, label, cellgrid, arrays, coverage, missing, scenes, skipped, progress, done, total)
-                    month_states.append(status)
+                for cid, cellgrid, arrays, coverage, missing in partial:
+                    month_states.append(self._process_missing(
+                        cid, label, cellgrid, arrays, coverage, missing, scenes, skipped, progress, done, total))
+                    done += 1
+                blocks = group_cells(whole, block_cells)
+                started = 0
+
+                def on_start(_block):
+                    nonlocal started
+                    started += 1
+                    if scenes:
+                        progress("cache", done, total, f"{label} block {started}/{len(blocks)} Earth Engine monthly metrics")
+
+                def on_done(_block, records):
+                    nonlocal done
+                    self._index_records(label, records)
+                    month_states.extend(record["status"] for record in records)
+                    done += len(records)
+
+                run_parallel(blocks, lambda block: self._fetch_block(label, block, scenes, skipped), workers, on_start, on_done)
             if any(s in ("valid", "partial") for s in month_states): result_status[label] = "valid"
             elif month_states and all(s == "no_imagery" for s in month_states): result_status[label] = "no_imagery"
             elif month_states and all(s == "all_invalid" for s in month_states): result_status[label] = "all_invalid"
@@ -350,47 +432,59 @@ class CellRasterStore:
             else: result_status[label] = "not_downloaded"
         return result_status
 
-    def _process_missing(self, cell_id, label, cellgrid, arrays, coverage, missing, scenes, skipped,
-                         progress=lambda *args: None, done=0, total=1):
-        t0 = time.time(); prior = self.db.get_cell_product(self.S.grid.version, cell_id, label, self.product_hash)
-        if not scenes:
-            for name, (_, fill) in self.vars.items(): arrays[name][missing] = fill
-            coverage[missing] = True
-            status = "no_imagery"; warnings = [{"type":"skipped_scene", **x} for x in skipped]
-            used = []
-        else:
-            rr, cc = np.where(missing); r0, r1 = int(rr.min()), int(rr.max())+1; c0, c1 = int(cc.min()), int(cc.max())+1
-            subgrid = RegionGrid(cellgrid.crs, cellgrid.window_transform(r0, c0), c1-c0, r1-r0,
-                cellgrid.pixel_size, cellgrid.geographic, cellgrid.bounds_lonlat, cellgrid.version, cellgrid.origin_m, cellgrid.cell_size_m)
-            local_missing = missing[r0:r1, c0:c1]
-            warnings = [{"type":"skipped_scene", **x} for x in skipped]
-            progress("cache", done, total, f"{label} {cell_id} Earth Engine monthly metrics")
-            valid_classes = tuple(self.S.data_source.valid_scl_classes) if self.product == "vegetation" else ()
-            result, entries = self.read_month(scenes, subgrid, valid_classes,
-                                              int(self.S.processing.read_retries))
-            for entry in entries:
-                if entry["status"] in ("failed", "all_invalid", "no_coverage"):
-                    warnings.append({"type":"scene_"+entry["status"], **{k: entry[k] for k in ("id", "reason", "date", "valid_fraction") if k in entry}})
-            for name in self.vars: arrays[name][r0:r1, c0:c1][local_missing] = result[name][local_missing]
-            coverage[missing] = True
-            used = sorted(s.id for s in scenes)
-        counts = arrays[self.valid_count_name]
-        if self.product == "water":
-            valid_mask = coverage & (counts != COUNT_NODATA) & (counts > 0)
-        else:
-            valid_mask = coverage & (counts > 0)
-        valid = int(np.count_nonzero(valid_mask)); fraction = valid / max(1, int(coverage.sum()))
+    def _read_source(self, scenes, grid):
+        valid_classes = tuple(self.S.data_source.valid_scl_classes) if self.product == "vegetation" else ()
+        return self.read_month(scenes, grid, valid_classes, int(self.S.processing.read_retries))
+
+    def _fetch_block(self, label, block, scenes, skipped):
+        """Download uncached cells together and write each one's cell-month files; returns their index records."""
+        t0 = time.time()
+        pixels = int(self.S.grid.cell_size_m / self.S.grid.pixel_size)
+        coverage = np.ones((pixels, pixels), dtype=bool)
         if scenes:
-            if valid:
-                threshold = float(self.S.processing.partial_coverage_below)
-                status = "partial" if fraction < threshold else "valid"
-            else: status = "all_invalid"
-        # Publish a full cell-month group; old covered pixels are copied forward unchanged.
-        meta = {
-            "status": status,
-            "covered_pixels": int(coverage.sum()),
-            "valid_pixels": int(np.count_nonzero(valid_mask)),
-        }
+            parts = fetch_splitting(block, lambda cells: self._read_source(scenes, block_grid(self.S, cells)))
+        else:
+            parts = [(block, None)]
+        written = []
+        for cells, source in parts:
+            with timed_operation("Cache write", "Cache"):
+                for cell in cells:
+                    if source is None:
+                        arrays = {name: np.full(coverage.shape, fill, dtype=np.dtype(dtype))
+                                  for name, (dtype, fill) in self.vars.items()}
+                        entries = []
+                    else:
+                        result, entries = source
+                        window = cell_slices(cells, cell, pixels)
+                        arrays = {name: np.ascontiguousarray(result[name][window]) for name in self.vars}
+                        if len(cells) > 1:
+                            entries = self._cell_entries(entries, arrays)
+                    written.append(self._write_product(cell[2], label, arrays, coverage, scenes, skipped, entries))
+        seconds = (time.time() - t0) / max(1, len(written))
+        return [{**record, "seconds": seconds} for record in written]
+
+    def _cell_entries(self, entries, arrays):
+        """Scene entries describe the whole block; restate whether this cell had any valid observation."""
+        fraction = float(self._valid_pixels(arrays).mean())
+        return [{**entry, "status": "ok" if fraction else "all_invalid", "valid_fraction": round(fraction, 4)}
+                if entry["status"] in ("ok", "all_invalid") else entry for entry in entries]
+
+    def _valid_pixels(self, arrays):
+        counts = arrays[self.valid_count_name]
+        return (counts != COUNT_NODATA) & (counts > 0) if self.product == "water" else counts > 0
+
+    def _write_product(self, cell_id, label, arrays, coverage, scenes, skipped, entries):
+        """Write one cell-month raster and return its index record."""
+        warnings = [{"type":"skipped_scene", **x} for x in skipped]
+        for entry in entries:
+            if entry["status"] in ("failed", "all_invalid", "no_coverage"):
+                warnings.append({"type":"scene_"+entry["status"], **{k: entry[k] for k in ("id", "reason", "date", "valid_fraction") if k in entry}})
+        valid = int(np.count_nonzero(coverage & self._valid_pixels(arrays)))
+        covered = int(coverage.sum())
+        if not scenes: status = "no_imagery"
+        elif not valid: status = "all_invalid"
+        else: status = "partial" if valid / max(1, covered) < float(self.S.processing.partial_coverage_below) else "valid"
+        meta = {"status": status, "covered_pixels": covered, "valid_pixels": valid}
         if self.product == "water":
             dates = [scene.datetime.date().isoformat() for scene in scenes]
             meta.update({
@@ -398,15 +492,41 @@ class CellRasterStore:
                 "source_date_end": max(dates) if dates else None,
                 "source_image_count": len(scenes),
             })
-        with timed_operation("Cache write", "Cache"):
-            self.write_cell(cell_id, label, arrays, coverage, meta)
+        self.write_cell(cell_id, label, arrays, coverage, meta)
+        return {"cell_id": cell_id, "status": status, "storage_path": self.cell_path(cell_id, label),
+                "covered_pixels": covered, "valid_pixels": valid,
+                "scene_ids": sorted(scene.id for scene in scenes), "warnings": warnings}
+
+    def _index_records(self, label, records):
+        """Add written cell-months to the index, keeping the scenes and warnings of what they replace."""
+        earlier = {row["cell_id"]: row for row in self.db.cell_product_versions(
+            self.S.grid.version, [record["cell_id"] for record in records], label, label, self.product_hash, provenance=True)}
+        for record in records:
+            prior = earlier.get(record["cell_id"])
             if prior:
-                used = sorted(set(json.loads(prior["scene_ids"])) | set(used))
-                warnings = json.loads(prior["warnings"]) + warnings
-            self.db.put_cell_product(self.S.grid.version, cell_id, label, self.product_hash, status,
-                self.cell_path(cell_id, label), int(coverage.sum()), int(np.count_nonzero(valid_mask)), used,
-                warnings, time.time()-t0, product=self.product)
-        return status
+                record["scene_ids"] = sorted(set(json.loads(prior["scene_ids"])) | set(record["scene_ids"]))
+                record["warnings"] = json.loads(prior["warnings"]) + record["warnings"]
+        self.db.put_cell_products(self.S.grid.version, label, self.product_hash, records, product=self.product)
+
+    def _process_missing(self, cell_id, label, cellgrid, arrays, coverage, missing, scenes, skipped,
+                         progress=lambda *args: None, done=0, total=1):
+        """Fill the missing pixels of a partly cached cell-month; its other pixels stay unchanged."""
+        t0 = time.time(); entries = []
+        if not scenes:
+            for name, (_, fill) in self.vars.items(): arrays[name][missing] = fill
+        else:
+            rr, cc = np.where(missing); r0, r1 = int(rr.min()), int(rr.max())+1; c0, c1 = int(cc.min()), int(cc.max())+1
+            subgrid = RegionGrid(cellgrid.crs, cellgrid.window_transform(r0, c0), c1-c0, r1-r0,
+                cellgrid.pixel_size, cellgrid.geographic, cellgrid.bounds_lonlat, cellgrid.version, cellgrid.origin_m, cellgrid.cell_size_m)
+            local_missing = missing[r0:r1, c0:c1]
+            progress("cache", done, total, f"{label} {cell_id} Earth Engine monthly metrics")
+            result, entries = self._read_source(scenes, subgrid)
+            for name in self.vars: arrays[name][r0:r1, c0:c1][local_missing] = result[name][local_missing]
+        coverage[missing] = True
+        with timed_operation("Cache write", "Cache"):
+            record = self._write_product(cell_id, label, arrays, coverage, scenes, skipped, entries)
+        self._index_records(label, [{**record, "seconds": time.time() - t0}])
+        return record["status"]
 
 
     def analysis_signature(self, geometry, labels):

@@ -21,10 +21,11 @@ from typing import Callable, Iterable, Mapping
 
 import numpy as np
 
-from .core import CLASS_NODATA
+from .core import CLASS_NODATA, CLASS_VEG
 from .render import ANNUAL_CATEGORY_ITEMS
 
 CROP_INTENSITY_VERSION = "crop-intensity-v1"
+CROP_GREEN_VERSION = "crop-green-monthly-v1"
 NOT_CROPLAND = 254
 CROPS_CLASS_NAME = "crops"
 NO_DATA_KEY = "no_data_km2"
@@ -180,6 +181,36 @@ def compute_crop_intensity(vegetation_by_year: Mapping[int, np.ndarray | None],
         }
     return {"version": CROP_INTENSITY_VERSION, "not_cropland_value": NOT_CROPLAND,
             "no_data_value": CLASS_NODATA, "annual": annual, "summary": summary}
+
+
+def monthly_crop_green(monthly: Iterable[Mapping], read_class: Callable[[str], np.ndarray],
+                       land_cover_by_year: Mapping[int, np.ndarray], crops_code: int,
+                       mask: np.ndarray, row_area: np.ndarray) -> list[dict]:
+    """Green area (km²) on cropland for every month of a vegetation analysis that has a green-cover value.
+
+    The crop mask is the land cover of the month's year (see mask_year_for). Status and observed share are
+    the whole-area values, so cloud screening keeps the same months as total green cover and the crop series
+    stays a like-for-like part of it. `read_class(label)` returns the month's vegetation class array.
+    """
+    mask = mask.astype(bool)
+    crops: dict[int, np.ndarray] = {}
+    rows = []
+    for month in monthly:
+        if month.get("vegetation_km2") is None:
+            continue
+        mask_year = mask_year_for(int(month["month"][:4]), land_cover_by_year)
+        if mask_year is None:
+            continue
+        if mask_year not in crops:
+            crops[mask_year] = mask & (land_cover_by_year[mask_year] == crops_code)
+        cropland = crops[mask_year]
+        classes = read_class(month["month"])
+        if not np.any(cropland & (classes != CLASS_NODATA)):
+            continue
+        rows.append({"month": month["month"], "status": month.get("status"), "observed_pct": month.get("observed_pct"),
+                     "mask_year": mask_year,
+                     "crop_green_km2": round(_area(classes == CLASS_VEG, cropland, row_area), 4)})
+    return rows
 
 
 def crop_intensity_layer(categories: np.ndarray, title: str = "Crop Intensity"):

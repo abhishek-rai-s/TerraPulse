@@ -115,6 +115,19 @@ def test_profile_reports_one_sided_flows_without_changing_class_matrix(tmp_path,
     assert transitions["flow_matrix_km2"][9][9] == 0
 
 
+def test_crop_outline_marks_edges_fades_outside_and_keeps_inside_clear():
+    from terrapulse.render import OUTLINE_COLOR, OUTLINE_VEIL, outline_rgba
+    crops = np.zeros((7, 7), dtype=bool)
+    crops[1:6, 1:6] = True
+    aoi = np.ones((7, 7), dtype=bool)
+    aoi[:, 6] = False
+    rgba = outline_rgba(crops, aoi)
+    assert tuple(rgba[1, 3]) == OUTLINE_COLOR and tuple(rgba[3, 1]) == OUTLINE_COLOR
+    assert rgba[2:5, 2:5, 3].max() == 0
+    assert tuple(rgba[0, 0]) == OUTLINE_VEIL
+    assert rgba[:, 6, 3].max() == 0
+
+
 def test_no_data_selection_is_visible_only_inside_aoi(tmp_path, monkeypatch):
     from terrapulse.area_profile import render_area_profile
     settings = make_settings(tmp_path)
@@ -253,6 +266,12 @@ def test_area_profile_worker_api_and_cell_cache(tmp_path, monkeypatch, end_year)
     assert "Snow/Ice" not in labels
     assert client.get(f"/api/area-profiles/{aid}/preview",
                       params={"year": end_year, "class_code": UNCLASSIFIED}).status_code == 200
+    # A year after the last land-cover map uses the latest one; a year before the first has no crop mask.
+    outline = client.get(f"/api/area-profiles/{aid}/crop-outline", params={"year": end_year + 3})
+    assert outline.status_code == 200 and outline.headers["content-type"] == "image/png"
+    outline_legend = json.loads(outline.headers["X-Legend"])
+    assert outline_legend["mask_year"] == end_year and outline_legend["has_crops"] is False
+    assert client.get(f"/api/area-profiles/{aid}/crop-outline", params={"year": 2019}).status_code == 404
     invalid_class = client.get(f"/api/area-profiles/{aid}/preview",
                                params={"year": end_year, "class_code": 10})
     assert invalid_class.status_code == 422

@@ -311,8 +311,10 @@ export function RunoffHistogram({ network, status }: {
     : "#969e9b";
   return <>
     <p>{corridorCount ? `${corridorCount} corridor(s) shown` : "No corridors intersect the AOI"}
-      {` at the 90th-percentile cell threshold of ${Math.abs(network.threshold_km2) < 0.01
-        ? formatMeasurement(network.threshold_km2) : runoffNumber(network.threshold_km2, runoffPrecision([network.threshold_km2]))} km².`}</p>
+      {`, where at least ${Math.abs(network.threshold_km2) < 0.01
+        ? formatMeasurement(network.threshold_km2) : runoffNumber(network.threshold_km2, runoffPrecision([network.threshold_km2]))} km² drains to the line${
+        network.threshold_basis === "aoi_share" && network.threshold_aoi_share_pct != null
+          ? ` (${network.threshold_aoi_share_pct}% of the AOI)` : ""}.`}</p>
     <div className="terrain-chart">
       <div className="terrain-chart-annotations" aria-label="Runoff corridor color scale">
         <span><i className="runoff-catchment-gradient" style={{ background: areaGradient }} />

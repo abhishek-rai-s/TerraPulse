@@ -8,6 +8,8 @@ import os
 import sys
 import tempfile
 import threading
+import time
+import urllib.error
 import urllib.request
 import zipfile
 from contextlib import contextmanager
@@ -121,6 +123,24 @@ class DynamicWorldScene:
         self.datetime = acquired
         self.red = self.nir = self.scl = ""
         self.baseline = WATER_COLLECTION
+
+
+def download(url, timeout, retries=0, opener=None):
+    """Read a generated Earth Engine raster, pausing before each retry (several downloads run at once)."""
+    opener = opener or urllib.request.urlopen
+    for attempt in range(max(0, int(retries)) + 1):
+        try:
+            with opener(url, timeout=timeout) as response:
+                return response.read()
+        except Exception as exc:
+            detail = ""
+            if isinstance(exc, urllib.error.HTTPError):
+                detail = exc.read(2000).decode("utf-8", "replace").strip()
+            # A request that is too big fails the same way every time; callers retry it in smaller blocks.
+            too_big = any(text in detail.lower() for text in ("memory", "too large", "must be less than"))
+            if too_big or attempt >= max(0, int(retries)):
+                raise GEEError(f"{exc}: {detail}" if detail else str(exc)) from exc
+            time.sleep(2 ** attempt)
 
 
 def discover_gee(S, bbox, start: dt.date, end: dt.date):
@@ -241,7 +261,7 @@ def validate_monthly_geotiff(path, grid, month_days):
 
 
 def read_month_gee(S, scenes, grid, valid_classes, retries=0):
-    """Calculate four monthly products in GEE and stage one small aligned GeoTIFF locally."""
+    """Calculate four monthly products in GEE and stage one aligned GeoTIFF (one or more cells) locally."""
     if not scenes:
         raise GEEError("Cannot calculate a monthly product without source scenes")
     ee = _ee(S)
@@ -261,18 +281,7 @@ def read_month_gee(S, scenes, grid, valid_classes, retries=0):
         }
         url = _profile_call(ee, f"{month} raster URL creation", lambda: image.getDownloadURL(params))
         with timed_operation("Raster download", "Network"):
-            last_error = None
-            for attempt in range(max(1, int(retries) + 1)):
-                try:
-                    with urllib.request.urlopen(url, timeout=120) as response:
-                        payload = response.read()
-                    break
-                except Exception as exc:
-                    last_error = exc
-                    if attempt + 1 >= max(1, int(retries) + 1):
-                        raise
-            if last_error and not payload:
-                raise last_error
+            payload = download(url, 120, retries)
         if payload[:2] == b"PK":
             import io
             with zipfile.ZipFile(io.BytesIO(payload)) as archive:
@@ -428,7 +437,7 @@ def validate_dynamic_world_geotiff(path, grid, month_days):
 
 
 def read_month_dynamic_world(S, scenes, grid, retries=0):
-    """Download only three monthly source metrics for one aligned cell window."""
+    """Download only three monthly source metrics for one aligned window (one or more cells)."""
     if not scenes:
         raise GEEError("Cannot calculate a Dynamic World month without source images")
     month = scenes[0].datetime.strftime("%Y-%m")
@@ -448,19 +457,7 @@ def read_month_dynamic_world(S, scenes, grid, retries=0):
         }
         url = _profile_call(ee, f"{month} raster URL creation", lambda: image.getDownloadURL(params))
         with timed_operation("Raster download", "Network"):
-            payload = None
-            last_error = None
-            for attempt in range(max(1, int(retries) + 1)):
-                try:
-                    with urllib.request.urlopen(url, timeout=120) as response:
-                        payload = response.read()
-                    break
-                except Exception as exc:
-                    last_error = exc
-                    if attempt + 1 >= max(1, int(retries) + 1):
-                        raise
-            if payload is None:
-                raise last_error or GEEError("Earth Engine returned no Dynamic World raster")
+            payload = download(url, 120, retries)
         if payload[:2] == b"PK":
             import io
             with zipfile.ZipFile(io.BytesIO(payload)) as archive:

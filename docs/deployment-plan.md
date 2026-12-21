@@ -72,10 +72,10 @@ Changes:
 5. **Job-queue claim.** Replace the `BEGIN IMMEDIATE` claim in `run_one` / the claim query
    with `SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1` inside a transaction. This is also what
    would make it safe to run more than one worker later.
-6. **Migrate the data once.** Write a one-off script, `python -m terrapulse.migrate_to_pg`,
-   that copies every table from the SQLite file into Neon. The alternative is to start
-   empty: caches rebuild on demand, and only past analysis rows would be lost. **Decide
-   which before cut-over** (see §7).
+6. **No data migration (decided 2026-12-21: fresh start).** Neon starts empty, with only the
+   baseline schema. No `migrate_to_pg` script is needed. Caches (cell products, climate,
+   groundwater) rebuild on demand as people run analyses, so the first runs on the server
+   take longer than local ones.
 7. **Tests.** Run `scripts/run-tests.ps1` against SQLite as before, and add a CI/local run
    against a Postgres container (or a Neon branch) using `DATABASE_URL`.
 
@@ -168,7 +168,7 @@ allowance, and **scale-to-zero after ~5 min idle**.
   GCP project as Earth Engine, and an attached persistent disk). Alternatives: Fly.io /
   Railway / Render with a persistent volume. Avoid any host without a persistent disk.
 - [ ] Choose the domain (e.g. `app.<domain>` → Vercel, `api.<domain>` → backend).
-- [ ] Decide whether to migrate existing SQLite data or start fresh in Neon (§3.1 step 6).
+- [x] Migrate or start fresh → **fresh start** (decided 2026-12-21; §3.1 step 6).
 - [ ] Confirm the Open-Meteo terms for your use (the public endpoint is non-commercial; see
   `.env.example`).
 
@@ -178,18 +178,10 @@ allowance, and **scale-to-zero after ~5 min idle**.
   **pooled** connection string.
 - [ ] Create the GCP service account, register it for Earth Engine, and download its key
   (store it as a secret, never in git).
-- [ ] Provision the backend VM or container host with a data volume of **≥ 30 GB**. Local
-  `data/` is ~10 GB today (sizes as of 2026-12-14):
-
-  | Folder | Size | Content |
-  |---|---|---|
-  | `Shapefiles` | 2.0 GB | reference data |
-  | `boundaries` | 3.1 GB | reference data |
-  | `analyses` | 2.7 GB | grows with use |
-  | `store` | 1.8 GB | grows with use |
-  | `cache` | 0.6 GB | grows with use |
-
-  The extra headroom is for growth and `tmp`. Point `api.<domain>` at it and set up TLS (Caddy or nginx
+- [ ] Provision the backend VM or container host with a data volume of **≥ 25 GB**. Because
+  of the fresh start, only reference data is copied: `Shapefiles` (2.0 GB) and
+  `boundaries` (3.1 GB). `analyses`, `store` and `cache` start empty on the server and grow
+  with use (locally they are ~5 GB together after a few weeks of testing). Point `api.<domain>` at it and set up TLS (Caddy or nginx
   with Let's Encrypt).
 - [ ] Create the Vercel project from the GitHub repo and set Root Directory to `frontend`.
 
@@ -197,7 +189,6 @@ allowance, and **scale-to-zero after ~5 min idle**.
 - [ ] §3.1 steps 1–5: driver, adapter, baseline schema, SQL translation, queue claim
 - [ ] Worker idle back-off (§4)
 - [ ] Tests pass on SQLite and on Postgres
-- [ ] §3.1 step 6: migration script (if migrating data)
 
 ### Phase 3 — Containerise the backend (1 day, on branch `chore/docker`)
 - [ ] `Dockerfile`, `docker-compose.yml`, `.dockerignore` (exclude `data/`, `run_logs/`,
@@ -219,8 +210,8 @@ allowance, and **scale-to-zero after ~5 min idle**.
 
 ### Phase 5 — Go live (½ day)
 - [ ] Set the backend env vars (table below) and `docker compose up -d`
-- [ ] Run the data migration into the Neon main branch (if chosen)
-- [ ] Copy the reference data onto the volume and build the boundary tiles
+- [ ] Create the baseline schema in the Neon main branch (empty database; fresh start)
+- [ ] Copy the reference data (`Shapefiles`, `boundaries`) onto the volume and build the boundary tiles
 - [ ] Assign the production domain in Vercel
 - [ ] Smoke test with `docs/manual-test-checklist.md`
 
@@ -253,9 +244,6 @@ it here.
 
 ## 7. Open questions and risks
 
-- **Data migration vs fresh start.** Past analyses and run history live in the SQLite file.
-  The rasters they point to sit on local disk, so migrated rows are only useful if
-  `data/analyses` is copied to the server too.
 - **PDF export over the proxy.** The Playwright renderer opens `TERRAPULSE_PRINT_FRONTEND_URL`.
   With access control on, it must be able to authenticate (or reach a local, unprotected
   route). Test this early.

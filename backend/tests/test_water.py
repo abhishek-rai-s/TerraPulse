@@ -5,6 +5,7 @@ import zipfile
 from types import SimpleNamespace
 import numpy as np
 import pytest
+import zarr
 import rasterio
 from shapely.geometry import box, mapping
 from fastapi.testclient import TestClient
@@ -285,8 +286,8 @@ def test_water_analysis_uses_shared_cell_cache_and_durable_analysis_job(tmp_path
     window = app.state.svc.water_store.request_cells(geometry)
     cell_id = app.state.svc.grid.cell_id(window[0][0], window[0][1])
     cached = app.state.svc.water_store._open_group(cell_id, "2020-01")
-    assert set(cached.array_keys()) == set(WATER_VARS) | {"coverage"}
-    assert "water_mask" not in cached
+    # the files are written directly, so check them with the zarr library itself
+    assert set(zarr.open_group(str(cached.path), mode="r", zarr_format=2).array_keys()) == set(WATER_VARS) | {"coverage"}
     assert client.get(f"/api/analyses/{analysis_id}/layers").json()["water"] is True
     for layer in ("class:2020-01", "season_probability:2020-WN", "annual:2020"):
         preview = client.get(f"/api/analyses/{analysis_id}/preview", params={"layer": layer})

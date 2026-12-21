@@ -124,13 +124,15 @@ def test_terrain_analysis_uses_durable_worker_and_persists_results(tmp_path, mon
     assert runoff["status"] == "completed"
     assert runoff["result"]["features"]
     assert runoff["result"]["confluences"] == []
-    assert runoff["result"]["threshold_km2"] == float(np.percentile(contributing[np.isfinite(contributing)], 90))
-    assert runoff["result"]["threshold_km2"] != float(np.percentile(contributing[grid.aoi_mask], 90))
-    assert runoff["result"]["threshold_method"] == "context_p90_v1"
+    # this AOI is about 4 km2, so 0.5% of its area sets the threshold rather than the p90 floor
+    aoi_km2 = grid.aoi_mask.sum() * 15 * 15 / 1e6
+    assert runoff["result"]["threshold_km2"] == pytest.approx(0.005 * aoi_km2, rel=0.02)
+    assert runoff["result"]["threshold_basis"] == "aoi_share"
+    assert runoff["result"]["threshold_method"] == "aoi_share_v1"
     distribution = runoff["result"]["contributing_area_distribution"]
     assert distribution["count"] == int(np.isfinite(contributing).sum())
     assert sum(bin["count"] for bin in distribution["bins"]) == distribution["count"]
-    assert distribution["p90"] == runoff["result"]["threshold_km2"]
+    assert distribution["p90"] == float(np.percentile(contributing[np.isfinite(contributing)], 90))
     assert distribution["binning"] == "log_v1"
     length_distribution = runoff["result"]["corridor_length_distribution"]
     assert length_distribution["binning"] == "log_length_v1"

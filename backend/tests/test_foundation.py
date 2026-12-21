@@ -214,7 +214,7 @@ def test_queued_jobs_can_be_cancelled_and_stay_cancelled_after_recovery(tmp_path
     assert db.claim_job("worker", "running-c")["id"] == "running-c"
     assert db.cancel_job("cancel-a") == "cancelled"
     assert db.cancel_job("running-c") == "cancel_requested"
-    assert db.cancel_all_jobs() == {"cancelled": 1, "requested": 1}
+    assert db.cancel_all_jobs() == {"cancelled": 1, "requested": 1, "cancelled_batches": []}
     db.recover_abandoned_jobs()
     assert db.job("cancel-a")["status"] == "cancelled"
     assert db.get_analysis("cancel-a")["status"] == "interrupted"

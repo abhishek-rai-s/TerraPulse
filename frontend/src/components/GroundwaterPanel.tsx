@@ -6,7 +6,7 @@ import { post } from "../api";
 import { axisTickNumber, chartXAxisLabel, chartYAxisLabel } from "../lib/format";
 import ExpandableChart from "./ExpandableChart";
 import ChartTooltip from "./ChartTooltip";
-import type { GroundwaterStationPoint } from "./MapView";
+import type { GroundwaterStationPoint, StationEmphasis } from "./MapView";
 import { SEASON_PALETTES, groundwaterStationColor } from "../lib/report-palette";
 import { groundwaterAxis, monthIndex, monthLabel, monthTimeAxis, splitSeriesAtGaps } from "../lib/groundwater-axis";
 export { dataExtent, groundwaterAxis } from "../lib/groundwater-axis";
@@ -95,6 +95,15 @@ export default function GroundwaterPanel({ geometry, refresh, onMapDataChange }:
         first_year: Math.min(...recordYears), last_year: Math.max(...recordYears), monthly_records: records.length };
     }).sort((a,b) => a.distance_km - b.distance_km || a.station_name.localeCompare(b.station_name));
   }, [stationRows]);
+  // Stations toggled on in the chart are highlighted in the table and map once some (not all) are toggled off.
+  const displayStations = useMemo(() => {
+    const visible = stationSummaries.filter(station => !hiddenLines.has(`station:${station.station_id}`));
+    const selecting = visible.length > 0 && visible.length < stationSummaries.length;
+    const tagged = stationSummaries.map(station => ({ ...station,
+      emphasis: (!selecting ? "default" : hiddenLines.has(`station:${station.station_id}`) ? "faded" : "selected") as StationEmphasis }));
+    // selected stations first; original (distance) order is kept within each group
+    return selecting ? [...tagged.filter(s => s.emphasis === "selected"), ...tagged.filter(s => s.emphasis === "faded")] : tagged;
+  }, [stationSummaries, hiddenLines]);
   const time = monthTimeAxis(monthly.map(row => row.month));
   const chartValues = stationChart.flatMap(row => Object.entries(row).filter(([key]) => key !== "month" && key !== "t").map(([, value]) => value as number | null));
   const axis = groundwaterAxis([...chartValues, ...seasonalTrend.map(row => row.value)]);
@@ -105,6 +114,7 @@ export default function GroundwaterPanel({ geometry, refresh, onMapDataChange }:
     ...Object.fromEntries(stationIds.map((id, index) => { const station = stationRows.find(row => row.station_id === id)!;
       return [`station:${id}`, { name: station.station_name || station.station_code, stroke: groundwaterStationColor(index), strokeWidth: 1 }]; })),
   };
+  const allHidden = Object.keys(lineStyle).every(key => hiddenLines.has(key));
   // lines bridge gaps of up to 6 months between readings; longer gaps are left open
   const split = splitSeriesAtGaps(plottedStations, Object.keys(lineStyle), 6);
   const plottedSeasons = seasonalTrend.map(row => ({ ...row, value: row.value == null ? null : axis.encode(row.value) }));
@@ -115,8 +125,8 @@ export default function GroundwaterPanel({ geometry, refresh, onMapDataChange }:
   useEffect(() => {
     if (!onMapDataChange) return;
     if (!geometry || !result) { onMapDataChange(null); return; }
-    onMapDataChange({ stations: stationSummaries });
-  }, [geometry, result, stationSummaries, onMapDataChange]);
+    onMapDataChange({ stations: displayStations });
+  }, [geometry, result, displayStations, onMapDataChange]);
   return <div className="groundwater-results">
     <div className="notice">Groundwater elevation is indicative, not survey-grade AMSL. {missingElevationStations} station(s) are excluded from elevation interpolation because their DEM elevation or vertical datum is unavailable or invalid.</div>
     {busy && <p className="muted" role="status">Loading cached groundwater data…</p>}
@@ -124,7 +134,7 @@ export default function GroundwaterPanel({ geometry, refresh, onMapDataChange }:
     {refresh?.status === "error" && <div className="error-banner" role="alert">Groundwater refresh failed: {refresh.error}. Showing cached data if available.</div>}
     {refresh?.status === "success" && <p className="muted">Groundwater refresh complete</p>}
     {error && <div className="error-banner" role="alert">{error}</div>}
-    {!geometry && <div className="climate-placeholder"><h4>Select an AOI</h4><p>Groundwater uses the centroid of the current AOI.</p></div>}
+    {!geometry && <div className="climate-placeholder"><h4>Select an AOI</h4><p>Groundwater uses stations within 10 km of the current AOI boundary.</p></div>}
     {geometry && <>
       <div className="kpis groundwater-kpis">
         <div className="kpi"><b>{fmt(annualAverage)}</b><span>Average annual groundwater elevation{annualByYear.length ? ` (${baseline.year}–${annualByYear[annualByYear.length - 1].year})` : ""} · mean of available seasonal averages</span></div>
@@ -156,28 +166,30 @@ export default function GroundwaterPanel({ geometry, refresh, onMapDataChange }:
             <YAxis width={85} domain={axis.domain} ticks={axis.ticks} interval={0} allowDataOverflow tick={tick} label={chartYAxisLabel("Groundwater elevation (m AMSL)")}/>
             <ChartTooltip labelFormatter={label => typeof label === "number" ? monthLabel(label) : label} formatter={value => fmt(typeof value === "number" ? axis.decode(value) : null)}/>
             {split.segments.map(segment => { const style = lineStyle[segment.base];
-              // a reading with no neighbouring month gets a dot so it stays visible without a line
-              const dot = segment.points === 1 ? { r: Math.max(2, style.strokeWidth / 2), fill: style.stroke, fillOpacity: style.strokeOpacity ?? 1, stroke: "none" } : false;
+              // every reading gets a dot; lines join readings only within the gap rule above
+              const dot = { r: Math.max(2, style.strokeWidth / 2), fill: style.stroke, fillOpacity: style.strokeOpacity ?? 1, stroke: "none" };
               return <Line key={segment.key} dataKey={segment.key} {...style} isAnimationActive={false} hide={hiddenLines.has(segment.base)} dot={dot} activeDot={false} connectNulls={false}/>; })}
           </LineChart>
         </ResponsiveContainer></div>
-        <div className="groundwater-chart-legend"><button type="button" aria-pressed={!hiddenLines.has("AOI IDW average")} onClick={() => toggleLine("AOI IDW average")}><i style={{background:AOI_LINE_COLOR, opacity:AOI_LINE_OPACITY, height:AOI_LINE_WIDTH}}/>AOI IDW average</button>{stationSummaries.map(station => { const key = `station:${station.station_id}`; return <button type="button" key={station.station_id} aria-pressed={!hiddenLines.has(key)} onClick={() => toggleLine(key)}><i style={{background:station.color}}/>{station.station_name}</button>; })}</div>
+        <div className="groundwater-chart-legend"><button type="button" className="groundwater-legend-all" onClick={() => setHiddenLines(allHidden ? new Set() : new Set(Object.keys(lineStyle)))}>{allHidden ? "Show all" : "Hide all"}</button><button type="button" aria-pressed={!hiddenLines.has("AOI IDW average")} onClick={() => toggleLine("AOI IDW average")}><i style={{background:AOI_LINE_COLOR, opacity:AOI_LINE_OPACITY, height:AOI_LINE_WIDTH}}/>AOI IDW average</button>{stationSummaries.map(station => { const key = `station:${station.station_id}`; return <button type="button" key={station.station_id} aria-pressed={!hiddenLines.has(key)} onClick={() => toggleLine(key)}><i style={{background:station.color}}/>{station.station_name}</button>; })}</div>
         {axis.broken && <p className="muted">An axis break compresses the unused lower elevation range.</p>}
       </ExpandableChart>
       <div className="chartbox"><h4>Groundwater Stations</h4><div className="groundwater-stations">
         <table aria-label="Groundwater station annual coverage">
           <thead><tr><th>Station name</th><th>Station ID</th><th>Agency</th><th>Distance</th><th>Year range</th><th>Monthly records</th></tr></thead>
-          <tbody>{stationSummaries.map(station=><tr key={station.station_id}>
+          <tbody>{displayStations.map(station=><tr key={station.station_id} className={`groundwater-station-${station.emphasis}`}>
             <td><span className="groundwater-station-name"><i aria-hidden="true" style={{background:station.color}}/><span>{station.station_name}</span></span></td>
             <td>{station.station_code}</td><td className="groundwater-station-agency" title={station.agency}>{station.agency}</td>
             <td>{station.distance_km.toFixed(2)} km</td><td>{station.first_year}–{station.last_year}</td><td>{station.monthly_records}</td>
           </tr>)}</tbody>
         </table>
-        {!stationSummaries.length&&<p className="muted">No stations within 10 km of this AOI centroid.</p>}
-      </div></div>
+        {!stationSummaries.length&&<p className="muted">No stations within 10 km of this AOI boundary.</p>}
+      </div>
+        {stationSummaries.length>0&&<p className="muted groundwater-table-note">Distance is measured from the AOI boundary; stations inside the AOI show 0 km.</p>}
+      </div>
       <div className="climate-method"><b>Source and method</b><p><a href={result?.source.url ?? DATASETS.india_wris_groundwater.url} target="_blank" rel="noreferrer">{DATASETS.india_wris_groundwater.name}</a>. Records are cached in TerraPulse SQLite. HGZ values are retained, GGZ values are sign-converted, and contradictory signs and other datatype codes are excluded. Station elevation uses a 3×3 pixel median; stations without a valid DEM sample are excluded.</p>
         <p>Elevation model: GEM-15 DTM. Vertical datum: EGM96.</p>
-        <p>All cached months are shown in chronological order. Hover for station code and month. Station gaps are kept disconnected. The AOI line uses 5 km selection, falling back to 10 km when fewer than three stations are within 5 km. Change compares AOI IDW estimates for matching seasons; stations may differ between years, which can affect the result. Negative means a drop and positive a rise. The percentage uses the absolute baseline elevation.</p></div>
+        <p>All cached months are shown in chronological order. Hover for station code and month. Station gaps are kept disconnected. The AOI line uses stations within 5 km of the AOI boundary, falling back to 10 km when fewer than three stations are within 5 km. Change compares AOI IDW estimates for matching seasons; stations may differ between years, which can affect the result. Negative means a drop and positive a rise. The percentage uses the absolute baseline elevation.</p></div>
     </>}
   </div>;
 }

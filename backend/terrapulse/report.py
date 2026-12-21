@@ -18,8 +18,8 @@ import numpy as np
 
 
 REPORT_SCHEMA_VERSION = "4"
-REPORT_TEMPLATE_VERSION = "10"
-PDF_TEMPLATE_VERSION = "38"
+REPORT_TEMPLATE_VERSION = "12"
+PDF_TEMPLATE_VERSION = "41"
 MODULES = ("area_profile", "terrain", "vegetation", "water", "groundwater", "climate")
 
 EDITORIAL_TOLERANCES = {
@@ -982,8 +982,11 @@ def _status(rho: float | None) -> str:
 
 # ---- water-cycle timing (calendar-month comparison of all water indicators) ----
 
-def water_cycle_timing(*, climate: dict | None, water: dict, vegetation: dict, groundwater_data: dict) -> dict:
+def water_cycle_timing(*, climate: dict | None, water: dict, vegetation: dict, groundwater_data: dict,
+                       crop_green_monthly: list[dict] | None = None) -> dict:
     """Calendar-month means of rainfall, soil moisture by depth, surface-water area, green cover and well level.
+
+    `crop_green_monthly` (crop_intensity.monthly_crop_green) adds green cover on cropland as its own indicator.
 
     Satellite series are cloud-screened; a calendar month needs data from at least `minimum_cycle_years`
     years. Well level is the Chapter 6 regional mean depth relative to its period mean (positive = shallower).
@@ -1010,6 +1013,7 @@ def water_cycle_timing(*, climate: dict | None, water: dict, vegetation: dict, g
 
     water_series, _ = _screened_series(water.get("monthly") or [], "water_km2", min_cov)
     green_series, _ = _screened_series(vegetation.get("monthly") or [], "vegetation_km2", min_cov, (None, "valid"))
+    crop_series, _ = _screened_series(crop_green_monthly or [], "crop_green_km2", min_cov, (None, "valid"))
     variables = [
         ("rain", "Rainfall", "mm/month", climatology(_rain_series(climate))),
         *[(f"sm{layer}", f"Soil moisture {SOIL_LAYER_LABELS[layer]}", "m³/m³", climatology(_soil_series(climate, layer)))
@@ -1017,6 +1021,7 @@ def water_cycle_timing(*, climate: dict | None, water: dict, vegetation: dict, g
         ("sm_root", f"Soil moisture {SOIL_LAYER_LABELS[3]}", "m³/m³", climatology(_soil_series(climate, 3))),
         ("water_km2", "Surface-water area", "km²", climatology(water_series)),
         ("green_km2", "Green cover", "km²", climatology(green_series)),
+        ("crop_green_km2", "Green cover on cropland", "km²", climatology(crop_series)),
         ("well_level_m", "Well water level (regional mean)", "m", well_cycle),
     ]
     months = [{"month": MONTH_NAMES[m][:3], "month_index": m} for m in range(12)]
@@ -1045,11 +1050,14 @@ def water_cycle_timing(*, climate: dict | None, water: dict, vegetation: dict, g
     return {"months": months, "variables": summary, "rain_peak_index": rain_peak,
             "note": (f"Calendar-month means; satellite months need ≥{min_cov:.0f}% clear-sky coverage and each month "
                      f"needs data from ≥{min_years} years. Well level is the Chapter 6 regional mean depth, shown relative to its "
-                     "period mean (positive = shallower).")}
+                     "period mean (positive = shallower)."
+                     + (" Crops-only green cover is the green area on cells mapped as Crops in that year's land cover "
+                        "(years after the last map use the latest one)."
+                        if any(row["key"] == "crop_green_km2" for row in summary) else ""))}
 
 
 def annual_anomalies(*, climate: dict | None, water: dict, vegetation: dict, groundwater_data: dict,
-                     complete_years: list[int]) -> dict:
+                     complete_years: list[int], crop_green_monthly: list[dict] | None = None) -> dict:
     """Each indicator's yearly value compared with its own average over the years shown.
 
     Signs are oriented so that positive always means "more water than average" (wells: shallower).
@@ -1075,7 +1083,9 @@ def annual_anomalies(*, climate: dict | None, water: dict, vegetation: dict, gro
         rows_spec.append((f"sm{layer}", f"Soil moisture {SOIL_LAYER_LABELS[layer]}", "m³/m³", "pct",
                           by_year(_soil_series(climate, layer), total=False, min_months=12)))
     green, _ = _screened_series(vegetation.get("monthly") or [], "vegetation_km2", min_cov, (None, "valid"))
-    rows_spec.append(("green_km2", "Green cover", "km²", "pct", by_year(green, total=False, min_months=8)))
+    rows_spec.append(("green_km2", "Green cover, all vegetation", "km²", "pct", by_year(green, total=False, min_months=8)))
+    crop_green, _ = _screened_series(crop_green_monthly or [], "crop_green_km2", min_cov, (None, "valid"))
+    rows_spec.append(("crop_green_km2", "Green cover, crops only", "km²", "pct", by_year(crop_green, total=False, min_months=8)))
     water_annual = {int(r["year"]): float(r["water_km2"]) for r in water.get("annual") or []
                     if isinstance(r.get("year"), int) and _finite(r.get("water_km2"))
                     and (not _finite(r.get("coverage_pct")) or float(r["coverage_pct"]) >= min_cov)}
@@ -1114,7 +1124,10 @@ def annual_anomalies(*, climate: dict | None, water: dict, vegetation: dict, gro
                      "means more water than average; for wells, a shallower water table. Rainfall is the annual total and "
                      "soil moisture the annual mean, both for complete calendar years; green cover is the mean of months with "
                      "≥50% clear-sky coverage (at least 8 per year); surface water is the area wet in any season; "
-                     "wells use the Chapter 6 regional mean. Trend is the Theil–Sen slope per year.")}
+                     "wells use the Chapter 6 regional mean. Trend is the Theil–Sen slope per year."
+                     + (" Crops-only green cover uses each year's own land-cover Crops area, so it also changes when the "
+                        "mapped cropland grows or shrinks."
+                        if any(row["key"] == "crop_green_km2" for row in rows) else ""))}
 
 
 # ---- association builders -----------------------------------------------
@@ -1578,7 +1591,8 @@ def build_report(*, batch: dict, analyses: dict[str, dict], results: dict[str, d
                  runoff: dict | None = None,
                  climate_error: str | None = None, groundwater_error: str | None = None,
                  generated_at: str | None = None, spatial: dict | None = None,
-                 landscape_water: dict | None = None, crop_intensity: dict | None = None) -> dict:
+                 landscape_water: dict | None = None, crop_intensity: dict | None = None,
+                 crop_green_monthly: list[dict] | None = None) -> dict:
     """Build a report object. `results` contains only completed saved module outputs.
 
     `spatial` is accepted for backward compatibility and ignored (the terrain x water overlay was removed).
@@ -1586,6 +1600,7 @@ def build_report(*, batch: dict, analyses: dict[str, dict], results: dict[str, d
     "preview_url" for its map layers (section 7.2); omit it and the report falls back to the
     indicative slope x soil table.
     `crop_intensity` is crop_intensity.compute_crop_intensity output plus a "preview_url" (section 5.2).
+    `crop_green_monthly` is crop_intensity.monthly_crop_green output (water cycle, section 7.3).
     """
     start_year, end_year = int(batch["start_year"]), int(batch["end_year"])
     selected = set(batch.get("selected_analyses") or [])
@@ -1876,11 +1891,12 @@ def build_report(*, batch: dict, analyses: dict[str, dict], results: dict[str, d
         findings, climate=climate, vegetation=results.get("vegetation") or {},
         water=results.get("water") or {}, groundwater_data=groundwater_data)
     water_cycle = water_cycle_timing(climate=climate, water=results.get("water") or {},
-                                     vegetation=results.get("vegetation") or {}, groundwater_data=groundwater_data)
+                                     vegetation=results.get("vegetation") or {}, groundwater_data=groundwater_data,
+                                     crop_green_monthly=crop_green_monthly)
     complete_years = list(range(start_year, min(end_year, datetime.now(timezone.utc).year - 1) + 1))
     water_anomalies = annual_anomalies(climate=climate, water=results.get("water") or {},
                                        vegetation=results.get("vegetation") or {}, groundwater_data=groundwater_data,
-                                       complete_years=complete_years)
+                                       complete_years=complete_years, crop_green_monthly=crop_green_monthly)
     catalogue_ids = {
         "INT-01": ("climate_vegetation", ["climate", "vegetation"]),
         "INT-03": ("climate_surface_water", ["climate", "water"]),

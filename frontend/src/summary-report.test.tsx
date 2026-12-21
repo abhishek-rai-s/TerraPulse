@@ -446,6 +446,26 @@ describe("Summary report view", () => {
     expect(within(heatmap).queryByText(/hover for reason/i)).toBeNull();
   });
 
+  it("leaves gaps in the seasonal groundwater chart for seasons and years without data", async () => {
+    const report = {
+      ...sampleReport,
+      modules: { ...sampleReport.modules, groundwater: { ...sampleReport.modules.groundwater, data: {
+        stations: [{ station_id: "a", station_name: "Well A", station_status: "active", qc_status: "qc_approved", month: "2023-01", longitude: 75.02, latitude: 12.02, groundwater_elevation_m: 100 }],
+        // 2023 WN and PM, nothing in 2024, 2025 SM: positions 0, 3 and 9 of 12 seasons
+        monthly: [{ month: "2023-01", groundwater_elevation_idw: 101 }, { month: "2023-11", groundwater_elevation_idw: 104 },
+          { month: "2025-05", groundwater_elevation_idw: 99 }],
+      } } },
+    };
+    vi.mocked(post).mockImplementation(async path => path === "/api/reports/map-context"
+      ? { bounds: [75, 12, 77, 14], outlines: {}, insets: {}, warnings: [] } as any
+      : report as any);
+    render(<SummaryReport batchId="batch-1" />);
+    const figure = (await screen.findByText("Seasonal groundwater elevation (m AMSL)", { selector: "figcaption" })).closest("figure")!;
+    await waitFor(() => expect(figure.querySelectorAll(".recharts-bar-rectangle path")).toHaveLength(3));
+    const x = [...figure.querySelectorAll(".recharts-bar-rectangle path")].map(bar => Number(bar.getAttribute("x")));
+    expect((x[2] - x[0]) / (x[1] - x[0])).toBeCloseTo(3, 1);
+  });
+
   it("labels the standalone monthly rainfall chart when soil moisture is unavailable", async () => {
     const report = {
       ...sampleReport,

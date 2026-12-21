@@ -20,6 +20,9 @@ ANNUAL_CATEGORY_ITEMS = [
     {"value": 3, "label": "Triple seasons", "key": "triple_seasons_km2", "color": "#4b965e"},
     {"value": 4, "label": "All year", "key": "all_year_km2", "color": "#185c3a"},
 ]
+# Crop outline over the vegetation map: magenta reads on both the tan and the green classes.
+OUTLINE_COLOR = (194, 24, 122, 255)
+OUTLINE_VEIL = (255, 255, 255, 150)
 hexc = lambda c: "#%02x%02x%02x" % c
 
 def ramp(v, stops):
@@ -60,18 +63,52 @@ def annual_category_layer(categories, title):
     return rgba, {"title": title, "type": "classes", "items": items + [{"label": "No data", "color": None}]}
 
 
-def to_png_mercator(rgba, crs, transform: Affine, max_side=1600):
-    """Warp to EPSG:3857 so a Leaflet ImageOverlay aligns exactly -> (png bytes, [[south, west], [north, east]])."""
-    H, W = rgba.shape[:2]
+def _warp_mercator(bands, crs, transform: Affine, max_side, max_upscale=1):
+    """Nearest-neighbour warp of (H, W, B) uint8 bands to EPSG:3857 -> (array, transform, source pixels per output pixel)."""
+    H, W = bands.shape[:2]
     dst_t, dw, dh = calculate_default_transform(crs, "EPSG:3857", W, H, *array_bounds(H, W, transform))
-    s = max(dw, dh) / max_side
-    if s > 1: dw, dh = int(dw / s), int(dh / s); dst_t = dst_t * Affine.scale(s, s)
-    out = np.zeros((dh, dw, 4), np.uint8)
-    for b in range(4): reproject(rgba[..., b], out[..., b], src_transform=transform, src_crs=crs, dst_transform=dst_t, dst_crs="EPSG:3857", resampling=Resampling.nearest)
+    s = max(max(dw, dh) / max_side, 1 / max_upscale)
+    if s != 1: dw, dh = max(1, int(dw / s)), max(1, int(dh / s)); dst_t = dst_t * Affine.scale(s, s)
+    out = np.zeros((dh, dw, bands.shape[2]), np.uint8)
+    for b in range(bands.shape[2]): reproject(bands[..., b], out[..., b], src_transform=transform, src_crs=crs, dst_transform=dst_t, dst_crs="EPSG:3857", resampling=Resampling.nearest)
+    return out, dst_t, s
+
+
+def _mercator_png(out, dst_t):
+    dh, dw = out.shape[:2]
     bx = array_bounds(dh, dw, dst_t); t = Transformer.from_crs(3857, 4326, always_xy=True)
     w, s_ = t.transform(bx[0], bx[1]); e, n = t.transform(bx[2], bx[3])
     buf = io.BytesIO(); Image.fromarray(out, "RGBA").save(buf, "PNG", optimize=True)
     return buf.getvalue(), [[s_, w], [n, e]]
+
+
+def to_png_mercator(rgba, crs, transform: Affine, max_side=1600):
+    """Warp to EPSG:3857 so a Leaflet ImageOverlay aligns exactly -> (png bytes, [[south, west], [north, east]])."""
+    out, dst_t, _ = _warp_mercator(rgba, crs, transform, max_side)
+    return _mercator_png(out, dst_t)
+
+
+def _erode(inside):
+    """Cells whose four neighbours are all inside; the image border counts as outside."""
+    p = np.pad(inside, 1)
+    return inside & p[:-2, 1:-1] & p[2:, 1:-1] & p[1:-1, :-2] & p[1:-1, 2:]
+
+
+def outline_rgba(inside, aoi, width=1):
+    """Outline of `inside`, a light veil over the rest of `aoi`, and nothing drawn within the outline."""
+    core = inside
+    for _ in range(width): core = _erode(core)
+    rgba = np.zeros(inside.shape + (4,), np.uint8)
+    rgba[aoi & ~inside] = OUTLINE_VEIL
+    rgba[inside & ~core] = OUTLINE_COLOR
+    return rgba
+
+
+def outline_png_mercator(inside, aoi, crs, transform: Affine, max_side=2400):
+    """Map overlay outlining `inside`. Edges are found after warping, so the line stays thin for small areas and unbroken for large ones."""
+    bands = np.stack((inside & aoi, aoi), axis=-1).astype(np.uint8)
+    out, dst_t, scale = _warp_mercator(bands, crs, transform, max_side, max_upscale=4)
+    return _mercator_png(outline_rgba(out[..., 0] > 0, out[..., 1] > 0, width=2 if scale <= 0.5 else 1), dst_t)
 
 
 TERRAIN_RASTER_LAYERS = {

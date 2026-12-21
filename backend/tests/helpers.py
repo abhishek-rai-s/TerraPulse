@@ -7,7 +7,7 @@ import numpy as np
 from terrapulse.settings import load
 
 def make_settings(tmp_path, **ov):
-    base = {"paths": {"data_dir": str(tmp_path / "data")}, "cache": {"mode": "sparse"},
+    base = {"paths": {"data_dir": str(tmp_path / "data"), "run_logs_dir": str(tmp_path / "run_logs")}, "cache": {"mode": "sparse"},
             "region": {"center_lonlat": [74.28, 23.84], "size_km": 2},
             "grid": {"pixel_size": 10}, "data_source": {"provider": "gee", "gee_project_id": "test-project", "start_year": 2020},
             "processing": {"read_retries": 0},

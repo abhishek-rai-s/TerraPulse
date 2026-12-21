@@ -138,6 +138,8 @@ function InvalidateOnResize() {
   }, [map]);
   return null;
 }
+/** Layers that stay on their own side of the divider even when the other period has no image. */
+const alwaysClipped = (id: string) => id === "area_profile" || id === "crop_outline";
 function ComparePaneClip({ position, layers }: { position: number; layers: ComparisonLayer[] }) {
   const map = useMap();
   const signature = layers.map(layer => `${layer.id}:${layer.left ? 1 : 0}${layer.right ? 1 : 0}`).join("|");
@@ -161,8 +163,8 @@ function ComparePaneClip({ position, layers }: { position: number; layers: Compa
           : `inset(0 0 0 ${percent}%)`;
       };
       for (const layer of layers) {
-        clipImage(`compare-${layer.id}-left`, "left", layer.id === "area_profile" || !!layer.right);
-        clipImage(`compare-${layer.id}-right`, "right", layer.id === "area_profile" || !!layer.left);
+        clipImage(`compare-${layer.id}-left`, "left", alwaysClipped(layer.id) || !!layer.right);
+        clipImage(`compare-${layer.id}-right`, "right", alwaysClipped(layer.id) || !!layer.left);
       }
     };
     const scheduleUpdate = () => {
@@ -316,7 +318,10 @@ const coverageColor = (years: number) => years >= 8 ? "#087f5b" : years >= 4 ? "
 const coverageShareColor = (percent: number) => percent >= 80 ? "#087f5b" : percent >= 50 ? "#34a47b" : percent >= 20 ? "#f2b84b" : percent >= 5 ? "#f6e7a6" : "#f3f1de";
 function CoverageGrid({ coverage, interactive }: { coverage: CoverageLayer; interactive: boolean }) {
   const map = useMap();
-  return <GeoJSON key={`coverage-${interactive}-${coverage.aggregated}-${coverage.features.map(feature => `${feature.properties.cell_id}-${feature.properties.year_count}-${feature.properties.coverage_pct}-${feature.properties.cached_bounds?.join(",") ?? ""}-${feature.properties.vegetation_years?.join(",")}-${feature.properties.water_years?.join(",")}-${feature.properties.lulc_years?.join(",")}-${feature.properties.groundwater_years?.join(",")}`).join("|")}`}
+  // Leaflet layers do not follow new data, so every response gets a new key (and so a new layer).
+  const version = useRef({ coverage, number: 0 });
+  if (version.current.coverage !== coverage) version.current = { coverage, number: version.current.number + 1 };
+  return <GeoJSON key={`coverage-${interactive}-${version.current.number}`}
     data={coverage} interactive={interactive} style={feature => ({
       color: coverage.aggregated ? "#68766d" : coverageColor(Number(feature?.properties?.year_count ?? 0)),
       weight: coverage.aggregated ? 0.8 : 0.7,
@@ -392,6 +397,8 @@ interface CorridorLengthDistribution {
 export interface RunoffNetwork extends FeatureCollection<LineString | MultiLineString, RunoffProperties> {
   threshold_km2: number;
   threshold_method?: string;
+  threshold_basis?: "aoi_share" | "p90";
+  threshold_aoi_share_pct?: number;
   network_method?: string;
   contributing_area_distribution?: ContributingAreaDistribution;
   corridor_length_distribution?: CorridorLengthDistribution;
@@ -399,7 +406,14 @@ export interface RunoffNetwork extends FeatureCollection<LineString | MultiLineS
   longest_corridor?: { aoi_length_km: number; upstream_aoi_area_km2: number } | null;
   confluences?: FlowConfluenceFeature[];
 }
-export type GroundwaterStationPoint = { station_id: string; station_code: string; color: string; station_name: string; agency: string; latitude: number; longitude: number; distance_km: number; first_year: number; last_year: number; monthly_records: number };
+/** default: no chart selection; selected: toggled on in the chart while others are off; faded: toggled off. */
+export type StationEmphasis = "default" | "selected" | "faded";
+const STATION_STYLE: Record<StationEmphasis, { radius: number; weight: number; fillOpacity: number; opacity: number }> = {
+  default: { radius: 4, weight: 1.2, fillOpacity: 0.95, opacity: 1 },
+  selected: { radius: 7, weight: 2, fillOpacity: 1, opacity: 1 },
+  faded: { radius: 3.5, weight: 1, fillOpacity: 0.25, opacity: 0.35 },
+};
+export type GroundwaterStationPoint = { emphasis?: StationEmphasis; station_id: string; station_code: string; color: string; station_name: string; agency: string; latitude: number; longitude: number; distance_km: number; first_year: number; last_year: number; monthly_records: number };
 function GroundwaterStationDetails({ station }: { station: GroundwaterStationPoint }) {
   return <div className="groundwater-map-tooltip"><strong>{station.station_name}</strong><div>Station ID: {station.station_code}</div><div>Agency: {station.agency}</div><div>Distance: {station.distance_km.toFixed(2)} km</div><div>Year range: {station.first_year}–{station.last_year}</div><div>Monthly records: {station.monthly_records}</div></div>;
 }
@@ -422,17 +436,27 @@ function GroundwaterStationLayer({ stations }: { stations: GroundwaterStationPoi
   }, [map]);
   useEffect(() => { setExpanded(null); }, [stations]);
 
-  const marker = (station: GroundwaterStationPoint, center: L.LatLngExpression) =>
-    <CircleMarker key={station.station_id} center={center} radius={5} bubblingMouseEvents={false} pathOptions={{ color: "#ffffff", weight: 1.5, fillColor: station.color, fillOpacity: 0.95 }}>
+  const marker = (station: GroundwaterStationPoint, center: L.LatLngExpression) => {
+    const emphasis = station.emphasis ?? "default", style = STATION_STYLE[emphasis];
+    // emphasis in the key remounts the marker, so selected stations are drawn on top
+    return <CircleMarker key={`${station.station_id}:${emphasis}`} center={center} radius={style.radius} bubblingMouseEvents={false}
+      pathOptions={{ color: "#ffffff", weight: style.weight, opacity: style.opacity, fillColor: station.color, fillOpacity: style.fillOpacity }}>
       <Tooltip direction="top"><GroundwaterStationDetails station={station} /></Tooltip>
       <Popup><GroundwaterStationDetails station={station} /></Popup>
     </CircleMarker>;
+  };
+  const groupEmphasis = (group: GroundwaterStationPoint[]): StationEmphasis =>
+    group.some(s => s.emphasis === "selected") ? "selected" : group.every(s => s.emphasis === "faded") ? "faded" : "default";
+  const rank = { faded: 0, default: 1, selected: 2 };
 
-  return <Pane name="groundwaterStations" style={{ zIndex: 620 }}>{[...groups.entries()].map(([key, group]) => {
+  return <Pane name="groundwaterStations" style={{ zIndex: 620 }}>{[...groups.entries()]
+    .sort(([, a], [, b]) => rank[groupEmphasis(a)] - rank[groupEmphasis(b)]).map(([key, group]) => {
     const center = L.latLng(group[0].latitude, group[0].longitude);
     if (group.length === 1) return marker(group[0], center);
-    if (expanded !== key) return <CircleMarker key={key} center={center} radius={7} bubblingMouseEvents={false}
-      pathOptions={{ color: "#ffffff", weight: 1.5, fillColor: group[0].color, fillOpacity: 0.95 }}
+    const emphasis = groupEmphasis(group), style = STATION_STYLE[emphasis];
+    const lead = group.find(s => s.emphasis === "selected") ?? group[0];
+    if (expanded !== key) return <CircleMarker key={`${key}:${emphasis}`} center={center} radius={style.radius + 2} bubblingMouseEvents={false}
+      pathOptions={{ color: "#ffffff", weight: style.weight, opacity: style.opacity, fillColor: lead.color, fillOpacity: style.fillOpacity }}
       eventHandlers={{ click: () => setExpanded(key) }}>
       <Tooltip direction="top">{group.length} stations at this location; click to expand</Tooltip>
     </CircleMarker>;
@@ -448,7 +472,7 @@ function GroundwaterStationLayer({ stations }: { stations: GroundwaterStationPoi
     })}</Fragment>;
   })}</Pane>;
 }
-interface Props { nav: Box; region: Box; basemap: Basemap; zoomFallback?: Basemap | null; onBasemapChange?: (id: string) => void; aoi: any | null; vegetationOverlay: Overlay | null; waterOverlay: Overlay | null; areaProfileOverlay?: Overlay | null; profileVectors?: { id: string; data: ProfileVector; opacity: number }[]; vectorOverlays?: VectorOverlay[]; groundwaterStations?: GroundwaterStationPoint[] | null; onAreaProfileClick?: (point: { lat: number; lng: number }) => void; terrainOverlays?: TerrainOverlay[]; terrainContours?: any | null; terrainContoursVisible?: boolean; onContourLabelError?: (message: string) => void; runoff?: RunoffNetwork | null; runoffVisible?: boolean; flowSymbolsVisible?: boolean; catchment?: CatchmentFeature | null; runoffKey?: string; selectedRunoffId?: string | null; onSelectRunoff?: (feature: RunoffFeature) => void; onClearRunoff?: () => void; comparison?: ComparisonOverlays | null; onComparisonPositionChange?: (position: number) => void; compareLeftPeriod?: string; compareRightPeriod?: string; boundaryTiles?: BoundaryTileManifest | null; boundariesVisible?: boolean; boundariesInteractive?: boolean; onBoundaryTileError?: (message: string) => void; coverage?: CoverageLayer | null; draw: DrawState; dispatch: (e: DrawEvent) => void; onMap: (m: L.Map) => void; searchLocation?: SearchLocation | null; markerVisible?: boolean }
+interface Props { nav: Box; region: Box; basemap: Basemap; zoomFallback?: Basemap | null; onBasemapChange?: (id: string) => void; aoi: any | null; vegetationOverlay: Overlay | null; cropOutline?: Overlay | null; waterOverlay: Overlay | null; areaProfileOverlay?: Overlay | null; profileVectors?: { id: string; data: ProfileVector; opacity: number }[]; vectorOverlays?: VectorOverlay[]; groundwaterStations?: GroundwaterStationPoint[] | null; onAreaProfileClick?: (point: { lat: number; lng: number }) => void; terrainOverlays?: TerrainOverlay[]; terrainContours?: any | null; terrainContoursVisible?: boolean; onContourLabelError?: (message: string) => void; runoff?: RunoffNetwork | null; runoffVisible?: boolean; flowSymbolsVisible?: boolean; catchment?: CatchmentFeature | null; runoffKey?: string; selectedRunoffId?: string | null; onSelectRunoff?: (feature: RunoffFeature) => void; onClearRunoff?: () => void; comparison?: ComparisonOverlays | null; onComparisonPositionChange?: (position: number) => void; compareLeftPeriod?: string; compareRightPeriod?: string; boundaryTiles?: BoundaryTileManifest | null; boundariesVisible?: boolean; boundariesInteractive?: boolean; onBoundaryTileError?: (message: string) => void; coverage?: CoverageLayer | null; draw: DrawState; dispatch: (e: DrawEvent) => void; onMap: (m: L.Map) => void; searchLocation?: SearchLocation | null; markerVisible?: boolean }
 
 interface PreparedFlowPath {
   feature: RunoffFeature;
@@ -553,7 +577,7 @@ function FlowSymbolLayer({ network, range }: { network: RunoffNetwork; range: { 
   })}</>;
 }
 
-export default function MapView({ nav, region, basemap, zoomFallback = null, onBasemapChange, aoi, vegetationOverlay, waterOverlay, areaProfileOverlay = null, profileVectors = [], vectorOverlays = [], groundwaterStations = null, onAreaProfileClick, terrainOverlays = [], terrainContours = null, terrainContoursVisible = false, onContourLabelError, runoff = null, runoffVisible = true, flowSymbolsVisible = false, catchment = null, runoffKey = "", selectedRunoffId = null, onSelectRunoff, onClearRunoff, comparison = null, onComparisonPositionChange, compareLeftPeriod = "", compareRightPeriod = "", boundaryTiles = null, boundariesVisible = true, boundariesInteractive = true, onBoundaryTileError, coverage = null, draw, dispatch, onMap, searchLocation = null, markerVisible = true }: Props) {
+export default function MapView({ nav, region, basemap, zoomFallback = null, onBasemapChange, aoi, vegetationOverlay, cropOutline = null, waterOverlay, areaProfileOverlay = null, profileVectors = [], vectorOverlays = [], groundwaterStations = null, onAreaProfileClick, terrainOverlays = [], terrainContours = null, terrainContoursVisible = false, onContourLabelError, runoff = null, runoffVisible = true, flowSymbolsVisible = false, catchment = null, runoffKey = "", selectedRunoffId = null, onSelectRunoff, onClearRunoff, comparison = null, onComparisonPositionChange, compareLeftPeriod = "", compareRightPeriod = "", boundaryTiles = null, boundariesVisible = true, boundariesInteractive = true, onBoundaryTileError, coverage = null, draw, dispatch, onMap, searchLocation = null, markerVisible = true }: Props) {
   const ring = draw.vertices.map(v => [v.lat, v.lng] as [number, number]);
   const live = draw.hover && draw.phase === "drawing" ? [...ring, [draw.hover.lat, draw.hover.lng] as [number, number]] : ring;
   const rect = draw.phase === "dragging" && draw.start && draw.current ? rectPolygon(draw.start, draw.current).coordinates[0].map(([x, y]) => [y, x] as [number, number]) : null;
@@ -570,6 +594,7 @@ export default function MapView({ nav, region, basemap, zoomFallback = null, onB
       
       
       {vegetationOverlay && <Pane name="vegetationRaster" style={{ zIndex: 400 }}><ImageOverlay key={vegetationOverlay.url} url={vegetationOverlay.url} bounds={vegetationOverlay.bounds} opacity={vegetationOverlay.opacity} /></Pane>}
+      {cropOutline && <Pane name="cropOutline" style={{ zIndex: 402, pointerEvents: "none" }}><ImageOverlay key={cropOutline.url} url={cropOutline.url} bounds={cropOutline.bounds} opacity={cropOutline.opacity} /></Pane>}
       {waterOverlay && <Pane name="waterRaster" style={{ zIndex: 405 }}><ImageOverlay key={waterOverlay.url} url={waterOverlay.url} bounds={waterOverlay.bounds} opacity={waterOverlay.opacity} /></Pane>}
       {areaProfileOverlay && <Pane name="areaProfileRaster" style={{ zIndex: 408 }}><ImageOverlay key={areaProfileOverlay.url} url={areaProfileOverlay.url} bounds={areaProfileOverlay.bounds} opacity={areaProfileOverlay.opacity} /></Pane>}
       {profileVectors.map((layer, index) => <Pane key={layer.id} name={`profile-vector-${layer.id}`} style={{ zIndex: 409 + index, pointerEvents: "none" }}>

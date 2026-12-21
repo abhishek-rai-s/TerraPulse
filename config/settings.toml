@@ -78,9 +78,11 @@ chunk_size = 512                  # Zarr spatial chunk
 compression_level = 5             # zstd
 partial_coverage_below = 0.90     # month is "partial" if fewer than this share of pixels have a valid observation
 read_retries = 2
+download_block_cells = 10         # neighbouring 1 km cells fetched in one Earth Engine request: 10 = up to 10 x 10 cells
+parallel_downloads = 8            # Earth Engine requests running at once; lower it if runs report "Too Many Requests"
 
 [limits]
-max_aoi_km2 = 10
+max_aoi_km2 = 1000
 max_region_pixels = 80000000
 max_upload_mb = 5
 

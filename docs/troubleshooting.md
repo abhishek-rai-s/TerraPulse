@@ -4,8 +4,10 @@
 |---|---|
 | `settings.toml: ...` error at start | The message names the invalid key. Fix `config\settings.toml` and restart. |
 | Earth Engine initialization fails | Confirm the Cloud project is registered for Earth Engine, the API is enabled, and the API and worker have ADC or a valid `GOOGLE_APPLICATION_CREDENTIALS` service account. |
+| A settings change seems ignored, or old limits still apply | A worker from an earlier start may still be running. Workers now stop when the backend window closes; end older ones in Task Manager (`python.exe` with `terrapulse.worker` in its command line), then restart. |
 | Analysis remains queued | Start `scripts\start-backend.ps1`, which launches the API and worker, or inspect/cancel queued work with `scripts\jobs.ps1`. |
 | Analysis fails while processing imagery | Check `data\logs\terrapulse.log`; transient job failures retry automatically. Rerun a failed analysis to retry failed cell-months. |
+| "Too Many Requests" (HTTP 429) from Earth Engine | Lower `processing.parallel_downloads` in `config\settings.toml` and restart. Cells already downloaded are kept. |
 | Monthly product rejected | The backend validates band order, dimensions, CRS, transform, dtype, nodata, and observation counts before cache publication. Review the error in the analysis response and backend log. |
 | Months show "Cloud-masked" | Imagery existed, but all pixels failed the configured SCL mask. No values are invented. |
 | Open-Meteo climate data unavailable | Check connectivity, configured endpoint, request limits, date availability, and any required API credentials. Unavailable observations remain missing. |

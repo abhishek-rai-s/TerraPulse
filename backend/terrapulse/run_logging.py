@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import logging
 import os
 import re
 import tempfile
@@ -15,6 +16,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+log = logging.getLogger("terrapulse.run_logging")
 _IST = ZoneInfo("Asia/Kolkata")
 _DATA_RE = re.compile(r"<!-- TERRAPULSE_RUN_DATA:(\{.*\}) -->", re.DOTALL)
 _PROCESS_LOCK = threading.RLock()
@@ -132,11 +134,24 @@ def _profile_seconds(profile: str) -> float | None:
     return sum(values) if values else None
 
 
+def _replace(source: str, target: Path) -> None:
+    """Replace a file; Windows refuses for a moment while another program has the target open."""
+    for attempt in range(20):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.1)
+
+
 class RunLogger:
     def __init__(self, project_root: Path, directory: Path | None = None):
         """Run reports go to `directory` (settings.run_logs_dir) or, by default, <project_root>/run_logs."""
         self.root = Path(directory) if directory else Path(project_root) / "run_logs"
         self._monotonic_starts: dict[tuple[str, str], float] = {}
+        self._usage_threads: list[threading.Thread] = []
 
     @contextmanager
     def _locked(self):
@@ -146,11 +161,7 @@ class RunLogger:
             if os.name == "nt":
                 import msvcrt
 
-                lock_file.seek(0)
-                if lock_file.read(1) == b"":
-                    lock_file.seek(0)
-                    lock_file.write(b"0")
-                    lock_file.flush()
+                # Never read the byte first: Windows refuses that while another process holds the lock.
                 lock_file.seek(0)
                 msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
                 try:
@@ -192,7 +203,7 @@ class RunLogger:
                 output.write(content)
                 output.flush()
                 os.fsync(output.fileno())
-            os.replace(temp_name, path)
+            _replace(temp_name, path)
         finally:
             if os.path.exists(temp_name):
                 os.unlink(temp_name)
@@ -356,7 +367,8 @@ class RunLogger:
         return stage_id
 
     def get_eecu_metadata(self, run_id: str) -> dict:
-        data = self._read(self._path(run_id))
+        with self._locked():
+            data = self._read(self._path(run_id))
         return {
             "workload_tag": data["eecu"]["workload_tag"],
             "gee_project_id": data["eecu"]["gee_project_id"],
@@ -587,7 +599,8 @@ class RunLogger:
         self._mutate(run_id, update)
 
 
-    def finish_run(self, run_id: str, status: str, error: str | None = None) -> None:
+    def finish_run(self, run_id: str, status: str, error: str | None = None, background: bool = False) -> None:
+        """Close the run report. With `background`, the Earth Engine usage is added later without waiting for it."""
         finished_at = _iso(_utcnow())
         path = self._path(run_id)
         collect_monitoring = False
@@ -628,50 +641,72 @@ class RunLogger:
                     )
             self._write(path, data)
             collect_monitoring = _gee_executed(data)
-        if collect_monitoring:
-            try:
-                metadata = self.get_eecu_metadata(run_id)
-                project_id = metadata["gee_project_id"]
-                workload_tag = metadata["workload_tag"]
-                started_at = dt.datetime.fromisoformat(
-                    metadata["processing_started_at"].replace("Z", "+00:00")
-                )
-                ended_at = dt.datetime.fromisoformat(finished_at.replace("Z", "+00:00"))
-                if project_id == "Unavailable" or not workload_tag:
-                    self.record_eecu_measurement(run_id, {
-                        "seconds": None,
-                        "status": "UNAVAILABLE",
-                        "note": "Google Cloud project ID or workload tag is unavailable.",
-                        "retried": 0,
-                        "last_query_at": _iso(_utcnow()),
-                    })
-                else:
-                    from .eecu import wait_for_eecu_metrics
-                    measurement = wait_for_eecu_metrics(
-                        project_id,
-                        workload_tag,
-                        started_at,
-                        ended_at,
-                        gee_executed=True,
-                    )
-                    measurement.setdefault("seconds", None)
-                    measurement.setdefault("note", "Cloud Monitoring completed usage measurement.")
-                    if measurement["status"] == "VERIFIED":
-                        seconds = float(measurement["seconds"])
-                        measurement["seconds"] = seconds
-                        measurement["note"] = (
-                            "Completed successful-request EECU usage from Google Cloud Monitoring."
-                            " Failed requests are not reported by this metric."
-                        )
-                    self.record_eecu_measurement(run_id, measurement)
-            except Exception as exc:
+        if not collect_monitoring:
+            return
+        if background:
+            thread = threading.Thread(target=self._collect_usage, args=(run_id, finished_at),
+                                      name=f"usage-{run_id}", daemon=True)
+            self._usage_threads = [item for item in self._usage_threads if item.is_alive()] + [thread]
+            thread.start()
+        else:
+            self._collect_usage(run_id, finished_at)
+
+    def wait_for_usage(self) -> None:
+        """Wait for usage lookups started by finish_run(background=True)."""
+        for thread in self._usage_threads:
+            thread.join()
+
+    def _collect_usage(self, run_id: str, finished_at: str) -> None:
+        """Add the run's Earth Engine usage to its report; Cloud Monitoring can publish it minutes late."""
+        try:
+            self._measure_usage(run_id, finished_at)
+        except Exception as exc:
+            log.warning("Could not record Earth Engine usage of run %s: %s", run_id, exc)
+
+    def _measure_usage(self, run_id: str, finished_at: str) -> None:
+        try:
+            metadata = self.get_eecu_metadata(run_id)
+            project_id = metadata["gee_project_id"]
+            workload_tag = metadata["workload_tag"]
+            started_at = dt.datetime.fromisoformat(
+                metadata["processing_started_at"].replace("Z", "+00:00")
+            )
+            ended_at = dt.datetime.fromisoformat(finished_at.replace("Z", "+00:00"))
+            if project_id == "Unavailable" or not workload_tag:
                 self.record_eecu_measurement(run_id, {
                     "seconds": None,
-                    "status": "ERROR",
-                    "note": f"Could not collect Cloud Monitoring EECU usage: {exc}",
+                    "status": "UNAVAILABLE",
+                    "note": "Google Cloud project ID or workload tag is unavailable.",
                     "retried": 0,
                     "last_query_at": _iso(_utcnow()),
                 })
+            else:
+                from .eecu import wait_for_eecu_metrics
+                measurement = wait_for_eecu_metrics(
+                    project_id,
+                    workload_tag,
+                    started_at,
+                    ended_at,
+                    gee_executed=True,
+                )
+                measurement.setdefault("seconds", None)
+                measurement.setdefault("note", "Cloud Monitoring completed usage measurement.")
+                if measurement["status"] == "VERIFIED":
+                    seconds = float(measurement["seconds"])
+                    measurement["seconds"] = seconds
+                    measurement["note"] = (
+                        "Completed successful-request EECU usage from Google Cloud Monitoring."
+                        " Failed requests are not reported by this metric."
+                    )
+                self.record_eecu_measurement(run_id, measurement)
+        except Exception as exc:
+            self.record_eecu_measurement(run_id, {
+                "seconds": None,
+                "status": "ERROR",
+                "note": f"Could not collect Cloud Monitoring EECU usage: {exc}",
+                "retried": 0,
+                "last_query_at": _iso(_utcnow()),
+            })
 
     @staticmethod
     def _table(rows: list[tuple[str, str]]) -> str:

@@ -9,6 +9,7 @@ export const WATER_CYCLE_COLORS = {
   rain: [31, 97, 140],
   soil: [138, 90, 43],
   green: [63, 133, 58],
+  crop: [150, 172, 32],
   water: [8, 132, 178],
   well: [107, 79, 160],
 } as const satisfies Record<string, readonly [number, number, number]>;

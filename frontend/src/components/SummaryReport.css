@@ -449,6 +449,8 @@
 .report-chart-legend i{display:inline-block;width:9px;height:9px;flex:none}
 .report-chart-legend button{display:inline-flex;align-items:center;gap:5px;padding:2px 4px;border:0;background:transparent;color:#59656d;font:inherit;cursor:pointer}
 .report-chart-legend button[aria-pressed="false"]{opacity:.45;text-decoration:line-through}
+.report-chart-legend .report-legend-all{font-weight:600;color:#172f43;text-decoration:underline}
+@media print{.report-chart-legend .report-legend-all{display:none}}
 
 .report-chart-plot[class*="report-panel-"]{height:auto;min-height:180px;max-width:900px}
 .report-panel-200{aspect-ratio:var(--report-panel-width,600)/200}.report-panel-210{aspect-ratio:var(--report-panel-width,600)/210}

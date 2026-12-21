@@ -33,7 +33,7 @@ class LULCItem:
 
 
 class LULCProvider:
-    """Discover Earth Engine images and read aligned 1 km cell windows."""
+    """Discover Earth Engine images and read aligned windows of one or more 1 km cells."""
 
     def __init__(self, timeout_seconds: float = 45, settings=None):
         self.timeout_seconds = timeout_seconds
@@ -105,7 +105,7 @@ class LULCProvider:
         return output
 
     def _read_gee(self, item, grid):
-        from .gee import GEEError, initialize_earth_engine
+        from .gee import GEEError, download, initialize_earth_engine
         if self.settings is None:
             raise LULCSourceError("Earth Engine settings are required to read this LULC item.")
         try:
@@ -123,8 +123,7 @@ class LULCProvider:
                     "format": "GEO_TIFF",
                 })
             with timed_operation("Raster download", "Network"):
-                with urlopen(url, timeout=self.timeout_seconds) as response:
-                    payload = response.read()
+                payload = download(url, self.timeout_seconds, retries=2, opener=urlopen)
             with MemoryFile(payload) as memory:
                 with memory.open() as raster:
                     if (raster.count != 1 or raster.width != grid.width or raster.height != grid.height

@@ -8,12 +8,10 @@ from pathlib import Path
 from typing import Literal, NoReturn, TypedDict
 from fastapi import FastAPI, HTTPException, UploadFile, File, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 import numpy as np
-from shapely import transform as transform_geometry
 from shapely.geometry import mapping, shape
-from shapely.geometry import box as geometry_box
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -24,6 +22,7 @@ from .groundwater import GroundwaterCancelled, GroundwaterService
 from .boundary_tiles import BoundaryTilesNotBuiltError, active_manifest, archive_path
 from .climatology import OpenMeteoClimateService, OpenMeteoService, SOIL_MOISTURE_VARIABLES
 from .climate_config import OpenMeteoConfig
+from .coverage import CoverageIndex
 from .analysis import ANALYSIS_SELECTIONS, AnalysisService, AnalysisError, HAVE, prepare, normalize_aoi, render_layer, layer_catalog, supported_aoi, analysis_thresholds
 from .cli import setup_logging
 from .db import DB, hash_json
@@ -199,6 +198,7 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
     groundwater = GroundwaterService(S.db_path, S.root / "data" / "Shapefiles" / "INDIA_DISTRICTS.gpkg",
                                     S.root / "config" / "wris_administrative_mapping.json", S.data_dir, grid)
     app.state.groundwater = groundwater
+    coverage_index = CoverageIndex(S, db, groundwater)
     groundwater_progress: dict[str, dict[str, int]] = {}
     groundwater_progress_lock = threading.Lock()
     app.state.run_logger = run_logger
@@ -276,129 +276,8 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
         """Return cached cells, including completed district-level groundwater requests."""
         if west >= east or south >= north:
             err(422, "invalid_bounds", "Map bounds must have west < east and south < north")
-        from pyproj import Transformer
-        from rasterio.features import rasterize
-        from rasterio.transform import from_origin
-        import math
-        bounds = Transformer.from_crs(4326, S.grid.crs, always_xy=True).transform_bounds(
-            west, south, east, north, densify_pts=21)
-        ox, oy = S.grid.origin_m; size = float(S.grid.cell_size_m)
-        min_x = math.floor((bounds[0] - ox) / size); max_x = math.floor((bounds[2] - ox) / size)
-        min_y = math.floor((bounds[1] - oy) / size); max_y = math.floor((bounds[3] - oy) / size)
-        products = ("vegetation", "water", "area_profile")
-        per_product = {}
-        for product in products:
-            for row in db.cell_coverage_years(S.grid.version, product=product):
-                try:
-                    ix, iy = (int(v) for v in row["cell_id"].removeprefix(S.grid.version + "_").split("_", 1))
-                except (ValueError, AttributeError):
-                    continue
-                per_product.setdefault((ix, iy), {}).setdefault(product, []).append((int(row["year"]), int(row["months"])))
-        by_cell = {}
-        for key, found in per_product.items():
-            by_cell[key] = {
-                "entries": [e for product in products for e in found.get(product, [])],
-                "per_product": {product: sorted({int(year) for year, _ in found.get(product, [])}) for product in products},
-                "avg_years": sum(len(found.get(product, [])) for product in products) / 4,
-            }
-        forward = Transformer.from_crs(4326, S.grid.crs, always_xy=True)
-        districts = [
-            (transform_geometry(geometry, lambda coords: np.column_stack(forward.transform(coords[:, 0], coords[:, 1]))), months)
-            for geometry, months in groundwater.coverage_districts((-180, -90, 180, 90))
-        ]
-        inverse = Transformer.from_crs(S.grid.crs, 4326, always_xy=True)
-        features = []
-        view_span_m = max(bounds[2] - bounds[0], bounds[3] - bounds[1])
-        visible_cells = {key: value for key, value in by_cell.items()
-                         if min_x <= key[0] <= max_x and min_y <= key[1] <= max_y}
-        aggregated = len(visible_cells) > 4000 or view_span_m > 250_000
-        # Pick a block size that remains visible at the current extent, even
-        # when only a few isolated cells are cached.
-        target_block_m = min(100_000, max(1_000, view_span_m / 100))
-        factor = max(1, math.ceil(target_block_m / size)) if aggregated else 1
-        while True:
-            bins = {}
-            for (ix, iy), entry in by_cell.items():
-                bx, by = ix // factor, iy // factor
-                if bx * factor <= max_x and (bx + 1) * factor - 1 >= min_x and by * factor <= max_y and (by + 1) * factor - 1 >= min_y:
-                    bins.setdefault((bx, by), {"cells": [], "districts": []})["cells"].append(((ix, iy), entry))
-            if len(bins) > 4000:
-                aggregated = True
-                factor *= 2
-                continue
-            for geometry, district_months in districts:
-                gx0, gy0, gx1, gy1 = geometry.bounds
-                first_x = max(min_x // factor, math.floor((gx0 - ox) / (size * factor)))
-                last_x = min(max_x // factor, math.floor((gx1 - ox) / (size * factor)))
-                first_y = max(min_y // factor, math.floor((gy0 - oy) / (size * factor)))
-                last_y = min(max_y // factor, math.floor((gy1 - oy) / (size * factor)))
-                for (bx, by), contents in bins.items():
-                    if first_x <= bx <= last_x and first_y <= by <= last_y:
-                        x0, y0 = ox + bx * factor * size, oy + by * factor * size
-                        if geometry.intersects(geometry_box(x0, y0, x0 + factor * size, y0 + factor * size)):
-                            contents["districts"].append((geometry, district_months))
-            break
-        bit_counts = np.array([int(value).bit_count() for value in range(4096)], dtype=np.uint8)
-        for (ix, iy), contents in bins.items():
-            width = factor * size
-            x0, y0 = ox + ix * width, oy + iy * width
-            occupancy = np.zeros((factor, factor), dtype=bool)
-            cell_entries = []
-            for (cx, cy), entry in contents["cells"]:
-                occupancy[(iy + 1) * factor - 1 - cy, cx - ix * factor] = True
-                cell_entries.append(entry)
-            groundwater_months = {}
-            for geometry, district_months in contents["districts"]:
-                mask = rasterize([(geometry, 1)], out_shape=occupancy.shape,
-                                 transform=from_origin(x0, y0 + width, size, size),
-                                 fill=0, all_touched=True, dtype="uint8").astype(bool) & occupancy
-                for month in district_months:
-                    year, number = (int(value) for value in month.split("-"))
-                    year_mask = groundwater_months.setdefault(year, np.zeros(occupancy.shape, dtype=np.uint16))
-                    year_mask[mask] |= 1 << (number - 1)
-            gw_counts = np.zeros(occupancy.shape, dtype=np.uint16)
-            months = 0
-            for year_mask in groundwater_months.values():
-                gw_counts += year_mask != 0
-                months += int(bit_counts[year_mask].sum())
-            if not occupancy.any():
-                continue
-            covered_cells = int(occupancy.sum())
-            total_cells = factor * factor
-            months += sum(count for cell in cell_entries for _, count in cell["entries"])
-            groundwater_years = sorted(year for year, mask in groundwater_months.items() if mask.any())
-            years = sorted({year for cell in cell_entries for year, _ in cell["entries"]} | set(groundwater_years))
-            per_product = {
-                product: sorted({year for cell in cell_entries for year in cell["per_product"].get(product, [])})
-                for product in products
-            }
-            average = (sum(cell["avg_years"] for cell in cell_entries) + float(gw_counts.sum()) / 4) / covered_cells
-            year_count = round(average) if aggregated else round(average, 1)
-            cell_id = f"aggregate_{factor}km_{ix}_{iy}" if aggregated else f"{S.grid.version}_{ix}_{iy}"
-            rows, cols = np.nonzero(occupancy)
-            cell_positions = [(ix * factor + int(col), (iy + 1) * factor - 1 - int(row)) for row, col in zip(rows, cols)]
-            polygon = geometry_box(x0, y0, x0 + width, y0 + width)
-            polygon = transform_geometry(polygon, lambda coords: np.column_stack(inverse.transform(coords[:, 0], coords[:, 1])))
-            corners = np.asarray([(ox + (cx + dx) * size, oy + (cy + dy) * size)
-                                  for cx, cy in cell_positions for dx, dy in ((0, 0), (0, 1), (1, 0), (1, 1))])
-            lons, lats = inverse.transform(corners[:, 0], corners[:, 1])
-            cached_bounds = [float(np.min(lons)), float(np.min(lats)), float(np.max(lons)), float(np.max(lats))]
-            features.append({"type": "Feature", "geometry": mapping(polygon), "properties": {
-                "cell_id": cell_id, "year_count": year_count, "years": years,
-                "vegetation_years": per_product["vegetation"],
-                "water_years": per_product["water"],
-                "lulc_years": per_product["area_profile"],
-                "groundwater_years": groundwater_years,
-                "months": months, "aggregated": aggregated,
-                "covered_cells": covered_cells, "total_cells": total_cells,
-                "coverage_pct": round(covered_cells / total_cells * 100, 2),
-                "cached_bounds": cached_bounds,
-            }})
-        years = sorted({year for feature in features for year in feature["properties"]["years"]})
-        message = (f"Showing the share of cached cells at this zoom level." if aggregated else
-                   None if features else "No cached data in this map view yet.")
-        return {"type": "FeatureCollection", "features": features, "years": years, "message": message,
-                "aggregated": aggregated, "resolution_km": factor if aggregated else 1}
+        # Returned as is: FastAPI's own conversion would walk through every coordinate again.
+        return JSONResponse(coverage_index.features(west, south, east, north))
 
     @app.get("/api/datasets")
     def datasets():
@@ -937,30 +816,95 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
         """Annual crop-intensity rasters sit next to the vegetation analysis, one folder per land-cover run."""
         return S.analyses_dir / vegetation_id / "crop_intensity" / area_id
 
+    def crop_inputs(analyses: dict, results: dict) -> tuple[int, dict[int, str]] | None:
+        """(Crops class code, {land-cover year: cache key}) when the batch has usable vegetation and land cover."""
+        veg_row, area_row = analyses.get("vegetation") or {}, analyses.get("area_profile") or {}
+        area_result = results.get("area_profile")
+        if (not svc or veg_row.get("status") != "completed" or area_row.get("status") != "completed"
+                or not results.get("vegetation") or not area_result):
+            return None
+        from .area_profile import SOURCE_COLLECTION, year_product_hash
+        from .crop_intensity import crops_class_code
+        if area_result.get("source", {}).get("collection") != SOURCE_COLLECTION:
+            return None
+        cache_keys = {year: area_result.get("cache_keys", {}).get(str(year))
+                      for year in sorted(int(y) for y in area_result.get("years", []))}
+        if not cache_keys or any(key != year_product_hash(S, year) for year, key in cache_keys.items()):
+            return None
+        return crops_class_code(area_result.get("classes") or None), cache_keys
+
+    def crop_land_cover(geometry: dict, ctx, cache_keys: dict[int, str]) -> dict[int, np.ndarray] | None:
+        """Land-cover class arrays per year from the cell cache, or None when a year is not fully cached."""
+        from .area_profile import _assemble_year, year_cache_state
+        from .lulc_source import LULCProvider
+        cells = svc.water_store.request_cells(geometry)
+        land_cover = {}
+        for year, cache_key in cache_keys.items():
+            if year_cache_state(S, db, grid, cells, year, cache_key) != "available":
+                log.warning("Land cover for %s is not fully cached; crop results skipped", year)
+                return None
+            land_cover[year] = _assemble_year(S, grid, db, LULCProvider(settings=S), cache_key, year, cells, ctx, [])
+        return land_cover
+
+    def crop_green_for_batch(batch, analyses: dict, results: dict) -> list[dict] | None:
+        """Monthly green cover on cropland for the report's water cycle (cached on disk), or None.
+
+        Never raises: the report must still build without it.
+        """
+        try:
+            inputs = crop_inputs(analyses, results)
+            if inputs is None:
+                return None
+            from .analysis import month_arrays
+            from .crop_intensity import CROP_GREEN_VERSION, monthly_crop_green
+            crops_code, cache_keys = inputs
+            veg_row, area_row = analyses["vegetation"], analyses["area_profile"]
+            path = crop_intensity_dir(veg_row["id"], area_row["id"]) / "crop_green_monthly.json"
+            key = hash_json({"version": CROP_GREEN_VERSION, "vegetation": veg_row["id"], "area": area_row["id"],
+                             "lulc": cache_keys, "crops": crops_code,
+                             "finished": [veg_row.get("finished"), area_row.get("finished")]})
+            if path.is_file():
+                try:
+                    cached = json.loads(path.read_text(encoding="utf-8"))
+                    if cached.get("key") == key:
+                        return cached["monthly"]
+                except (OSError, json.JSONDecodeError):
+                    pass
+            geometry = json.loads(veg_row["geometry"])
+            ctx = prepare(S, grid, geometry)
+            land_cover = crop_land_cover(geometry, ctx, cache_keys)
+            if land_cover is None:
+                return None
+            th = analysis_thresholds(S, veg_row["id"])
+            monthly = monthly_crop_green(results["vegetation"].get("monthly") or [],
+                                         lambda label: month_arrays(store, th, label, ctx)[0],
+                                         land_cover, crops_code, ctx.mask, ctx.row_area)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_suffix(".partial")
+            temporary.write_text(json.dumps({"key": key, "monthly": monthly}), encoding="utf-8")
+            os.replace(temporary, path)
+            return monthly
+        except Exception as exc:
+            log.warning("Crop green cover skipped for report batch %s: %s", batch.get("id"), exc)
+            return None
+
     def crop_intensity_for_batch(batch, analyses: dict, results: dict) -> dict | None:
         """Crop intensity for report section 5.2 (cached on disk), or None when vegetation or land cover is missing.
 
         Never raises: the report must still build without it.
         """
-        veg_row, area_row = analyses.get("vegetation") or {}, analyses.get("area_profile") or {}
-        veg_result, area_result = results.get("vegetation"), results.get("area_profile")
-        if (not svc or veg_row.get("status") != "completed" or area_row.get("status") != "completed"
-                or not veg_result or not area_result):
-            return None
         try:
+            inputs = crop_inputs(analyses, results)
+            if inputs is None:
+                return None
+            crops_code, cache_keys = inputs
+            veg_row, area_row = analyses["vegetation"], analyses["area_profile"]
+            veg_result, area_result = results["vegetation"], results["area_profile"]
             from .analysis import (annual_categories_from_store, load_annual_categories, save_annual_categories,
                                    write_tif)
-            from .area_profile import SOURCE_COLLECTION, _assemble_year, year_cache_state, year_product_hash
-            from .crop_intensity import (CROP_INTENSITY_VERSION, NOT_CROPLAND, compute_crop_intensity,
-                                         crops_class_code)
-            from .lulc_source import LULCProvider
-            if area_result.get("source", {}).get("collection") != SOURCE_COLLECTION:
-                return None
-            crops_code = crops_class_code(area_result.get("classes") or None)
-            lulc_years = sorted(int(y) for y in area_result.get("years", []))
+            from .crop_intensity import CROP_INTENSITY_VERSION, NOT_CROPLAND, compute_crop_intensity
             veg_years = sorted(int(row["year"]) for row in veg_result.get("annual", []) if row.get("year") is not None)
-            cache_keys = {year: area_result.get("cache_keys", {}).get(str(year)) for year in lulc_years}
-            if not lulc_years or not veg_years or any(key != year_product_hash(S, year) for year, key in cache_keys.items()):
+            if not veg_years:
                 return None
             out = crop_intensity_dir(veg_row["id"], area_row["id"])
             summary_path = out / "crop_intensity.json"
@@ -978,13 +922,9 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
 
             geometry = json.loads(veg_row["geometry"])
             ctx = prepare(S, grid, geometry)
-            cells = svc.water_store.request_cells(geometry)
-            land_cover = {}
-            for year in lulc_years:
-                if year_cache_state(S, db, grid, cells, year, cache_keys[year]) != "available":
-                    log.warning("Land cover for %s is not fully cached; crop intensity skipped", year)
-                    return None
-                land_cover[year] = _assemble_year(S, grid, db, LULCProvider(settings=S), cache_keys[year], year, cells, ctx, [])
+            land_cover = crop_land_cover(geometry, ctx, cache_keys)
+            if land_cover is None:
+                return None
             statuses = {month["month"]: month["status"] for month in veg_result.get("monthly", [])}
             th = analysis_thresholds(S, veg_row["id"])
             # the vegetation analysis saves each year's season-count map; older analyses rebuild it once from
@@ -1255,13 +1195,15 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
         landscape_water = landscape_water_for_batch(batch, geometry, analyses, results, runoff_result)
         step(5, "Estimating crop intensity")
         crop_intensity = crop_intensity_for_batch(batch, analyses, results)
+        crop_green = crop_green_for_batch(batch, analyses, results)
 
         step(6, "Composing report chapters")
         report = build_report(batch=report_batch, analyses=analyses, results=results,
                               geometry=geometry, climate=climate, groundwater=groundwater_result,
                               runoff=runoff_result,
                               climate_error=climate_error, groundwater_error=groundwater_error,
-                              landscape_water=landscape_water, crop_intensity=crop_intensity)
+                              landscape_water=landscape_water, crop_intensity=crop_intensity,
+                              crop_green_monthly=crop_green)
         report["cache"] = {"key": cache_key, "hit": False}
         with report_cache_lock:
             report_cache[cache_key] = (monotonic_now, report)
@@ -1466,6 +1408,15 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
             run_logger.record_groundwater_refresh(body.run_id, timings[0], result=result)
         return response
 
+    def log_cancelled(batch):
+        """Close a cancelled batch's run log. The jobs are already cancelled, so a lost log must not fail the request."""
+        if not batch or not batch["run_id"]:
+            return
+        try:
+            run_logger.finish_run(batch["run_id"], "Cancelled", "Cancelled by the user.")
+        except (OSError, ValueError) as exc:
+            log.warning("Could not close the run log of cancelled batch %s: %s", batch["id"], exc)
+
     @app.post("/api/analysis-batches/{batch_id}/cancel")
     def cancel_analysis_batch(batch_id: str):
         batch = db.analysis_batch(batch_id)
@@ -1474,8 +1425,8 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
         if batch["run_id"]:
             db.cancel_groundwater(batch["run_id"])
         outcome = db.cancel_job(batch_id)
-        if outcome == "cancelled" and batch["run_id"]:
-            run_logger.finish_run(batch["run_id"], "Cancelled", "Cancelled by the user.")
+        if outcome == "cancelled":
+            log_cancelled(batch)
         return {"status": outcome}
 
     @app.post("/api/groundwater/query")
@@ -1561,13 +1512,9 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
     def cancel_all_jobs():
         """Cancel queued work and request cancellation for running jobs."""
         counts = db.cancel_all_jobs()
-        cancelled_batches = db.q(
-            "SELECT b.run_id FROM analysis_batches b "
-            "JOIN processing_jobs j ON j.id=b.id "
-            "WHERE j.status='cancelled' AND b.run_id IS NOT NULL"
-        )
-        for batch in cancelled_batches:
-            run_logger.finish_run(batch["run_id"], "Cancelled", "Cancelled by the user.")
+        # Only the batches stopped just now; the worker closes the logs of running ones.
+        for batch_id in counts.pop("cancelled_batches"):
+            log_cancelled(db.analysis_batch(batch_id))
         return counts
 
     def public(r):
@@ -1650,6 +1597,38 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
             )
         except (AreaProfileError, LULCSourceError, AnalysisError, OSError, ValueError) as exc:
             log.exception("Could not render area profile %s for %s", aid, year)
+            err(500, "preview_failed", str(exc))
+        return Response(png, media_type="image/png", headers={
+            "X-Bounds": json.dumps(bounds),
+            "X-Legend": json.dumps(legend),
+            "Cache-Control": "private, max-age=120",
+        })
+
+    @app.get("/api/area-profiles/{aid}/crop-outline")
+    def area_profile_crop_outline(aid: str, year: int = Query(ge=2000, le=2100)):
+        """Crop-area outline for a vegetation year; years after the last land-cover map use the latest one."""
+        row = analysis_or_404(aid)
+        if row.get("product") != "area_profile":
+            err(404, "not_found", "No such site profile")
+        result_path = S.analyses_dir / aid / "result.json"
+        if row["status"] != "completed" or not result_path.exists():
+            err(409, "not_ready", "The site profile results are not ready")
+        result = json.loads(result_path.read_text())
+        from .area_profile import SOURCE_COLLECTION, AreaProfileError, render_crop_outline
+        if result.get("source", {}).get("collection") != SOURCE_COLLECTION:
+            err(409, "source_changed", "This Site Profile uses an older land-cover source. Run the analysis again.")
+        from .crop_intensity import mask_year_for
+        mask_year = mask_year_for(year, result.get("years", []))
+        if mask_year is None:
+            err(404, "year_not_found", f"No land-cover map is available for {year} or earlier in this site profile.")
+        from .lulc_source import LULCProvider, LULCSourceError
+        try:
+            png, bounds, legend = render_crop_outline(
+                S, grid, db, svc.water_store, LULCProvider(settings=S), row, mask_year,
+                result.get("cache_keys", {}).get(str(mask_year))
+            )
+        except (AreaProfileError, LULCSourceError, AnalysisError, OSError, ValueError) as exc:
+            log.exception("Could not render the crop outline of %s for %s", aid, mask_year)
             err(500, "preview_failed", str(exc))
         return Response(png, media_type="image/png", headers={
             "X-Bounds": json.dumps(bounds),
