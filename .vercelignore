@@ -1,0 +1,9 @@
+# Vercel hosts only the frontend (see docs/deployment-plan.md). Keep the Python backend out of the
+# upload so Vercel never detects this repo as a FastAPI project.
+/backend
+/data
+/run_logs
+/scripts
+/requirements.txt
+/*.bat
+.venv
