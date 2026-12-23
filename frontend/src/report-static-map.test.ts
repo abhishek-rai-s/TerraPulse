@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { renderReportMap } from "./lib/report-static-map";
+import { renderLocator, renderReportMap } from "./lib/report-static-map";
 import { pickScaleBar } from "./components/MapFurniture";
 import type { CatchmentFeature, RunoffNetwork } from "./components/MapView";
 
@@ -373,5 +373,24 @@ describe("scale bar", () => {
     expect(pickScaleBar(0, 120)).toBeNull();
     expect(pickScaleBar(Number.NaN, 120)).toBeNull();
     expect(pickScaleBar(2200, 0)).toBeNull();
+  });
+});
+
+describe("locator maps", () => {
+  const pathData = (url: string) => decodeURIComponent(url.split(",").slice(1).join(","));
+  const square = (x0: number, y0: number, size: number) => [[x0, y0], [x0 + size, y0], [x0 + size, y0 + size], [x0, y0 + size], [x0, y0]];
+
+  it("leaves out sliver rings and sub-pixel steps but keeps the shape and highlighted units", () => {
+    // A 1-degree district whose bottom edge has 2000 points ~0.1 px apart, 50 sliver holes, and a tiny highlighted unit.
+    const edge = Array.from({ length: 2000 }, (_, i) => [77 + i / 2000, 23]);
+    const outer = [...edge, [78, 23], [78, 24], [77, 24], [77, 23]];
+    const slivers = Array.from({ length: 50 }, (_, i) => square(77.2 + i * 0.01, 23.5, 0.00001));
+    const district = { type: "Feature", properties: {}, geometry: { type: "Polygon", coordinates: [outer, ...slivers] } };
+    const tiny = { type: "Feature", properties: { selected: true }, geometry: { type: "Polygon", coordinates: [square(77.5, 23.5, 0.00001)] } };
+    const svg = pathData(renderLocator([district, tiny] as any));
+    const commands = (svg.match(/[ML]/g) ?? []).length;
+    expect(commands).toBeLessThan(1000);                       // fill + outline: 2 x (2004 + 50 * 5) + 2 x 5 = 4518 unsimplified
+    expect(svg).toContain("#397962");                          // the highlighted unit is still drawn
+    expect((svg.match(/M/g) ?? []).length).toBe(4);           // fill + outline of the district and of the highlighted unit; no slivers
   });
 });

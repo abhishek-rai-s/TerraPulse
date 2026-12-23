@@ -104,7 +104,8 @@ export default function AdministrativeBoundaryTiles({
     let latestMove: L.LeafletMouseEvent | null = null;
     let hovered: { sourceLayer: string; id: string | number } | null = null;
     let selected: { sourceLayer: string; id: string | number } | null = null;
-    let popup: maplibregl.Popup | null = null;
+    // A Leaflet popup, not a MapLibre one: a MapLibre popup stays inside this layer's pane, under the AOI and other layers.
+    let popup: L.Popup | null = null;
     // Newer archives keep village parent names in one small file; load it once per archive version.
     let parents: ParentLookup | null = null;
     const parentsReady: Promise<void> = manifest.parent_names_url
@@ -162,22 +163,22 @@ export default function AdministrativeBoundaryTiles({
       setState(selected, "selected", false);
       selected = key;
       setState(selected, "selected", true);
-      const nextPopup = new maplibregl.Popup({ closeButton: false, closeOnClick: true, maxWidth: "320px" })
-        .setLngLat([event.latlng.lng, event.latlng.lat])
-        .setDOMContent(popupContent(key.sourceLayer, withParentNames(feature.properties ?? {}, parents)))
-        .addTo(map);
+      const nextPopup = L.popup({ closeButton: false, maxWidth: 320, className: "admin-boundary-leaflet-popup" })
+        .setLatLng(event.latlng)
+        .setContent(popupContent(key.sourceLayer, withParentNames(feature.properties ?? {}, parents)));
       if (!parents && manifest.parent_names_url && feature.properties && "parent_tp_id" in feature.properties) {
         const properties = feature.properties;
         void parentsReady.then(() => {
-          if (active && popup === nextPopup && parents) nextPopup.setDOMContent(popupContent(key.sourceLayer, withParentNames(properties, parents)));
+          if (active && popup === nextPopup && parents) nextPopup.setContent(popupContent(key.sourceLayer, withParentNames(properties, parents)));
         });
       }
-      nextPopup.on("close", () => {
+      nextPopup.on("remove", () => {
         setState(key, "selected", false);
         if (sameFeature(selected, key)) selected = null;
         if (popup === nextPopup) popup = null;
       });
       popup = nextPopup;
+      nextPopup.openOn(leafletMap);
     };
     const clearHover = () => {
       setState(hovered, "hover", false);

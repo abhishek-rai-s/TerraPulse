@@ -885,7 +885,8 @@
 
 .map-search {
   position: relative;
-  z-index: 600;
+  /* Above map popups and tooltips (.map-floating-layer, 1100) so its results list is never covered. */
+  z-index: 1150;
   width: 100%;
   min-width: 0;
 }
@@ -1922,23 +1923,14 @@
   }
 }
 
-.maplibregl-popup-content {
-  background: #ffffff;
-  opacity: 1;
-  padding: 8px 12px;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
-}
-
-.maplibregl-popup-tip {
-  border-top-color: #ffffff;
-  border-bottom-color: #ffffff;
-}
-
+.admin-boundary-leaflet-popup .leaflet-popup-content-wrapper { border-radius: 4px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35); }
+.admin-boundary-leaflet-popup .leaflet-popup-content { margin: 8px 12px; }
 .admin-boundary-popup { font-size: 13px; line-height: 1.4; color: #1f2a24; }
 
-/* Keep the name popup above the GL canvas, which Leaflet raises as an image layer. */
-.leaflet-gl-layer .maplibregl-popup { z-index: 1000; }
 .leaflet-gl-layer canvas { z-index: 1; }
+/* Popups and tooltips, lifted out of the map pane by MapView, sit above every map layer and map control
+   (Leaflet controls are 1000, floating map buttons 500) but below app menus and dialogs (1200+). */
+.map-floating-layer { position: absolute; left: 0; top: 0; z-index: 1100; }
 .leaflet-tooltip-pane { z-index: 1400; }
 .leaflet-popup-pane { z-index: 1401; }
 .catchment-tooltip table { border-collapse: collapse; font-size: 11px; }

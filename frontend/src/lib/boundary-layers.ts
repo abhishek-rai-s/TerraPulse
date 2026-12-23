@@ -1,4 +1,4 @@
-import { BOUNDARY_HIGHLIGHT, BOUNDARY_LEVELS, BOUNDARY_STYLES, DASH_ARRAYS, WIDTH_ZOOM_STOPS } from "../boundaryStyles";
+import { BOUNDARY_HIGHLIGHT, BOUNDARY_LEVELS, BOUNDARY_OUTLINE, BOUNDARY_STYLES, DASH_ARRAYS, WIDTH_ZOOM_STOPS } from "../boundaryStyles";
 
 export interface BoundaryTileLayer {
   id: string;
@@ -20,12 +20,13 @@ export const BOUNDARY_SOURCE_ID = "administrative-boundaries";
 // Draw finer boundaries first so coarser outlines stay on top.
 export const BOUNDARY_RENDER_ORDER = [...BOUNDARY_LEVELS].reverse();
 
-function zoomWidth(width: number): any {
+/** Line width by zoom, thicker when hovered or selected; `extra` widens it (for the outline) by the same zoom scale. */
+function zoomWidth(width: number, extra = 0): any {
   const at = (scale: number) => [
     "case",
-    ["boolean", ["feature-state", "selected"], false], width * scale * 1.8,
-    ["boolean", ["feature-state", "hover"], false], width * scale * 1.4,
-    width * scale,
+    ["boolean", ["feature-state", "selected"], false], (width * 1.8 + extra) * scale,
+    ["boolean", ["feature-state", "hover"], false], (width * 1.4 + extra) * scale,
+    (width + extra) * scale,
   ];
   if (WIDTH_ZOOM_STOPS.length < 2) return at(WIDTH_ZOOM_STOPS[0]?.[1] ?? 1);
   return ["interpolate", ["linear"], ["zoom"], ...WIDTH_ZOOM_STOPS.flatMap(([zoom, scale]) => [zoom, at(scale)])];
@@ -63,6 +64,20 @@ export function boundaryLayers(manifest: BoundaryTileManifest) {
       ] as any,
     },
   }));
+  // Solid light outlines go under all boundary lines, so a coarse outline never hides a finer line.
+  const outlines = BOUNDARY_OUTLINE.opacity > 0 ? ordered.map(layer => ({
+    id: `admin-outline-${layer.id}`,
+    type: "line" as const,
+    source: BOUNDARY_SOURCE_ID,
+    "source-layer": layer.id,
+    ...zoomRange(layer, archiveMaxZoom),
+    layout: { "line-cap": "round" as const, "line-join": "round" as const },
+    paint: {
+      "line-color": BOUNDARY_OUTLINE.color,
+      "line-opacity": BOUNDARY_OUTLINE.opacity,
+      "line-width": zoomWidth(BOUNDARY_STYLES[layer.id].width, BOUNDARY_OUTLINE.width),
+    },
+  })) : [];
   const lines = ordered.map(layer => {
     const style = BOUNDARY_STYLES[layer.id];
     return {
@@ -85,5 +100,5 @@ export function boundaryLayers(manifest: BoundaryTileManifest) {
       },
     };
   });
-  return [...fills, ...lines];
+  return [...fills, ...outlines, ...lines];
 }

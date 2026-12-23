@@ -167,6 +167,81 @@ def _uncovered_ranges(db, state, district, agency, start, end):
     return missing
 
 
+# QC rules judged per reading. Their audit keeps one row per station, rule and day: affected_count is how many
+# readings that day the rule hit, value the first and last_value the last of them (telemetry stations report many
+# readings a day). Rules that describe a span (REPEATED_VALUE_RUN, WELL_DEPTH_1) keep one row per event.
+PER_READING_QC_RULES = ("DATATYPE_SIGN_MISMATCH", "THREE_SIGMA", "JUMP_REVERSAL")
+_QC_AUDIT_KEY_INDEX = "groundwater_qc_audit_event"
+_QC_AUDIT_COLUMNS = "station_id,event_start,event_end,rule,category,affected_count,value,last_value,action,reason,created_at"
+
+
+def _compact_qc_audit(db) -> bool:
+    """One-time upgrade: merge per-reading audit rows into one row per station, rule and day, drop exact repeats
+    of span events, and add the unique key later writes replace on. Returns True if any rows were merged."""
+    if "last_value" not in {row[1] for row in db.execute("PRAGMA table_info(groundwater_qc_audit)")}:
+        db.execute("ALTER TABLE groundwater_qc_audit ADD COLUMN last_value REAL")
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (_QC_AUDIT_KEY_INDEX,)).fetchone():
+        return False
+    per_reading = ",".join(f"'{rule}'" for rule in PER_READING_QC_RULES)
+    db.execute("DROP TABLE IF EXISTS temp.qc_audit_groups")
+    db.execute(f"""CREATE TEMP TABLE qc_audit_groups AS
+        SELECT MIN(id) AS first_id, MAX(id) AS last_id, MAX(created_at) AS created_at,
+               CASE WHEN rule IN ({per_reading}) THEN SUM(affected_count) ELSE MAX(affected_count) END AS affected
+        FROM groundwater_qc_audit GROUP BY station_id, rule, event_start, event_end""")
+    before = db.execute("SELECT COUNT(*) FROM groundwater_qc_audit").fetchone()[0]
+    after = db.execute("SELECT COUNT(*) FROM temp.qc_audit_groups").fetchone()[0]
+    if after < before:
+        db.execute("DROP TABLE IF EXISTS temp.qc_audit_compact")
+        # Keep the first row's id, so AUTOINCREMENT still hands later rows higher ids.
+        db.execute(f"""CREATE TEMP TABLE qc_audit_compact AS
+            SELECT f.id AS id, f.station_id, f.event_start, f.event_end, f.rule, f.category,
+                   g.affected AS affected_count, f.value AS value,
+                   CASE WHEN f.rule IN ({per_reading}) THEN l.value END AS last_value,
+                   f.action, f.reason, g.created_at
+            FROM temp.qc_audit_groups g
+            JOIN groundwater_qc_audit f ON f.id = g.first_id
+            JOIN groundwater_qc_audit l ON l.id = g.last_id""")
+        db.execute("DELETE FROM groundwater_qc_audit")
+        db.execute(f"INSERT INTO groundwater_qc_audit(id,{_QC_AUDIT_COLUMNS}) SELECT id,{_QC_AUDIT_COLUMNS} FROM temp.qc_audit_compact")
+        db.execute("DROP TABLE temp.qc_audit_compact")
+        log.info("Compacted the groundwater QC audit from %d to %d rows", before, after)
+    db.execute("DROP TABLE temp.qc_audit_groups")
+    db.execute(f"CREATE UNIQUE INDEX {_QC_AUDIT_KEY_INDEX} ON groundwater_qc_audit(station_id, rule, event_start, event_end)")
+    return after < before
+
+
+def _write_qc_audit(db, station_id, rule, category, event_start, event_end, affected_count, value, last_value,
+                    action, reason):
+    """Record a QC event. A repeat of the same station, rule and dates replaces the old row (and takes a new id,
+    so reports keyed on the latest audit id notice the change)."""
+    db.execute(f"INSERT OR REPLACE INTO groundwater_qc_audit({_QC_AUDIT_COLUMNS}) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+               (station_id, event_start, event_end, rule, category, affected_count, value, last_value, action, reason,
+                dt.datetime.now(dt.timezone.utc).isoformat()))
+
+
+class _DailyQcAudit:
+    """Collects per-reading QC hits during one refresh batch and writes one row per station, rule and day."""
+
+    def __init__(self):
+        self.days = {}
+
+    def add(self, station_id, rule, category, day, value, action, reason):
+        key = (station_id, rule, str(day))
+        entry = self.days.get(key)
+        if entry is None:
+            self.days[key] = {"category": category, "count": 1, "first": value, "last": value,
+                              "action": action, "reason": reason}
+        else:
+            entry["count"] += 1
+            entry["last"] = value
+
+    def write(self, db):
+        for (station_id, rule, day), entry in self.days.items():
+            _write_qc_audit(db, station_id, rule, entry["category"], day, day, entry["count"], entry["first"],
+                            entry["last"], entry["action"], entry["reason"])
+        self.days.clear()
+
+
 class GroundwaterService:
     def __init__(self, db_path, boundary_path, mapping_path, data_dir, grid, dem=None):
         from .dem_cache import DemSettings, make_terrain_store
@@ -211,12 +286,20 @@ class GroundwaterService:
             for name, kind in (("station_status", "TEXT NOT NULL DEFAULT 'active'"), ("exclusion_reason", "TEXT")):
                 if name not in station_columns:
                     db.execute(f"ALTER TABLE groundwater_stations ADD COLUMN {name} {kind}")
+            compacted = _compact_qc_audit(db)
             version = db.execute("SELECT value FROM groundwater_metadata WHERE key='processing_version'").fetchone()
             if version is None and all(db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is None for table in (
                 "groundwater_stations", "groundwater_monthly", "groundwater_coverage",
                 "groundwater_qc_profiles", "groundwater_qc_audit",
             )):
                 db.execute("INSERT INTO groundwater_metadata VALUES('processing_version', ?)", (GROUNDWATER_PROCESSING_VERSION,))
+        if compacted:
+            # Give the space freed by the compaction back to the disk; skipped if another process holds the database.
+            try:
+                with closing(sqlite3.connect(self.db_path, timeout=5)) as db:
+                    db.execute("VACUUM")
+            except sqlite3.Error as exc:
+                log.warning("Groundwater QC audit compacted; VACUUM skipped (%s). Space is reused by later writes.", exc)
 
     def connect(self):
         db = sqlite3.connect(self.db_path, timeout=30)
@@ -413,6 +496,7 @@ class GroundwaterService:
                         db.execute("SAVEPOINT groundwater_refresh")
                         savepoint_open = True
                         station_readings = defaultdict(list)
+                        daily_audit = _DailyQcAudit()
                         for row in batch:
                             code = str(row.get("datatypeCode", "")).strip().upper()
                             if code not in ("HGZ", "GGZ"):
@@ -450,8 +534,8 @@ class GroundwaterService:
                             valid_sign = (code == "GGZ" and signed < 0) or (code == "HGZ" and signed > 0)
                             if not math.isfinite(signed) or not valid_sign or signed == -999:
                                 if math.isfinite(signed) and signed != -999 and not valid_sign:
-                                    db.execute("INSERT INTO groundwater_qc_audit(station_id,event_start,event_end,rule,category,affected_count,value,action,reason,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                                      (station_id,str(date),str(date),"DATATYPE_SIGN_MISMATCH","sign_convention_mismatch",1,signed,"excluded","GGZ must be negative before conversion; HGZ must be positive.",dt.datetime.now(dt.timezone.utc).isoformat()))
+                                    daily_audit.add(station_id, "DATATYPE_SIGN_MISMATCH", "sign_convention_mismatch", date, signed,
+                                                    "excluded", "GGZ must be negative before conversion; HGZ must be positive.")
                                 continue
                             value = -signed if code == "GGZ" else signed
                             station_readings[station_id].append((date, value, code, well_depth))
@@ -471,8 +555,8 @@ class GroundwaterService:
                                 invalid[station_id].update(range(len(readings)))
                                 db.execute("UPDATE groundwater_stations SET station_status='excluded',exclusion_reason='wellDepth=1 project rule' WHERE station_id=?", (station_id,))
                                 db.execute("UPDATE groundwater_monthly SET groundwater_elevation_m=NULL WHERE station_id=?", (station_id,))
-                                db.execute("INSERT INTO groundwater_qc_audit(station_id,event_start,event_end,rule,category,affected_count,action,reason,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                                           (station_id,str(readings[0][0]),str(readings[-1][0]),"WELL_DEPTH_1","station_exclusion",len(readings),"excluded","Project-specific wellDepth=1 rule",dt.datetime.now(dt.timezone.utc).isoformat()))
+                                _write_qc_audit(db, station_id, "WELL_DEPTH_1", "station_exclusion", str(readings[0][0]),
+                                                str(readings[-1][0]), len(readings), None, None, "excluded", "Project-specific wellDepth=1 rule")
                                 continue
                             db.execute("UPDATE groundwater_stations SET station_status='active',exclusion_reason=NULL WHERE station_id=?", (station_id,))
                             profile = db.execute(
@@ -495,15 +579,16 @@ class GroundwaterService:
                                 for index, value in enumerate(values):
                                     if value < lower or value > upper:
                                         invalid[station_id].add(index)
-                                        db.execute("INSERT INTO groundwater_qc_audit(station_id,event_start,event_end,rule,category,affected_count,value,action,reason,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                                                   (station_id,str(readings[index][0]),str(readings[index][0]),"THREE_SIGMA","statistical_outlier",1,float(value),"excluded","Outside station-specific historical mean ± 3 standard deviations",dt.datetime.now(dt.timezone.utc).isoformat()))
+                                        daily_audit.add(station_id, "THREE_SIGMA", "statistical_outlier", readings[index][0], float(value),
+                                                        "excluded", "Outside station-specific historical mean ± 3 standard deviations")
                             run_value, run_start = None, 0
                             for index, value in enumerate(values):
                                 run_start = run_start if run_value is not None and math.isclose(float(value), run_value, abs_tol=1e-9) else index
                                 if run_value is not None and math.isclose(float(value), run_value, abs_tol=1e-9):
                                     if index-run_start+1 == 8:
-                                        db.execute("INSERT INTO groundwater_qc_audit(station_id,event_start,event_end,rule,category,affected_count,value,action,reason,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                                                   (station_id,str(readings[run_start][0]),str(readings[index][0]),"REPEATED_VALUE_RUN","plateau_review",8,float(value),"flagged","Repeated readings are flagged for review and retained",dt.datetime.now(dt.timezone.utc).isoformat()))
+                                        _write_qc_audit(db, station_id, "REPEATED_VALUE_RUN", "plateau_review", str(readings[run_start][0]),
+                                                        str(readings[index][0]), 8, float(value), None, "flagged",
+                                                        "Repeated readings are flagged for review and retained")
                                 else:
                                     run_value = float(value)
                             scale = max(float(std) if profile is not None else float(np.std(values)),1e-9)
@@ -511,8 +596,8 @@ class GroundwaterService:
                                 before,current,after=values[index-1:index+2]
                                 if abs(current-before)>3*scale and abs(after-current)>3*scale and abs(after-before)<=scale:
                                     invalid[station_id].add(index)
-                                    db.execute("INSERT INTO groundwater_qc_audit(station_id,event_start,event_end,rule,category,affected_count,value,action,reason,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                                               (station_id,str(readings[index][0]),str(readings[index][0]),"JUMP_REVERSAL","sudden_jump_reversal",1,float(current),"excluded","Isolated spike followed by immediate reversal",dt.datetime.now(dt.timezone.utc).isoformat()))
+                                    daily_audit.add(station_id, "JUMP_REVERSAL", "sudden_jump_reversal", readings[index][0], float(current),
+                                                    "excluded", "Isolated spike followed by immediate reversal")
                         filtered = defaultdict(list)
                         for station_id, readings in station_readings.items():
                             for index, (date, value, code, _) in enumerate(readings):
@@ -537,6 +622,7 @@ class GroundwaterService:
                               groundwater_elevation_m=excluded.groundwater_elevation_m,
                               valid_observation_count=excluded.valid_observation_count,qc_status=excluded.qc_status,confidence=excluded.confidence,datatype_code=excluded.datatype_code""",
                               (station_id, month, mean, GEM15_VERTICAL_DATUM, "EGM96", mean, station_id, len(values), "qc_approved", confidence, codes))
+                        daily_audit.write(db)
                         for window_start, window_end in missing:
                             db.execute("INSERT OR REPLACE INTO groundwater_coverage VALUES(?,?,?,?,?,?,?)",
                                        (state,district,agency,window_start,window_end,"complete",dt.datetime.now(dt.timezone.utc).isoformat()))

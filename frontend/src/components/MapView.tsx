@@ -90,6 +90,48 @@ function SearchMarker({ location }: { location: SearchLocation }) {
   </CircleMarker>;
 }
 
+/** Panes holding popups and tooltips, lifted out of the map pane. */
+const FLOATING_PANES = ["tooltipPane", "popupPane", "terrainCatchmentTooltip"];
+
+/**
+ * Leaflet keeps popups and tooltips inside the map pane. Its transform makes it a stacking context, so they can never
+ * rise above anything drawn over the map (the compare divider, floating controls, zoom buttons). Move those panes into
+ * a top layer of the map container that follows the map pane's pan offset and zoom animation.
+ */
+function FloatingPaneLayer() {
+  const map = useMap();
+  useLayoutEffect(() => {
+    const mapPane = map.getPane("mapPane")!;
+    const layer = L.DomUtil.create("div", "map-floating-layer", map.getContainer());
+    const sync = () => {
+      layer.style.transform = mapPane.style.transform;
+      layer.style.left = mapPane.style.left;
+      layer.style.top = mapPane.style.top;
+      layer.classList.toggle("leaflet-zoom-anim", mapPane.classList.contains("leaflet-zoom-anim"));
+    };
+    const lift = () => {
+      for (const name of FLOATING_PANES) {
+        const pane = map.getPane(name);
+        if (pane && pane.parentElement !== layer) layer.appendChild(pane);
+      }
+    };
+    sync();
+    lift();
+    const styleObserver = new MutationObserver(sync);
+    styleObserver.observe(mapPane, { attributes: true, attributeFilter: ["style", "class"] });
+    // react-leaflet creates custom panes after mount; lift them as they appear.
+    const paneObserver = new MutationObserver(lift);
+    paneObserver.observe(mapPane, { childList: true });
+    return () => {
+      styleObserver.disconnect();
+      paneObserver.disconnect();
+      for (const pane of Array.from(layer.children)) mapPane.appendChild(pane);
+      layer.remove();
+    };
+  }, [map]);
+  return null;
+}
+
 /** Pointer events -> state-machine events. The map's own drag and double-click zoom are disabled while a tool is armed. */
 function DrawController({ state, dispatch }: { state: DrawState; dispatch: (e: DrawEvent) => void }) {
   const map = useMap(); const st = useRef(state); st.current = state; const armed = state.tool !== "none";
@@ -619,6 +661,7 @@ export default function MapView({ nav, region, basemap, zoomFallback = null, onB
         <Suspense fallback={null}><ContourLabels contours={terrainContours} onError={onContourLabelError} /></Suspense>
       </Pane>}
       <Pane name="terrainCatchmentTooltip" style={{ zIndex: 1300, pointerEvents: "none" }} />
+      <FloatingPaneLayer />
       {runoffVisible && catchment && selectedRunoff && catchment.properties.feature_id === selectedRunoff.properties.id && <Pane name="terrainCatchment" style={{ zIndex: 416 }}>
         <GeoJSON key={`${runoffKey}-${catchment.properties.feature_id}-fill`} data={catchment} interactive={draw.tool === "none"}
           style={{ stroke: false, fillColor: "#f5a43a", fillOpacity: 0.3 }}>

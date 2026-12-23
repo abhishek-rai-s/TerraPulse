@@ -10,6 +10,7 @@ import rasterio
 from shapely.geometry import box, mapping
 from fastapi.testclient import TestClient
 
+from terrapulse.analysis import pack_source_coverage, unpack_source_coverage
 from terrapulse.gee import GEEError, validate_dynamic_world_geotiff
 from terrapulse.grid import build_cell_grid
 from terrapulse.water import (
@@ -267,7 +268,9 @@ def test_water_analysis_uses_shared_cell_cache_and_durable_analysis_job(tmp_path
     assert submitted.status_code == 202, submitted.text
     analysis_id = submitted.json()["id"]
     service.wait(analysis_id)
-    coverage = json.loads((S.analyses_dir / analysis_id / "metadata.json").read_text())["source_coverage"]
+    packed = json.loads((S.analyses_dir / analysis_id / "metadata.json").read_text())["source_coverage"]
+    assert packed["format"] == "image-sets-v1"
+    coverage = unpack_source_coverage(packed)
     cells = {service.grid.cell_id(ix, iy) for ix, iy, _, _ in service.water_store.request_cells(geometry)}
     assert {(item["cell_id"], item["month"]) for item in coverage} == {
         (cell, f"2020-{month:02d}") for cell in cells for month in range(1, 13)}
@@ -348,3 +351,14 @@ def test_water_analysis_uses_shared_cell_cache_and_durable_analysis_job(tmp_path
     service.wait(f"{analysis_id}-x")
     with zipfile.ZipFile(io.BytesIO(client.get(f"/api/analyses/{analysis_id}/download/zip").content)) as bundle:
         assert {root + f"rasters/water_class_2020-{month:02d}.tif" for month in range(1, 13)} <= set(bundle.namelist())
+
+
+def test_source_coverage_packing_round_trips():
+    items = [{"cell_id": f"c{cell}", "month": "2020-01", "status": "valid", "source_image_ids": ["a", "b"],
+              "source_date_start": "2020-01-02", "source_date_end": "2020-01-20", "source_image_count": 2,
+              "processed_at": f"t{cell}"} for cell in range(3)]
+    items.append({**items[0], "cell_id": "c9", "source_image_ids": ["a"], "source_image_count": 1})
+    packed = pack_source_coverage(items)
+    assert len(packed["image_sets"]) == 2 and len(packed["rows"]) == 4
+    assert unpack_source_coverage(packed) == items
+    assert unpack_source_coverage(items) == items          # older per-item lists still read

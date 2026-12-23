@@ -16,10 +16,15 @@ export const BOUNDARY_STYLES: Record<string, BoundaryStyle> = {
   states: { label: "State", color: "#c4805a", width: 2.5, opacity: 0.6, lineType: "solid" },
   districts: { label: "District", color: "#6f9bc4", width: 1.8, opacity: 0.55, lineType: "solid" },
   subdistricts: { label: "Sub-district", color: "#8a5a1c", width: 1.2, opacity: 1, lineType: "dash" },
-  villages: { label: "Village", color: "#6b6b6b", width: 0.8, opacity: 0.85, lineType: "dot" },
+  villages: { label: "Village", color: "#424040", width: 0.8, opacity: 0.85, lineType: "dot" },
 };
 
 export const BOUNDARY_LEVELS = Object.keys(BOUNDARY_STYLES);
+
+// Light outline drawn under every boundary line so it stands out on satellite imagery.
+// `width` is the extra CSS pixels added to the line's width (half on each side), scaled by zoom like the line.
+// Set opacity to 0 to turn the outline off.
+export const BOUNDARY_OUTLINE = { color: "#ffffff", width: 1.5, opacity: 0.5 };
 
 // Colour of the hovered or selected shape.
 export const BOUNDARY_HIGHLIGHT = "#e27616";

@@ -19,7 +19,7 @@ import numpy as np
 
 REPORT_SCHEMA_VERSION = "6"
 REPORT_TEMPLATE_VERSION = "14"
-PDF_TEMPLATE_VERSION = "43"
+PDF_TEMPLATE_VERSION = "44"  # 44: print-sized cover art and logo, simplified locator boundaries
 MODULES = ("area_profile", "terrain", "vegetation", "water", "groundwater", "climate")
 
 EDITORIAL_TOLERANCES = {

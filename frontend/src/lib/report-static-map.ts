@@ -51,19 +51,33 @@ function loadImage(src: string): Promise<HTMLImageElement> {
   });
 }
 
-function pathGeometry(ctx: CanvasRenderingContext2D, geometry: Row | undefined, project: (point: Point) => Point) {
+/** `minStep` (output pixels): leave out rings and lines smaller than this in both directions, and points closer
+ * than this to the last point drawn (each part's last point is kept). Detailed boundaries drawn small otherwise put
+ * hundreds of thousands of invisible points in the PDF: the locator boundaries carry tens of thousands of sliver
+ * rings a few hundredths of a pixel across. */
+function pathGeometry(ctx: CanvasRenderingContext2D, geometry: Row | undefined, project: (point: Point) => Point, minStep = 0) {
   if (!geometry) return;
   if (geometry.type === "FeatureCollection") {
-    geometry.features.forEach((feature: Row) => pathGeometry(ctx, feature, project)); return;
+    geometry.features.forEach((feature: Row) => pathGeometry(ctx, feature, project, minStep)); return;
   }
-  if (geometry.type === "Feature") { pathGeometry(ctx, geometry.geometry, project); return; }
+  if (geometry.type === "Feature") { pathGeometry(ctx, geometry.geometry, project, minStep); return; }
   if (geometry.type === "GeometryCollection") {
-    geometry.geometries.forEach((item: Row) => pathGeometry(ctx, item, project)); return;
+    geometry.geometries.forEach((item: Row) => pathGeometry(ctx, item, project, minStep)); return;
   }
   const line = (points: Point[], close: boolean) => {
-    points.forEach((point, index) => {
-      const [x, y] = project(point);
-      if (index === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    const projected = points.map(project);
+    if (minStep > 0 && projected.length) {
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const [x, y] of projected) {
+        minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+      }
+      if (maxX - minX < minStep && maxY - minY < minStep) return;
+    }
+    let lastX = 0, lastY = 0;
+    projected.forEach(([x, y], index) => {
+      if (index === 0) { ctx.moveTo(x, y); lastX = x; lastY = y; return; }
+      if (minStep > 0 && index < points.length - 1 && Math.hypot(x - lastX, y - lastY) < minStep) return;
+      ctx.lineTo(x, y); lastX = x; lastY = y;
     });
     if (close) ctx.closePath();
   };
@@ -74,15 +88,16 @@ function pathGeometry(ctx: CanvasRenderingContext2D, geometry: Row | undefined, 
   else if (geometry.type === "MultiLineString") c.forEach((part: Point[]) => line(part, false));
 }
 
-function paint(ctx: CanvasRenderingContext2D, geometry: Row, project: (point: Point) => Point, stroke: string, width: number, fill?: string) {
-  ctx.beginPath(); pathGeometry(ctx, geometry, project);
+function paint(ctx: CanvasRenderingContext2D, geometry: Row, project: (point: Point) => Point, stroke: string, width: number, fill?: string, minStep = 0) {
+  ctx.beginPath(); pathGeometry(ctx, geometry, project, minStep);
   if (fill) { ctx.fillStyle = fill; ctx.fill("evenodd"); }
   ctx.strokeStyle = stroke; ctx.lineWidth = width; ctx.stroke();
 }
 
 function paintVillageBoundary(ctx: CanvasRenderingContext2D, feature: Row, project: (point: Point) => Point) {
   ctx.beginPath();
-  pathGeometry(ctx, feature, project);
+  // Half a pixel of the 1280 px map is ~0.07 mm on paper: finer detail cannot be seen but fills the PDF.
+  pathGeometry(ctx, feature, project, 0.5);
   if (typeof ctx.setLineDash === "function") {
     ctx.setLineDash([18, 12]);
     ctx.lineDashOffset = 0;
@@ -474,7 +489,12 @@ export function renderLocator(features: Row[]): string {
     return [15 + (370 - width * scale) / 2 + (x - left) * scale, 15 + (230 - height * scale) / 2 + (y - top) * scale];
   };
   ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, 400, 260);
-  for (const feature of features) paint(ctx, feature, project, "#9ba6a0", 1, feature.properties?.selected ? "#397962" : "#f7f9f7");
+  // A locator is a 400 x 260 thumbnail: steps under half a pixel cannot be seen, so they are left out.
+  // Highlighted units keep full detail, so even a very small one never disappears.
+  for (const feature of features) {
+    const selected = !!feature.properties?.selected;
+    paint(ctx, feature, project, "#9ba6a0", 1, selected ? "#397962" : "#f7f9f7", selected ? 0 : 0.5);
+  }
   return svg.toDataURL();
 }
 

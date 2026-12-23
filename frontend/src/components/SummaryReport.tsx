@@ -1,7 +1,9 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import type { CSSProperties, ReactNode } from "react";
-import { Bar, BarChart, CartesianGrid, Cell, ComposedChart, Line, LineChart, ReferenceArea, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { Bar, BarChart, CartesianGrid, Cell, ComposedChart, Line, LineChart, ReferenceArea, ResponsiveContainer, XAxis, YAxis } from "recharts";
+// Drawn at the page root so report chart tooltips are never covered by the side nav, figures or clipping wrappers.
+import Tooltip from "./ChartTooltip";
 import type { YAxisTickContentProps } from "recharts";
 import { downloadReportPdf, get, post } from "../api";
 import { isMappableStation, renderLocator, renderReportMap } from "../lib/report-static-map";
@@ -207,6 +209,9 @@ const BRAND_LOGOS = {
   terrapulse: { src: "/logo.svg", name: "TerraPulse" },
   sattva: { src: "/Sattva_logo.png", name: "Sattva" },
 } as const;
+// The PDF route uses copies sized for print (~2x the printed resolution): Chromium embeds images at their full
+// pixel size, so the screen originals would add megabytes to every PDF without any visible gain.
+const SATTVA_LOGO_PRINT_SRC = "/Sattva_logo_print.png";
 
 type IconName = "setting" | "land" | "terrain" | "climate" | "vegetation" | "water" | "synthesis" | "planning"
   | "annex" | "key" | "decision" | "data" | "insight" | "area" | "calendar" | "well" | "contents" | "summary";
@@ -247,14 +252,17 @@ function BrandLogo({ src, name, className }: { src: string; name: string; classN
     : <img className={`report-brand-logo ${className}`} src={src} alt={name} onError={() => setFailedSrc(src)} />;
 }
 
-/* Cover illustration: stacked analysis layers (served from /public). Hidden if the file is missing. */
+/* Cover illustration: stacked analysis layers (served from /public). Hidden if the file is missing.
+   The print copy is a JPEG flattened onto white at ~375 dpi for its 78 mm print width: a PDF cannot hold WebP, so
+   Chromium stored the transparent WebP losslessly at 5.5 MB, while it embeds a JPEG unchanged. */
 const COVER_ART_SRC = "/report-cover-art.webp";
-function CoverArt() {
+const COVER_ART_PRINT_SRC = "/report-cover-art-print.jpg";
+function CoverArt({ print = false }: { print?: boolean }) {
   const [failed, setFailed] = useState(false);
   if (failed) return null;
   return (
     <figure className="report-cover-art" aria-hidden="true">
-      <img src={COVER_ART_SRC} alt="" onError={() => setFailed(true)} />
+      <img src={print ? COVER_ART_PRINT_SRC : COVER_ART_SRC} alt="" onError={() => setFailed(true)} />
     </figure>
   );
 }
@@ -3220,7 +3228,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
           {/* ==================== COVER ==================== */}
           <section className="report-overview report-cover" aria-labelledby="report-overview-title">
             <header className="report-cover-brand">
-              <BrandLogo src={BRAND_LOGOS.sattva.src} name={BRAND_LOGOS.sattva.name} className="report-sattva-logo" />
+              <BrandLogo src={printMode ? SATTVA_LOGO_PRINT_SRC : BRAND_LOGOS.sattva.src} name={BRAND_LOGOS.sattva.name} className="report-sattva-logo" />
               <span className="report-cover-brand-rule" aria-hidden="true" />
               <BrandLogo src={BRAND_LOGOS.terrapulse.src} name={BRAND_LOGOS.terrapulse.name} className="report-terrapulse-logo" />
               <span className="report-brand-copy">
@@ -3243,7 +3251,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
               <GlanceStrip items={glanceItems} />
             </div>
             </div>
-            <CoverArt />
+            <CoverArt print={printMode} />
             </div>
 
             <footer className="report-cover-foot">

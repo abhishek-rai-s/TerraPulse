@@ -275,6 +275,42 @@ def metadata_doc(S, store, row, result):
                             "annual_category_areas": "Area by the number of seasons classified as vegetation. Seasons without valid observations are ignored; pixels with no known season are no-data."}}
 
 
+# ------------------------------------------------------------------------------------ source provenance
+SOURCE_COVERAGE_FORMAT = "image-sets-v1"
+_SOURCE_SET_FIELDS = ("source_image_ids", "source_date_start", "source_date_end", "source_image_count")
+_SOURCE_ROW_COLUMNS = ["cell_id", "month", "status", "image_set", "processed_at"]
+
+
+def pack_source_coverage(items: list[dict]) -> dict:
+    """Store which source images made each cell-month without repeating them: neighbouring cells of a month
+    usually share the same images, so each distinct image list (with its dates and count) is stored once in
+    image_sets and each cell-month row points at it by index. unpack_source_coverage restores every item."""
+    sets, index, rows = [], {}, []
+    for item in items:
+        key = json.dumps([item.get(field) for field in _SOURCE_SET_FIELDS], default=str)
+        if key not in index:
+            index[key] = len(sets)
+            sets.append({field: item.get(field) for field in _SOURCE_SET_FIELDS})
+        rows.append([item["cell_id"], item["month"], item["status"], index[key], item.get("processed_at")])
+    return {"format": SOURCE_COVERAGE_FORMAT,
+            "description": "One row per 1 km cell and month; image_set indexes image_sets, the source images "
+                           "(with their date range and count) that produced that cell-month.",
+            "image_sets": sets, "columns": _SOURCE_ROW_COLUMNS, "rows": rows}
+
+
+def unpack_source_coverage(coverage) -> list[dict]:
+    """One dict per cell-month, from a packed record or the older per-item list."""
+    if isinstance(coverage, list):
+        return coverage
+    sets = coverage["image_sets"]
+    items = []
+    for row in coverage["rows"]:
+        values = dict(zip(coverage["columns"], row))
+        items.append({"cell_id": values["cell_id"], "month": values["month"], "status": values["status"],
+                      **sets[values["image_set"]], "processed_at": values["processed_at"]})
+    return items
+
+
 # ---------------------------------------------------------------------------------------------- layers
 def analysis_thresholds(S, analysis_id: str):
     """The thresholds a saved vegetation analysis was computed with, so its maps, exports and crop intensity
@@ -897,11 +933,11 @@ class AnalysisService:
             from .water import compute_water
             result, ctx = compute_water(self.S, self.grid, source_store, json.loads(row["geometry"]),
                                         row["start_year"], row["end_year"], prog, self.today, statuses)
-            source_coverage = []
+            coverage_items = []
             for item in source_store.aoi_products(json.loads(row["geometry"]), labels):
                 group = source_store._open_group(item["cell_id"], item["month"], item["storage_path"])
                 attrs = dict(group.attrs) if group is not None else {}
-                source_coverage.append({
+                coverage_items.append({
                     "cell_id": item["cell_id"], "month": item["month"], "status": item["status"],
                     "source_image_ids": json.loads(item["scene_ids"] or "[]"),
                     "source_date_start": attrs.get("source_date_start"),
@@ -909,6 +945,7 @@ class AnalysisService:
                     "source_image_count": attrs.get("source_image_count", 0),
                     "processed_at": item["processed_at"],
                 })
+            source_coverage = pack_source_coverage(coverage_items)
             metadata = {
                 "analysis": {"id": row["id"], "created": row["created"],
                              "years": result["years"], "aoi": json.loads(row["geometry"]),
@@ -937,7 +974,10 @@ class AnalysisService:
             parent_id=self._active_batch_stage_id,
         ) if run_id else None
         (out / "result.json").write_text(json.dumps(result))
-        (out / "metadata.json").write_text(json.dumps(metadata, indent=1, default=str))
+        # Water metadata carries a provenance table thousands of rows long: written compactly, not indented.
+        compact = row.get("product", "vegetation") == "water"
+        (out / "metadata.json").write_text(json.dumps(metadata, indent=None if compact else 1, default=str,
+                                                      separators=(",", ":") if compact else None))
         self.db.update_analysis(aid, signature=source_store.analysis_signature(json.loads(row["geometry"]), labels))
         if run_id and response_stage_id:
             self.run_logger.finish_stage(run_id, response_stage_id)

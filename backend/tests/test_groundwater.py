@@ -565,3 +565,62 @@ def test_changed_station_coordinates_invalidate_derived_elevations(tmp_path, mon
         historical = db.execute("SELECT groundwater_mbgl,groundwater_elevation_m FROM groundwater_monthly WHERE month='2020-01'").fetchone()
     assert tuple(station) == (None, "not_sampled")
     assert tuple(historical) == (4, None)
+
+
+def test_qc_audit_keeps_one_row_per_station_rule_and_day(tmp_path, monkeypatch):
+    from terrapulse import groundwater
+
+    class Today(dt.date):
+        @classmethod
+        def today(cls):
+            return cls(2023, 11, 1)
+
+    service = GroundwaterService(tmp_path / "groundwater.sqlite", "missing.gpkg", "missing.json",
+                                 tmp_path / "data", SimpleNamespace(version="test_grid"))
+    monkeypatch.setattr(groundwater.dt, "date", Today)
+    monkeypatch.setattr(service, "_districts", lambda _geom: [("State", "District", "State", "District")])
+    # Three readings on Oct 2 with the wrong sign (HGZ must be positive), one on Oct 3, one good reading.
+    readings = [("2023-10-01", 5), ("2023-10-02T06:00", -1.5), ("2023-10-02T12:00", -2.5),
+                ("2023-10-02T18:00", -3.5), ("2023-10-03", -4.0)]
+    monkeypatch.setattr(service, "_api_rows", lambda *args: [
+        {"stationCode": "S1", "datatypeCode": "HGZ", "dataValue": value, "latitude": 23.25, "longitude": 77.4,
+         "dataTime": stamp} for stamp, value in readings])
+    geom = box(77.39, 23.24, 77.41, 23.26).__geo_interface__
+    assert service.refresh(geom, 2023, 2023)["failed_requests"] == 0
+    with service.connect() as db:
+        rows = [tuple(row) for row in db.execute(
+            "SELECT event_start,event_end,affected_count,value,last_value FROM groundwater_qc_audit "
+            "WHERE rule='DATATYPE_SIGN_MISMATCH' ORDER BY event_start")]
+        monthly = db.execute("SELECT valid_observation_count FROM groundwater_monthly").fetchall()
+    assert rows == [("2023-10-02", "2023-10-02", 3, -1.5, -3.5), ("2023-10-03", "2023-10-03", 1, -4.0, -4.0)]
+    assert [row[0] for row in monthly] == [1]          # the QC decision itself is unchanged: only one reading kept
+
+
+def test_legacy_qc_audit_rows_are_compacted_once(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "groundwater.sqlite"
+    with sqlite3.connect(path) as db:
+        db.execute("""CREATE TABLE groundwater_qc_audit (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, station_id TEXT NOT NULL, event_start TEXT,
+            event_end TEXT, rule TEXT NOT NULL, category TEXT NOT NULL, affected_count INTEGER NOT NULL,
+            value REAL, action TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL)""")
+        legacy = [("S1", "2023-10-02", "2023-10-02", "DATATYPE_SIGN_MISMATCH", "sign", 1, -1.0),
+                  ("S1", "2023-10-02", "2023-10-02", "DATATYPE_SIGN_MISMATCH", "sign", 1, -2.0),
+                  ("S1", "2023-10-03", "2023-10-03", "DATATYPE_SIGN_MISMATCH", "sign", 1, -3.0),
+                  ("S1", "2023-01-01", "2023-08-01", "REPEATED_VALUE_RUN", "plateau", 8, 4.0),
+                  ("S1", "2023-01-01", "2023-08-01", "REPEATED_VALUE_RUN", "plateau", 8, 4.0)]
+        db.executemany("INSERT INTO groundwater_qc_audit(station_id,event_start,event_end,rule,category,affected_count,"
+                       "value,action,reason,created_at) VALUES(?,?,?,?,?,?,?,'excluded','r','t')", legacy)
+    service = GroundwaterService(path, "missing.gpkg", "missing.json", tmp_path / "data",
+                                 SimpleNamespace(version="test_grid"))
+    with service.connect() as db:
+        rows = [tuple(row) for row in db.execute(
+            "SELECT rule,event_start,affected_count,value,last_value FROM groundwater_qc_audit ORDER BY rule,event_start")]
+    assert rows == [("DATATYPE_SIGN_MISMATCH", "2023-10-02", 2, -1.0, -2.0),
+                    ("DATATYPE_SIGN_MISMATCH", "2023-10-03", 1, -3.0, -3.0),
+                    ("REPEATED_VALUE_RUN", "2023-01-01", 8, 4.0, None)]
+    # Opening again finds the unique key and leaves the rows alone.
+    GroundwaterService(path, "missing.gpkg", "missing.json", tmp_path / "data", SimpleNamespace(version="test_grid"))
+    with service.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM groundwater_qc_audit").fetchone()[0] == 3
