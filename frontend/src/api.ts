@@ -36,6 +36,10 @@ export async function areaProfilePreview(id: string, year: number, classCode: nu
   if (classCode != null) params.set("class_code", String(classCode));
   return imagePreview(`/api/area-profiles/${id}/preview?${params}`);
 }
+/** Kharif / Rabi / Zaid combinations on cropland for the agricultural year starting in `year` (or the nearest one with a map). */
+export async function cropSeasonsPreview(batchId: string, year?: number) {
+  return imagePreview(`/api/reports/${encodeURIComponent(batchId)}/crop-seasons/preview${year != null ? `?year=${year}` : ""}`);
+}
 /** Outline of the land-cover Crops class for a year; `legend.mask_year` is the land-cover year actually used. */
 export async function cropOutlinePreview(id: string, year: number) {
   return imagePreview(`/api/area-profiles/${id}/crop-outline?year=${year}`);

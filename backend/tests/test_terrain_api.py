@@ -51,7 +51,7 @@ def test_terrain_analysis_uses_durable_worker_and_persists_results(tmp_path, mon
         },
     }
 
-    def fake_process(_geometry, _national_grid, _data_dir, progress):
+    def fake_process(_geometry, _national_grid, _data_dir, progress, dem=None):
         progress(1, 1, "test-source")
         return fake_products
 

@@ -24,7 +24,7 @@ from shapely import transform as shapely_transform
 from shapely.geometry import Point, shape
 from . import references
 from .dates import month_bounds, months_between
-from .terrain_source import Gem15Catalog, TerrainCellStore, GEM15_VERTICAL_DATUM
+from .terrain_source import Gem15Catalog, GEM15_VERTICAL_DATUM
 
 API_URL = "https://indiawris.gov.in/Dataset/Ground%20Water%20Level"
 API_PAGE_SIZE = 1000
@@ -168,10 +168,12 @@ def _uncovered_ranges(db, state, district, agency, start, end):
 
 
 class GroundwaterService:
-    def __init__(self, db_path, boundary_path, mapping_path, data_dir, grid):
+    def __init__(self, db_path, boundary_path, mapping_path, data_dir, grid, dem=None):
+        from .dem_cache import DemSettings, make_terrain_store
         self.db_path, self.boundary_path = str(db_path), str(boundary_path)
         self.mapping_path = str(mapping_path)
-        self.terrain_cells, self.grid = TerrainCellStore(data_dir, grid), grid
+        self.dem = dem or DemSettings()
+        self.terrain_cells, self.grid = make_terrain_store(data_dir, grid, self.dem), grid
         with self.connect() as db:
             db.executescript("""
               CREATE TABLE IF NOT EXISTS groundwater_stations (
@@ -588,7 +590,7 @@ class GroundwaterService:
                          and candidate.bounds[1] <= station["latitude"] <= candidate.bounds[3]), None)
             try:
                 if item is None:
-                    raise ValueError("outside GEM-15 coverage")
+                    raise ValueError("outside GEM-15 coverage")   # the hybrid DEM is built on GEM-15 items
                 x, y = Transformer.from_crs("EPSG:4326", item.crs, always_xy=True).transform(station["longitude"], station["latitude"])
                 row, col = rasterio.transform.rowcol(item.transform, x, y)
                 gx, gy = Transformer.from_crs("EPSG:4326", self.grid.crs, always_xy=True).transform(station["longitude"], station["latitude"])
@@ -601,7 +603,7 @@ class GroundwaterService:
                 neighborhood = neighborhood[np.isfinite(neighborhood)]
                 elevation = float(np.median(neighborhood)) if neighborhood.size else None
                 if elevation is None:
-                    raise ValueError("GEM-15 NoData at station")
+                    raise ValueError("DEM NoData at station")
                 status = "valid"
             except Exception as exc:
                 log.warning("Could not sample elevation for groundwater station %s: %s", station["station_id"], exc)
@@ -609,7 +611,7 @@ class GroundwaterService:
             with self.connect() as db:
                 db.execute("""UPDATE groundwater_stations SET dem_elevation_m=?,elevation_status=?,dem_source=?,
                   dem_resolution_m=?,dem_vertical_datum=?,dem_sample_method=?,dem_sampled_at=? WHERE station_id=?""",
-                  (elevation,status,"GEM-15 v1 DTM",15.0,GEM15_VERTICAL_DATUM,"3x3 pixel median",
+                  (elevation,status,self.dem.label,15.0,GEM15_VERTICAL_DATUM,"3x3 pixel median",
                    dt.datetime.now(dt.timezone.utc).isoformat(),station["station_id"]))
                 if elevation is not None:
                     db.execute("UPDATE groundwater_monthly SET groundwater_elevation_m=CASE WHEN qc_status='qc_approved' THEN ?-groundwater_mbgl ELSE NULL END WHERE station_id=?",

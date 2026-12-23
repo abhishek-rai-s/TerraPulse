@@ -9,9 +9,11 @@ import type { ReportMapContext, ReportMapMarker } from "../lib/report-static-map
 import { ReportMapResources } from "../lib/report-map-context";
 import type { MapBasemap, MapResources } from "../lib/report-map-context";
 import { useReportValue } from "../lib/use-report-value";
-import { CLIMATE_CHART_COLORS, SEASON_PALETTES, VEGETATION_INTENSITY, WATER_INTENSITY, VEGETATION_MONTHLY_COVERAGE, WATER_MONTHLY_COVERAGE, groundwaterStationColor } from "../lib/report-palette";
+import { AGRI_CROP_COMBINATIONS, CROP_CHANGE_CLASSES, CROP_CHANGE_NO_DATA, CROP_SEASON_CHANGE_CLASSES, CLIMATE_CHART_COLORS, SEASON_PALETTES, VEGETATION_INTENSITY, seasonMonthRange, WATER_INTENSITY, VEGETATION_MONTHLY_COVERAGE, WATER_MONTHLY_COVERAGE, groundwaterStationColor } from "../lib/report-palette";
 import { CLIMATE_TEMPERATURE_SERIES, SOIL_MOISTURE_DEPTH_SERIES } from "../lib/chart-config";
 import { chartXAxisLabel, chartYAxisLabel, intensityAxisProps, reportNumber, UNIT_SPACE } from "../lib/format";
+import { HybridDemMethod } from "./HybridDemMethod";
+import { TERRAIN_METHODS_SENTENCE, demMetadata, demSentence, demShares, formatShare, isHybrid, terrainLiterature } from "../lib/dem-source";
 import { DATASETS, LITERATURE, MODULE_LITERATURE_IDS, REPORT_CREDITS as SOURCES, findSource } from "../lib/references";
 import { groundwaterAxis, monthIndex, monthLabel, monthTimeAxis, splitSeriesAtGaps } from "../lib/groundwater-axis";
 import { RUNOFF_HIGH_COLOR, RUNOFF_LOW_COLOR, runoffAreaRange } from "../lib/runoff";
@@ -21,7 +23,7 @@ import { MonthlyBoxPlot, SoilMoistureBoxPlot, SoilProfileChart } from "./Climato
 import { MovingAverageLine, withThreeMonthAverage } from "./MovingAverage";
 import { AreaProfileSankey } from "./AreaProfilePanel";
 import { WaterCycleSeasonsChart, processWaterCycle } from "./WaterCycleSeasonsChart";
-import { CROP_SEASONS, WATER_CYCLE_COLORS, meanOver, stageMonths } from "../lib/water-cycle-seasons";
+import { CROP_SEASONS, DEFAULT_AGRI_SEASONS, WATER_CYCLE_COLORS, meanOver, stageMonths } from "../lib/water-cycle-seasons";
 import { Histogram, RunoffHistogram, slopeColor, statisticMarkers, wetnessBinStops } from "./TerrainResults";
 import type { SlopeLegend, WetnessLegend } from "./TerrainResults";
 import "./SummaryReport.css";
@@ -48,6 +50,8 @@ type Report = {
   water_anomalies?: WaterAnomalies;
   landscape_water?: LandscapeWater | null;
   crop_intensity?: CropIntensity | null;
+  crop_seasons?: CropSeasons | null;
+  crop_change?: CropChange | null;
   confidence_rules?: Array<{ rules: string; finding: string; basis: string; top: string; moderate: string; low: string }>;
   sector_priorities?: Array<{ sector: string; issue_and_location: string; evidence: string; rule_ids?: string[]; suggested_response: string; status: string; validation: string }>;
   cache: { hit: boolean };
@@ -60,6 +64,48 @@ type CropIntensitySummary = {
   change?: { start_year: number; end_year: number; cropland_km2: number; multi_season_km2: number };
 };
 type CropIntensity = { annual: Row[]; summary: CropIntensitySummary; preview_url?: string };
+/** Kharif / Rabi / Zaid combinations on cropland per agricultural year (crop_intensity.compute_agri_crop_intensity). */
+type CropSeasons = { annual: Row[]; summary: Row & { has_cropland?: boolean; fallback_years?: number[]; seasons?: Record<string, number[]> }; preview_url?: string };
+
+const AGRI_SEASON_NAMES = [["kharif", "Kharif"], ["rabi", "Rabi"], ["zaid", "Zaid"]] as const;
+/** Change in crops per year between the first and last agricultural year (backend crop_change.summarise). */
+type CropChange = {
+  first_year: number; last_year: number; first_label: string; last_label: string; digits: number;
+  compared_ha: number; excluded_ha: number; excluded_one_year_only_ha: number; excluded_no_data_ha: number;
+  more_ha: number; fewer_ha: number; shift_ha: number; no_change_ha: number;
+  more_pct: number; fewer_pct: number; shift_pct: number; no_change_pct: number;
+  transitions: Array<{ label: string; kind: "more" | "fewer" | "shift" | "no_change"; main?: boolean; ha: number; pct: number }>;
+  seasons: Array<{ season: string; label: string; gained_ha: number; lost_ha: number; net_ha: number }>;
+  driver: { season: string; label: string; net_ha: number; share_of_net_pct: number | null } | null;
+  concentration: { zone: string; changed_share_pct: number; cropland_share_pct: number; changed_rate_pct: number | null; concentrated: boolean } | null;
+  rainfall: { first_mm: number; last_mm: number; difference_pct: number; possible_cause: boolean } | null;
+  decisions?: {
+    rules: Array<{ rule: number; key: string; label: string; ha: number; pct: number; priority: "High" | "Medium" | "Low" | null; where: { zone: string; share_pct: number } | null }>;
+    min_patch_ha: number; small_patch_ha: number;
+    patches: Array<{ n: number; rule: number; label: string; ha: number; lon: number; lat: number }>;
+    priority_cutoffs_pct: { high_over: number; medium_from: number };
+  };
+  checks?: {
+    same_settings: boolean;
+    observations: Record<string, Record<string, { observations: number | null; months: number; months_without: number | null }>> | null;
+    rainfall_normal: null;
+    zaid_intermediate: Array<{ year: number; label: string; green_pct: number; valid_pct: number }>;
+    field_visits: null;
+  };
+  preview_url?: string;
+};
+
+/** "June–October 2023" or "November 2023–February 2024": a season of the agricultural year starting in `year`. */
+export function agriSeasonPeriod(year: number, months: readonly number[], startMonth: number) {
+  if (!months.length) return "";
+  const yearOf = (month: number) => year + (month < startMonth ? 1 : 0);
+  const first = months[0], last = months[months.length - 1];
+  return yearOf(first) === yearOf(last)
+    ? `${MONTH_FULL[first - 1]}${first === last ? "" : `–${MONTH_FULL[last - 1]}`} ${yearOf(first)}`
+    : `${MONTH_FULL[first - 1]} ${yearOf(first)}–${MONTH_FULL[last - 1]} ${yearOf(last)}`;
+}
+
+const agriYearLabel = (year: number) => `${year}-${String((year + 1) % 100).padStart(2, "0")}`;
 
 type WaterCycleVariable = {
   key: string; label: string; unit: string; months_with_data: number; complete_cycle: boolean;
@@ -104,6 +150,17 @@ function openIndexLists() {
   document.querySelectorAll<HTMLDetailsElement>(".report-index details").forEach(item => { item.open = true; });
 }
 
+/** Figure and table numbers of elements inside a [data-ref] wrapper, so text can cite them (FigRef). */
+const ReportRefs = createContext<Record<string, string[]>>({});
+
+/** "Figure 5.6", "Figures 5.4 and 5.5" or "Figures 5.7 to 5.9" for the figures (or tables) inside one [data-ref]. */
+function FigRef({ id, kind = "Figure" }: { id: string; kind?: "Figure" | "Table" }) {
+  const labels = useContext(ReportRefs)[id] ?? [];
+  if (!labels.length) return <>{kind === "Figure" ? "the figure below" : "the table below"}</>;
+  if (labels.length === 1) return <>{kind} {labels[0]}</>;
+  return <>{kind}s {labels[0]} {labels.length === 2 ? "and" : "to"} {labels[labels.length - 1]}</>;
+}
+
 const CHAPTERS = [
   ["ch-1", "1. Regional setting and approach"],
   ["ch-2", "2. Land cover, soils and geology"],
@@ -118,14 +175,14 @@ const CHAPTERS = [
 
 const NAV_ITEMS = [
   ["report-executive", "Summary"],
-  ["report-ch-1", "Setting"],
-  ["report-ch-2", "Land"],
-  ["report-ch-3", "Terrain"],
-  ["report-ch-4", "Climate"],
-  ["report-ch-5", "Vegetation"],
-  ["report-ch-6", "Water"],
-  ["report-ch-7", "Synthesis"],
-  ["report-ch-8", "Planning"],
+  ["report-ch-1", "1. Setting"],
+  ["report-ch-2", "2. Land"],
+  ["report-ch-3", "3. Terrain"],
+  ["report-ch-4", "4. Climate"],
+  ["report-ch-5", "5. Vegetation"],
+  ["report-ch-6", "6. Water"],
+  ["report-ch-7", "7. Synthesis"],
+  ["report-ch-8", "8. Planning"],
   ["report-annex", "Annexes"],
 ] as const;
 
@@ -469,6 +526,12 @@ function ChapterClose({ children }: { children: ReactNode }) {
 }
 
 /** Three-level insight: what the data show → what it means → why a decision-maker should care. */
+/** A bulleted list of the truthy items, or undefined when none are left. */
+function bullets(items: Array<string | false | null | undefined>): ReactNode {
+  const list = items.filter((item): item is string => typeof item === "string" && item.length > 0);
+  return list.length ? <ul className="report-insight-bullets">{list.map(item => <li key={item}>{item}</li>)}</ul> : undefined;
+}
+
 function InsightBlock({ observation, interpretation, relevance }: { observation?: ReactNode; interpretation?: ReactNode; relevance?: ReactNode }) {
   if (!observation) return null;
   return (
@@ -543,25 +606,99 @@ function FigureNotes({ note, source, sourceUrl, extraCredit }: {
   );
 }
 
-function ReportNav({ actions }: { actions?: ReactNode }) {
-  const [active, setActive] = useState("");
+type NavSection = { id: string; label: string };
+type NavChapter = NavSection & { sections: NavSection[] };
+
+/** Chapters and their numbered sub-chapters ("5.2 …") or annexes ("Annex A. …"), read from the rendered report headings. */
+function readReportOutline(): NavChapter[] {
+  return NAV_ITEMS.flatMap(([id, label]) => {
+    const chapter = document.getElementById(id);
+    if (!chapter) return [];
+    const sections = [...chapter.querySelectorAll<HTMLElement>("h4")]
+      .filter(heading => /^(([0-9]+|[A-Z])\.[0-9]+\s|Annex [A-Z]\.)/.test(heading.textContent?.trim() ?? ""))
+      .map((heading, index) => {
+        if (!heading.id) heading.id = `${id}-section-${index + 1}`;
+        return { id: heading.id, label: heading.textContent!.trim() };
+      });
+    return [{ id, label, sections }];
+  });
+}
+
+/**
+ * Left-hand report outline: chapters, and the sub-chapters of the chapter being read. Highlights the chapter and
+ * sub-chapter at the top of the screen, expands that chapter and collapses the others. Web only (not in print).
+ */
+function ReportNav({ actions, revision }: { actions?: ReactNode; revision?: unknown }) {
+  const [outline, setOutline] = useState<NavChapter[]>([]);
+  const [active, setActive] = useState<{ chapter: string; section: string }>({ chapter: "", section: "" });
   useEffect(() => {
-    const targets = NAV_ITEMS.map(([id]) => document.getElementById(id)).filter((item): item is HTMLElement => !!item);
-    if (!targets.length || typeof IntersectionObserver === "undefined") return;
-    const observer = new IntersectionObserver(entries => {
-      const visible = entries.filter(entry => entry.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
-      if (visible[0]) setActive(visible[0].target.id);
-    }, { rootMargin: "-72px 0px -60% 0px" });
-    targets.forEach(target => observer.observe(target));
-    return () => observer.disconnect();
-  }, []);
+    const read = () => setOutline(current => {
+      const next = readReportOutline();
+      return JSON.stringify(next) === JSON.stringify(current) ? current : next;
+    });
+    read();
+    // conditional sections (e.g. 5.3) appear once their data arrives
+    const timer = window.setTimeout(read, 800);
+    return () => window.clearTimeout(timer);
+  }, [revision]);
+  useEffect(() => {
+    if (!outline.length) return;
+    let frame = 0;
+    const update = () => {
+      frame = 0;
+      const line = 96;   // a heading counts as "current" once it has scrolled above this line
+      let chapter = outline[0].id, section = "";
+      for (const item of outline) {
+        const top = document.getElementById(item.id)?.getBoundingClientRect().top;
+        if (top == null || top > line) break;
+        chapter = item.id; section = "";
+        for (const sub of item.sections) {
+          const subTop = document.getElementById(sub.id)?.getBoundingClientRect().top;
+          if (subTop == null || subTop > line) break;
+          section = sub.id;
+        }
+      }
+      setActive(current => current.chapter === chapter && current.section === section ? current : { chapter, section });
+    };
+    const onScroll = () => { if (!frame) frame = window.requestAnimationFrame(update); };
+    update();
+    document.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    window.addEventListener("resize", onScroll);
+    return () => {
+      document.removeEventListener("scroll", onScroll, { capture: true });
+      window.removeEventListener("resize", onScroll);
+      if (frame) window.cancelAnimationFrame(frame);
+    };
+  }, [outline]);
   return (
-    <nav className="report-sticky-nav" aria-label="Report sections">
-      {NAV_ITEMS.map(([id, label]) => (
-        <a key={id} href={`#${id}`} className={active === id ? "is-active" : undefined} aria-current={active === id ? "location" : undefined}>{label}</a>
-      ))}
-      <a href="#report-top" className="report-back-top" aria-label="Back to top">Top ↑</a>
-      {actions}
+    <nav className="report-side-nav" aria-label="Report sections">
+      <div className="report-side-nav-head">
+        <a href="#report-top" className="report-back-top" aria-label="Back to top">Top ↑</a>
+        {actions}
+      </div>
+      <ol className="report-side-nav-list">
+        {outline.map(chapter => {
+          const current = active.chapter === chapter.id;
+          return (
+            <li key={chapter.id} className={current ? "is-current" : undefined}>
+              <a href={`#${chapter.id}`} className={current && !active.section ? "is-active" : undefined}
+                aria-current={current && !active.section ? "location" : undefined} aria-expanded={chapter.sections.length ? current : undefined}>
+                {chapter.label}
+              </a>
+              {current && chapter.sections.length > 0 && (
+                <ol>
+                  {chapter.sections.map(section => (
+                    <li key={section.id}>
+                      <a href={`#${section.id}`} className={active.section === section.id ? "is-active" : undefined}
+                        aria-current={active.section === section.id ? "location" : undefined}>{section.label}</a>
+                    </li>
+                  ))}
+                </ol>
+              )}
+            </li>
+          );
+        })}
+      </ol>
     </nav>
   );
 }
@@ -858,7 +995,7 @@ function WaterCycleFigure({ cycle }: { cycle: WaterCycle }) {
 }
 
 /* Companion chart to the water-cycle calendar: 3-month rolling means scaled 0–1, with crop-season lanes below. */
-function WaterCycleSeasonsFigure({ cycle }: { cycle: WaterCycle }) {
+function WaterCycleSeasonsFigure({ cycle, seasons = DEFAULT_AGRI_SEASONS }: { cycle: WaterCycle; seasons?: Record<string, number[]> }) {
   const { series } = processWaterCycle(cycle.months);
   if (series.length < 2) return null;
   const water = cycle.months.map(m => num(m.water_km2)).filter((v): v is number => v != null);
@@ -868,9 +1005,9 @@ function WaterCycleSeasonsFigure({ cycle }: { cycle: WaterCycle }) {
   return (
     <figure className="report-chart report-chart-wide report-cycle report-wcs-figure">
       <figcaption>Water-cycle indicators and crop seasons by calendar month</figcaption>
-      <WaterCycleSeasonsChart months={cycle.months} />
+      <WaterCycleSeasonsChart months={cycle.months} seasons={seasons} />
       <FigureNotes
-        note={`Each indicator is a 3-month rolling average scaled between its own lowest (0) and highest (1) month. Soil moisture line: 0–100 cm; shaded band: range of the 0–7, 7–28 and 28–100 cm layers. Gaps indicate insufficient data.${series.some(s => s.key === "crop_green_km2") ? " The two green-cover lines have separate scales, so compare their timing here and their areas in the calendar below." : ""}${smallWater} Crop-season timelines are general national timelines; actual planting and harvest dates vary by region, state, district, crop and production system.`}
+        note={`Each indicator is a 3-month rolling average scaled between its own lowest (0) and highest (1) month. Soil moisture line: 0–100 cm; shaded band: range of the 0–7, 7–28 and 28–100 cm layers. Gaps indicate insufficient data.${series.some(s => s.key === "crop_green_km2") ? " The two green-cover lines have separate scales, so compare their timing here and their areas in the calendar below." : ""}${smallWater} Bold crop-season lanes run over the season months used for cropping intensity (${AGRI_SEASON_NAMES.map(([key, label]) => `${label} ${seasonMonthRange(seasons[key])}`).join(", ")}); sowing and harvest styling follows general national timelines, and the thin line shows where that timeline runs beyond the season into a neighbouring one. Actual planting and harvest dates vary by region, state, district, crop and production system.`}
         source={`Indicator data as in the water-cycle calendar below; crop seasons adapted from ${LITERATURE.fewsNetIndia.cite.replace(", ", " (")})`}
       />
     </figure>
@@ -878,7 +1015,7 @@ function WaterCycleSeasonsFigure({ cycle }: { cycle: WaterCycle }) {
 }
 
 /** Data-driven reading of how the crop seasons sit against the smoothed water cycle. */
-function waterCycleSeasonInsight(cycle: WaterCycle): string {
+function waterCycleSeasonInsight(cycle: WaterCycle, seasons: Record<string, number[]> = DEFAULT_AGRI_SEASONS): string {
   const { series } = processWaterCycle(cycle.months);
   if (series.length < 2) return "";
   const get = (key: string) => series.find(s => s.key === key);
@@ -904,14 +1041,15 @@ function waterCycleSeasonInsight(cycle: WaterCycle): string {
   const kSowL = join([said("rainfall", level(rain, kSow)), said("soil moisture", level(soil, kSow))]);
   const kHarL = join([said("soil moisture", level(soil, kHarvest)), said("green cover", level(green, kHarvest))]);
   if (kSowL || kHarL) out.push(`Kharif is sown in ${range(kSow)}${kSowL ? `, with ${kSowL}` : ""}, and harvested in ${range(kHarvest)}${kHarL ? `, when ${kHarL}` : ""}.`);
-  const rSow = stage("rabi", "sow"), rGrow = stage("rabi", "grow");
+  const rSow = stage("rabi", "sow"), rHarvest = stage("rabi", "harvest");
   const rSowL = join([said("soil moisture", level(soil, rSow)), said("well levels", level(wells, rSow))]);
-  const rGrowRain = level(rain, rGrow), rGrowSoil = level(soil, rGrow);
-  if (rSowL || rGrowRain) out.push(`Rabi is sown in ${range(rSow)}${rSowL ? ` on the monsoon's residual water (${rSowL})` : ""}${rGrowRain ? ` and is mid-season through ${range(rGrow)}, with rainfall ${rGrowRain}${rGrowSoil ? ` and soil moisture ${rGrowSoil}` : ""}` : ""}${rGrowRain === "low" ? ", so it relies on stored soil water and irrigation" : ""}.`);
-  const zaid = [...stage("zaid", "sow"), ...stage("zaid", "harvest")];
+  const rLateRain = level(rain, rHarvest), rLateSoil = level(soil, rHarvest);
+  if (rSowL || rLateRain) out.push(`Rabi is sown in ${range(rSow)}${rSowL ? ` on the monsoon's residual water (${rSowL})` : ""}${rLateRain ? ` and matures towards harvest in ${range(rHarvest)}, with rainfall ${rLateRain}${rLateSoil ? ` and soil moisture ${rLateSoil}` : ""}` : ""}${rLateRain === "low" ? ", so it relies on stored soil water and irrigation" : ""}.`);
+  // Zaid is read over the analysis season months, as in the cropping-intensity results
+  const zaid = (seasons.zaid ?? []).map(month => month - 1);
   const zL = join([said("rainfall", level(rain, zaid)), said("soil moisture", level(soil, zaid)), said("surface water", level(water, zaid)), said("well levels", level(wells, zaid))]);
   if (zL) out.push(`Zaid (${range(zaid)}) falls in the driest part of the cycle (${zL})${level(soil, zaid) === "low" ? ", so summer cropping depends on irrigation from wells and stored water" : ""}.`);
-  out.push(`These season dates are general national timelines (${LITERATURE.fewsNetIndia.cite}); actual sowing and harvest dates vary from region to region, and by state, district, crop and production system.`);
+  out.push(`Sowing and harvest dates are general national timelines (${LITERATURE.fewsNetIndia.cite}); actual dates vary from region to region, and by state, district, crop and production system. Cropping intensity in Section 5.3 counts the seasons as ${AGRI_SEASON_NAMES.map(([key, label]) => `${label} ${seasonMonthRange(seasons[key])}`).join(", ")}.`);
   return out.join(" ");
 }
 
@@ -1377,8 +1515,8 @@ function SlopeClassFigure({ data, src, maximum, note, source, sourceUrl, reading
   );
 }
 
-function MiniStackedChart({ title, rows, xKey, series, percent = false, totalArea, panelHeight, note, source, sourceUrl, showLegend = true, markers }: {
-  title: string; rows: Row[]; xKey: string; series: Array<{ key: string; label: string; color: string }>;
+function MiniStackedChart({ title, rows, xKey, xLabel = "Year", series, percent = false, totalArea, panelHeight, note, source, sourceUrl, showLegend = true, markers }: {
+  title: string; rows: Row[]; xKey: string; xLabel?: string; series: ReadonlyArray<{ key: string; label: string; color: string }>;
   percent?: boolean; totalArea?: number; panelHeight?: number; note?: string; source?: string; sourceUrl?: string;
   /** false when a shared legend elsewhere explains the series. */
   showLegend?: boolean;
@@ -1401,7 +1539,7 @@ function MiniStackedChart({ title, rows, xKey, series, percent = false, totalAre
         <ResponsiveContainer>
           <BarChart data={data} margin={{ top: 12, right: 16, bottom: 14, left: 6 }} stackOffset={percent ? "expand" : undefined}>
             <CartesianGrid stroke="#e4e9e5" vertical={false} />
-            <XAxis dataKey={xKey} height={45} label={chartXAxisLabel("Year")} tick={{ fontSize: 11, fill: "#69756f" }} tickFormatter={(value: any) => `${typeof value === "number" ? String(value) : value}${markers?.[String(value)] ?? ""}`} minTickGap={16} />
+            <XAxis dataKey={xKey} height={45} label={chartXAxisLabel(xLabel)} tick={{ fontSize: 11, fill: "#69756f" }} tickFormatter={(value: any) => `${typeof value === "number" ? String(value) : value}${markers?.[String(value)] ?? ""}`} minTickGap={16} />
             <YAxis width={85} label={chartYAxisLabel(percent ? "Mapped area (%)" : `Area (${scale.unit})`)} domain={percent ? [0, 1] : undefined} allowDataOverflow={percent || (axisTotal != null && Number.isFinite(axisTotal) && axisTotal > 0)} tick={{ fontSize: 11, fill: "#69756f" }} tickFormatter={(value: number) => percent ? `${Math.round(value * 100)}%` : areaTick(scale.unit)(value)} {...(!percent ? intensityAxisProps(axisTotal) : {})} />
             <Tooltip content={<ReportTooltip />} />
             {active.map(item => <Bar key={item.key} dataKey={item.key} name={item.label} stackId="area" fill={item.color} maxBarSize={36} hide={hidden.includes(item.key)} isAnimationActive={ANIMATE} />)}
@@ -1713,7 +1851,7 @@ function CombinedFigureNotes({ note, sources }: { note: ReactNode; sources: Arra
   );
 }
 
-/** Class legend shared by the vegetation- and crop-intensity maps and charts of section 5.2. */
+/** Class legend shared by the vegetation- and crop-intensity maps and charts of sections 5.2 and 5.3. */
 function IntensitySharedLegend({ includeNotCropland }: { includeNotCropland: boolean }) {
   return (
     <div className="report-shared-legend">
@@ -1725,6 +1863,281 @@ function IntensitySharedLegend({ includeNotCropland }: { includeNotCropland: boo
         ],
       }} />
     </div>
+  );
+}
+
+/** Legend of the crop-season combination map and chart of section 5.3. */
+function AgriSharedLegend() {
+  return (
+    <div className="report-shared-legend report-agri-legend">
+      <MapLegend legend={{
+        title: "Crop seasons in which cropland was green",
+        items: [
+          ...AGRI_CROP_COMBINATIONS.filter(item => item.key !== "no_data_km2").map(item => ({ label: item.label, color: item.color })),
+          { label: "Not cropland (map only): basemap shown", lineStyle: "hollow" },
+        ],
+      }} />
+    </div>
+  );
+}
+
+/** Key finding of a report section: the same box style as the chapter key messages. */
+function KeyFindingBox({ children }: { children: ReactNode }) {
+  return (
+    <aside className="report-box report-box-key" aria-label="Key finding">
+      <div className="report-box-head"><Icon name="key" size={15} />Key finding</div>
+      <p className="report-runner-text">{children}</p>
+    </aside>
+  );
+}
+
+const zonePhrase = (zone: string) => zone === "centre" ? "the centre of the area" : `the ${zone} of the area`;
+const cropChangeHa = (change: CropChange, value: number) => `${fmt(value, change.digits)} ha`;
+const cropChangeSignedHa = (change: CropChange, value: number) =>
+  `${value > 0 ? "+" : value < 0 ? "−" : ""}${fmt(Math.abs(value), change.digits)} ha`;
+
+/** Section 5.4 points for the chapter's observation / interpretation / planning-relevance block. */
+function cropChangeInsights(change: CropChange) {
+  const ha = (value: number) => cropChangeHa(change, value);
+  const first = change.first_label, last = change.last_label;
+  const { concentration, driver, rainfall } = change;
+  const season = (key: string) => change.seasons.find(row => row.season === key);
+  const rabi = season("rabi"), zaid = season("zaid");
+  return {
+    observation: [
+      `Change in crop pattern, ${first} to ${last}: of ${ha(change.compared_ha)} of cropland compared, ${ha(change.more_ha)} (${pctText(change.more_pct)}) had more crops per year, ${ha(change.fewer_ha)} (${pctText(change.fewer_pct)}) fewer, ${ha(change.shift_ha)} (${pctText(change.shift_pct)}) shifted season and ${ha(change.no_change_ha)} (${pctText(change.no_change_pct)}) stayed the same.`,
+      `Net change by season: ${change.seasons.map(row => `${row.label} ${cropChangeSignedHa(change, row.net_ha)}`).join(", ")}.`,
+    ],
+    interpretation: [
+      concentration && (concentration.concentrated
+        ? `The change in crop pattern is concentrated in ${zonePhrase(concentration.zone)}, which holds ${pctText(concentration.changed_share_pct)} of the cropland that changed but ${pctText(concentration.cropland_share_pct)} of the compared cropland.`
+        : `The change in crop pattern is spread across the area rather than concentrated in one part; ${zonePhrase(concentration.zone)}, where most change lies, holds ${pctText(concentration.changed_share_pct)} of the changed cropland and ${pctText(concentration.cropland_share_pct)} of the compared cropland.`),
+      driver
+        ? `The ${driver.label} season drove the difference between the two years (net ${cropChangeSignedHa(change, driver.net_ha)}${driver.share_of_net_pct != null ? `, ${pctText(driver.share_of_net_pct)} of the net change summed across the three seasons` : ""}).`
+        : "No season gained or lost cropland between the two years.",
+      rainfall?.possible_cause
+        ? `A possible cause is rainfall: agricultural year ${last} received ${fmt(rainfall.last_mm, 0)} mm and ${first} ${fmt(rainfall.first_mm, 0)} mm (${rainfall.difference_pct > 0 ? "+" : "−"}${fmt(Math.abs(rainfall.difference_pct), 0)}%, Chapter 4 data); this link has not been tested.`
+        : rainfall
+          ? `Agricultural-year rainfall was ${fmt(rainfall.first_mm, 0)} mm in ${first} and ${fmt(rainfall.last_mm, 0)} mm in ${last}; ${Math.abs(rainfall.difference_pct) < 20 ? "the difference is small" : "the wetter year did not have more crop seasons"}, so the report holds no evidence for a cause.`
+          : "The report holds no data that link this difference to a cause, so none is suggested.",
+    ],
+    relevance: [
+      ((zaid?.gained_ha ?? 0) > 0 || (rabi?.gained_ha ?? 0) > 0) &&
+        `Cropland that gained Zaid (${ha(zaid?.gained_ha ?? 0)}) or Rabi (${ha(rabi?.gained_ha ?? 0)}) cropping is where dry-season water use may have grown; check its water source before supporting further intensification.`,
+      change.fewer_ha > 0 && `The ${ha(change.fewer_ha)} with fewer crops per year is where to ask in the field whether water, soil or other limits caused the drop.`,
+      "Only two years are compared, and green cover does not prove a harvest; confirm with the year-by-year chart in Section 5.3 and field visits before targeting.",
+    ],
+  };
+}
+
+/**
+ * Section 5.4: change in crop pattern between the first and last agricultural year with a crop map.
+ * Every number comes from the backend comparison of the two saved crop-season rasters (crop_change.py); the
+ * hectares are rounded there so each breakdown adds up to its stated total.
+ */
+function CropChangeSection({ change, seasonsPreviewUrl, geometry, agriSeasons }: {
+  change: CropChange; seasonsPreviewUrl?: string; geometry?: any; agriSeasons: Record<string, number[]>;
+}) {
+  const ha = (value: number) => cropChangeHa(change, value);
+  const signedHa = (value: number) => cropChangeSignedHa(change, value);
+  const first = change.first_label, last = change.last_label;
+  const period = `${first} to ${last}`;
+  const changeSrc = (map: string) => change.preview_url
+    ? `${change.preview_url}?first=${change.first_year}&last=${change.last_year}&map=${map}` : undefined;
+  const yearSrc = (year: number) => seasonsPreviewUrl ? `${seasonsPreviewUrl}?year=${year}` : undefined;
+  const seasonName = (key: string) => AGRI_SEASON_NAMES.find(([name]) => name === key)?.[1] ?? key;
+  const season = (key: string) => `${seasonName(key)} (${seasonMonthRange(agriSeasons[key])})`;
+  const driver = change.driver;
+  const sources = [SOURCES.ndvi, SOURCES.lulc];
+  const hollow = { label: "Not cropland in both years: basemap shown", lineStyle: "hollow" };
+  return (
+    <>
+      <h4>5.4 Change in crop pattern, {period}</h4>
+      <KeyFindingBox>
+        Of the {ha(change.compared_ha)} of cropland that could be compared between agricultural years {first} and {last}, {ha(change.more_ha)} ({pctText(change.more_pct)}) had more crops per year in {last}, {ha(change.fewer_ha)} ({pctText(change.fewer_pct)}) had fewer, {ha(change.shift_ha)} ({pctText(change.shift_pct)}) kept the same number of crops in different seasons, and {ha(change.no_change_ha)} ({pctText(change.no_change_pct)}) stayed the same.
+        {driver ? ` The ${driver.label} season accounts for most of the difference between the two years, with a net change of ${signedHa(driver.net_ha)}.` : ""}
+      </KeyFindingBox>
+      <p className="report-runner-text">
+        This section compares the crop seasons in which cropland was green in the first and last agricultural years of the assessment. India has three crop seasons: Kharif is the monsoon season, {season("kharif")}; Rabi is the winter season, {season("rabi")}; and Zaid is the short, hot, dry season between them, {season("zaid")}. The number of crops per year is the number of these seasons in which a cropland pixel was green, from 0 to 3. <FigRef id="crop-change-map" /> shows the two years on the left and, on the right, where the number of crops per year rose or fell, stayed the same in different seasons, or did not change. The comparison covers {ha(change.compared_ha)} of cropland with valid data in both years; a further {ha(change.excluded_ha)} is excluded, of which {ha(change.excluded_one_year_only_ha)} was cropland in only one of the two years and {ha(change.excluded_no_data_ha)} had no data in one or both years.
+      </p>
+      <div className="report-keep-together" data-ref="crop-change-map">
+        <figure className="report-map-figure report-crop-change-combo">
+          <figcaption>Change in crop pattern, {period}: the two years (left) and the change between them (right)</figcaption>
+          <div className="report-crop-change-grid">
+            {/* the two year maps share the left column; together they are as tall as the change map */}
+            <div className="report-crop-change-side">
+              <MapFigure geometry={geometry} title={`Agricultural year ${first}`}
+                src={yearSrc(change.first_year)} alt={`Map of crop seasons in which cropland was green in ${first}`} hideLegend hideNotes compact />
+              <MapFigure geometry={geometry} title={`Agricultural year ${last}`}
+                src={yearSrc(change.last_year)} alt={`Map of crop seasons in which cropland was green in ${last}`} hideLegend hideNotes compact />
+            </div>
+            <div className="report-crop-change-main">
+              <MapFigure geometry={geometry} title={`Change in crop pattern, ${period}`} src={changeSrc("change")}
+                alt={`Map of the change in crop pattern between ${first} and ${last}`} hideLegend hideNotes compact />
+            </div>
+          </div>
+          <div className="report-panel-pair report-legend-pair report-crop-change-legends">
+            <AgriSharedLegend />
+            <div className="report-shared-legend">
+              <MapLegend legend={{ title: "Change in crop pattern", items: [...CROP_CHANGE_CLASSES, CROP_CHANGE_NO_DATA, hollow] }} />
+            </div>
+          </div>
+          <CombinedFigureNotes note={<>Left: crop seasons in which cropland was green, in the colours of Section 5.3; each year uses the land-cover map of the year it starts in. Right: crops per year in {last} minus crops per year in {first}, on pixels that are cropland with valid data in both years. Black marks cropland with no data in one or both years; elsewhere the basemap shows.</>} sources={sources} />
+        </figure>
+      </div>
+      <p className="report-runner-text">
+        <FigRef id="crop-change-seasons" /> splits the change by season, and <FigRef id="crop-change-season-table" kind="Table" /> gives the area gained and lost in each season.
+      </p>
+      <div className="report-keep-together" data-ref="crop-change-seasons">
+        <figure className="report-map-figure report-crop-change-combo report-crop-change-seasons">
+          <figcaption>Change in crop pattern by season, {period}</figcaption>
+          <div className="report-panel-pair report-map-pair report-map-trio">
+            {(["rabi", "zaid", "kharif"] as const).map(name => (
+              <MapFigure key={name} geometry={geometry} title={`${seasonName(name)} season`}
+                src={changeSrc(name)} alt={`Map of cropland that gained or lost ${seasonName(name)} cropping between ${first} and ${last}`} hideLegend hideNotes compact />
+            ))}
+          </div>
+          <div className="report-shared-legend">
+            <MapLegend legend={{ title: "Green in the season", items: [...CROP_SEASON_CHANGE_CLASSES, CROP_CHANGE_NO_DATA, hollow] }} />
+          </div>
+          <CombinedFigureNotes note={<>Gained: green in that season in {last} but not in {first}. Lost: green in {first} but not in {last}. Compared pixels only, as in <FigRef id="crop-change-map" />.</>} sources={sources} />
+        </figure>
+      </div>
+      <div className="report-table-wrap" data-ref="crop-change-season-table">
+        <table className="report-table">
+          <caption>Cropland gained and lost by season, {period} (hectares)</caption>
+          <thead><tr><th>Season</th><th>Gained (ha)</th><th>Lost (ha)</th><th>Net change (ha)</th></tr></thead>
+          <tbody>
+            {change.seasons.map(row => (
+              <tr key={row.season}><th>{row.label}</th><td>{fmt(row.gained_ha, change.digits)}</td><td>{fmt(row.lost_ha, change.digits)}</td><td>{signedHa(row.net_ha).replace(" ha", "")}</td></tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <CropDecisions change={change} geometry={geometry} />
+    </>
+  );
+}
+
+/* Decision patterns of section 5.4 (backend crop_change.RULE_ITEMS): one colour per rule, same codes. */
+const CROP_RULES: Record<number, { color: string; action: string; check: string }> = {
+  3: { color: "#7b4fa6", action: "Field visit to find out why the season changed.", check: "Ask farmers which crops they grow and when." },
+  4: { color: "#9c5b22", action: "Field visit to check for fallow, waterlogging, water shortage or land-use change.", check: "Recent imagery or village land records." },
+  2: { color: "#e0701b", action: "Check whether it is a third crop or a long-duration or perennial crop (e.g. sugarcane, orchard); advise on low-water crops and soil health.", check: "Field check of crop type and duration." },
+  1: { color: "#1b9e9a", action: "Prioritise groundwater assessment, a summer water budget and water-efficient irrigation.", check: "Well water levels and irrigation sources." },
+  5: { color: "#d9d9d9", action: "Routine monitoring.", check: "—" },
+  6: { color: "#f4e04d", action: "No rule applies; review case by case.", check: "—" },
+};
+const CROP_RULE_ORDER = [3, 4, 2, 1, 5, 6];
+
+const DRIVER_MEANING: Record<string, string> = {
+  zaid: "For an NGO this suggests more summer cropping, which needs water from wells or storage, so water planning should come first.",
+  rabi: "For an NGO this suggests more winter cropping on stored soil moisture or irrigation, so water sources should be checked before supporting it.",
+  kharif: "For an NGO this suggests a change in monsoon cropping, which depends mostly on rainfall, so rainfall in both years should be checked first.",
+};
+
+/** Section 5.4 decision rules, priority map, cautions and checks (no heading of its own). */
+function CropDecisions({ change, geometry }: { change: CropChange; geometry?: any }) {
+  const decisions = change.decisions, checks = change.checks;
+  if (!decisions) return null;
+  const ha = (value: number) => cropChangeHa(change, value);
+  const first = change.first_label, last = change.last_label;
+  const rows = CROP_RULE_ORDER.map(rule => decisions.rules.find(row => row.rule === rule)).filter((row): row is NonNullable<typeof row> => !!row && row.ha > 0);
+  const total = rows.reduce((sum, row) => sum + row.ha, 0);
+  const driverSeason = change.driver ? change.seasons.find(row => row.season === change.driver!.season) : undefined;
+  const priorityOf = (row: (typeof rows)[number]) => row.rule === 5 ? "Routine" : row.priority ?? "—";
+  const src = change.preview_url ? `${change.preview_url}?first=${change.first_year}&last=${change.last_year}&map=priority` : undefined;
+  const markers = decisions.patches.map(patch => ({ lon: patch.lon, lat: patch.lat, label: String(patch.n) }));
+  const between = checks?.zaid_intermediate ?? [];
+  const obs = checks?.observations;
+  const obsText = obs ? AGRI_SEASON_NAMES.map(([key, label]) => {
+    const a = obs[String(change.first_year)]?.[key], b = obs[String(change.last_year)]?.[key];
+    return a?.observations != null && b?.observations != null ? `${label} ${fmt(a.observations, 1)} and ${fmt(b.observations, 1)}${(a.months_without ?? 0) + (b.months_without ?? 0) ? ` (${a.months_without} and ${b.months_without} months with none)` : ""}` : null;
+  }) : [];
+  const obsDone = obsText.length > 0 && obsText.every(Boolean);
+  const checkRows: Array<[string, "Done" | "Not done" | "No data", string]> = [
+    ["Same season dates, greenness threshold and satellite source in both years", checks?.same_settings ? "Done" : "No data",
+      checks?.same_settings ? "Both maps come from one vegetation analysis with one set of season months, NDVI threshold and imagery source." : "Not recorded."],
+    ["Cloud-free images per season in each year", obsDone ? "Done" : "No data",
+      obsDone ? `Mean clear-sky observations per pixel, ${first} and ${last}: ${obsText.join("; ")}.` : "Monthly observation counts are not available."],
+    ["Rainfall in both years compared with normal", "No data", "The report holds rainfall for the assessment period only, not a long-term normal."],
+    ["Zaid result tested against a year in between", between.length ? "Done" : "No data",
+      between.length ? `Of the cropland that gained Zaid, ${fmt(Math.min(...between.map(row => row.green_pct)), 0)}–${fmt(Math.max(...between.map(row => row.green_pct)), 0)}% was green in Zaid in each year from ${between[0].label} to ${between[between.length - 1].label}, which suggests the gain is not limited to ${last}.` : "No Zaid gain, or no year in between, to test."],
+    ["20–30 Zaid-gain fields visited", "Not done", "No field records have been provided."],
+  ];
+  const provisional = checkRows.slice(0, 4).some(row => row[1] !== "Done");
+  return (
+    <>
+      <p className="report-runner-text">
+        {change.driver && driverSeason
+          ? <>The {change.driver.label} season drove the difference between the two years: {ha(driverSeason.gained_ha)} ({pctText(100 * driverSeason.gained_ha / change.compared_ha)} of compared cropland) became green in {change.driver.label}, while {ha(driverSeason.lost_ha)} stopped being green in it. {DRIVER_MEANING[change.driver.season]}</>
+          : "No season clearly drove the difference between the two years."}
+        {" "}<FigRef id="crop-decision-table" kind="Table" /> sorts every compared pixel into one pattern and suggests what to check first; <FigRef id="crop-decision-map" /> shows where.{provisional ? " These findings are provisional until the checks in " : ""}{provisional && <FigRef id="crop-decision-checks" kind="Table" />}{provisional ? " are complete." : ""}
+      </p>
+      <div className="report-table-wrap" data-ref="crop-decision-table">
+        <table className="report-table">
+          <caption>Change patterns and suggested actions, {first} to {last}</caption>
+          <thead><tr><th>Pattern</th><th>Area (ha, %)</th><th>Where</th><th>Suggested action</th><th>Check needed first</th><th>Priority</th></tr></thead>
+          <tbody>
+            {rows.map(row => (
+              <tr key={row.rule}>
+                <th><i className="report-pattern-key" style={{ background: CROP_RULES[row.rule].color }} />{row.label}</th>
+                <td>{fmt(row.ha, change.digits)} ({pctText(row.pct)})</td>
+                <td>{row.where ? `Mostly ${zonePhrase(row.where.zone).replace(" of the area", "")} (${pctText(row.where.share_pct, 0)} of this pattern)` : "—"}</td>
+                <td>{CROP_RULES[row.rule].action}</td>
+                <td>{CROP_RULES[row.rule].check}</td>
+                <td>{priorityOf(row)}</td>
+              </tr>
+            ))}
+            <tr><th>Total compared cropland</th><td>{fmt(Math.round(total * 10 ** change.digits) / 10 ** change.digits, change.digits)} (100%)</td><td colSpan={4} /></tr>
+          </tbody>
+        </table>
+        <p className="report-table-note">
+          Each pixel is assigned to one pattern only, in the order Kharif lost and Zaid gained; Rabi or Kharif lost; Rabi + Kharif became all three; Zaid gained; no change. Priority by share of compared cropland: High over {fmt(decisions.priority_cutoffs_pct.high_over, 0)}%, Medium {fmt(decisions.priority_cutoffs_pct.medium_from, 0)}–{fmt(decisions.priority_cutoffs_pct.high_over, 0)}%, Low under {fmt(decisions.priority_cutoffs_pct.medium_from, 0)}%; these cut-offs are our choice. &ldquo;Where&rdquo; names the ninth of the area holding most of each pattern.
+        </p>
+      </div>
+      <div className="report-keep-together report-panel-pair">
+        <div className="report-table-wrap">
+          <table className="report-table">
+            <caption>Largest patches for field visits</caption>
+            <thead><tr><th>No.</th><th>Pattern</th><th>Area (ha)</th><th>Latitude, longitude</th></tr></thead>
+            <tbody>
+              {decisions.patches.map(patch => (
+                <tr key={patch.n}><th>{patch.n}</th><td>{patch.label}</td><td>{fmt(patch.ha, 1)}</td><td>{fmt(patch.lat, 5)}, {fmt(patch.lon, 5)}</td></tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <div data-ref="crop-decision-map">
+          <MapFigure geometry={geometry} title={`Priority patterns for field checks, ${first} to ${last}`} src={src}
+            alt={`Map of change patterns and numbered field-visit patches, ${first} to ${last}`} hideLegend hideNotes compact markers={markers} />
+          <div className="report-shared-legend report-crop-priority-legend">
+            <MapLegend legend={{ title: "Pattern", items: [
+              ...CROP_RULE_ORDER.map(rule => ({ label: decisions.rules.find(row => row.rule === rule)?.label ?? "", color: CROP_RULES[rule].color })),
+              CROP_CHANGE_NO_DATA, { label: "Not cropland in both years, or patch under 0.5 ha: basemap shown", lineStyle: "hollow" },
+            ] }} />
+          </div>
+        </div>
+      </div>
+      <CombinedFigureNotes note={<>Same map frame as <FigRef id="crop-change-map" />. Patches smaller than {fmt(decisions.min_patch_ha, 1)} ha ({ha(decisions.small_patch_ha)} in all) are left off the map only; they are counted in <FigRef id="crop-decision-table" kind="Table" />. Numbers mark the {decisions.patches.length} largest patches of the four action patterns; coordinates are a point inside each patch.</>} sources={[SOURCES.ndvi, SOURCES.lulc]} />
+      <aside className="report-box report-box-data" aria-label="Do not decide from this map alone">
+        <div className="report-box-head"><Icon name="data" size={15} />Do not decide from this map alone</div>
+        <ul className="report-decision-list report-runner-text">
+          <li>Approving borewells or restricting water use needs groundwater levels and water-use data.</li>
+          <li>Claiming higher production or income: green in the season does not show yield or profit.</li>
+          <li>Crediting a scheme or project needs its dates, location and a comparison area.</li>
+        </ul>
+      </aside>
+      <div className="report-table-wrap" data-ref="crop-decision-checks">
+        <table className="report-table">
+          <caption>Checks before using these findings</caption>
+          <thead><tr><th>Check</th><th>Status</th><th>Evidence</th></tr></thead>
+          <tbody>
+            {checkRows.map(([check, status, evidence]) => <tr key={check}><th>{check}</th><td>{status}</td><td>{evidence}</td></tr>)}
+          </tbody>
+        </table>
+      </div>
+    </>
   );
 }
 
@@ -2195,6 +2608,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
   const [report, setReport] = useState<Report | null>(null);
   const [figureIndex, setFigureIndex] = useState<Array<{ id: string; num: string; title: string }>>([]);
   const [tableIndex, setTableIndex] = useState<Array<{ id: string; num: string; title: string }>>([]);
+  const [refLabels, setRefLabels] = useState<Record<string, string[]>>({});
   const request = useReportValue<Promise<Report>>();
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -2299,6 +2713,11 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
       const chapterCounters = new Map<string, { fig: number; tbl: number }>();
       const figures: Array<{ id: string; num: string; title: string }> = [];
       const tables: Array<{ id: string; num: string; title: string }> = [];
+      const refs: Record<string, string[]> = {};
+      const addRef = (element: HTMLElement, label: string) => {
+        const key = element.parentElement?.closest<HTMLElement>("[data-ref]")?.dataset.ref;
+        if (key) (refs[key] ??= []).push(label);
+      };
       const counterFor = (key: string) => {
         const counts = chapterCounters.get(key) ?? { fig: 0, tbl: 0 };
         chapterCounters.set(key, counts);
@@ -2307,6 +2726,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
 
       root.querySelectorAll<HTMLElement>("figure.report-chart, figure.report-map-figure, figure.report-stacked-share").forEach(figure => {
         if (figure.closest(".report-overview")) return;
+        if (figure.parentElement?.closest("figure.report-map-figure, figure.report-chart")) return;
         const chapterEl = figure.closest<HTMLElement>("[data-chapter-num]");
         if (!chapterEl) return;
         const chNum = chapterEl.dataset.chapterNum ?? "";
@@ -2318,6 +2738,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
         figure.dataset.figureLabel = `Figure ${label}`;
         const caption = figure.querySelector("figcaption");
         if (caption) caption.dataset.figureLabel = `Figure ${label}`;
+        addRef(figure, label);
         figures.push({ id: figure.id, num: `Figure ${label}`, title: caption?.textContent?.trim() || `Figure ${label}` });
       });
 
@@ -2332,11 +2753,13 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
         table.dataset.tableNum = label;
         const cap = table.querySelector("caption");
         if (cap) cap.dataset.tablePrefix = `Table ${label} · `;
+        addRef(table, label);
         tables.push({ id: table.id, num: `Table ${label}`, title: cap?.textContent?.trim() || `Table ${label}` });
       });
 
       setFigureIndex(prev => JSON.stringify(prev) === JSON.stringify(figures) ? prev : figures);
       setTableIndex(prev => JSON.stringify(prev) === JSON.stringify(tables) ? prev : tables);
+      setRefLabels(prev => JSON.stringify(prev) === JSON.stringify(refs) ? prev : refs);
     };
     updateIndex();
     const observer = new MutationObserver(updateIndex);
@@ -2365,6 +2788,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
      ================================================================= */
   const area = report?.modules.area_profile?.data ?? {};
   const terrain = report?.modules.terrain?.data ?? {};
+  const terrainDem = demMetadata(terrain.source);
   const climate = report?.modules.climate?.data ?? {};
   const soil = climate.soil_moisture ?? {};
   const vegetation = report?.modules.vegetation?.data ?? {};
@@ -2589,7 +3013,6 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
   const cropFallow = num(cropSummary?.fallow_km2);
   const cropMultiShare = share(cropMulti, cropland);
   const cropFallowShare = share(cropFallow, cropland);
-  const vegMulti = num(cropSummary?.vegetation_multi_season_km2);
   const cropChange = cropSummary?.change;
   const cropChangeText = cropChange
     ? Math.abs(cropChange.cropland_km2) < 0.005
@@ -2597,6 +3020,49 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
       : `Cropland ${cropChange.cropland_km2 > 0 ? "increased" : "decreased"} by ${areaText(Math.abs(cropChange.cropland_km2))} between ${cropChange.start_year} and ${cropChange.end_year}`
     : null;
   const cropMultiOnCropland = num(cropSummary?.multi_season_on_cropland_pct);
+
+  /* --- Crop seasons (section 5.3): Kharif / Rabi / Zaid combinations per agricultural year (June–May) --- */
+  const agriCrop = report?.crop_seasons ?? null;
+  const agriSummary = agriCrop?.summary;
+  const agriRows = rowsOf(agriCrop?.annual);
+  const hasAgri = !!agriSummary?.has_cropland && agriRows.some(row => (num(row.cropland_km2) ?? 0) > 0);
+  const agriLabel = agriSummary?.map_label as string | undefined;
+  const agriMapSrc = hasAgri && agriCrop?.preview_url && agriSummary?.map_year != null
+    ? `${agriCrop.preview_url}?year=${agriSummary.map_year}` : undefined;
+  const agriFallbackYears = (agriSummary?.fallback_years ?? []).filter(year => agriRows.some(row => row.year === year && row.cropland_km2 != null));
+  const agriMarkers = Object.fromEntries(agriFallbackYears.map(year => [agriYearLabel(year), " †"]));
+  const agriSeasons = agriSummary?.seasons ?? DEFAULT_AGRI_SEASONS;
+  const agriStart = agriSeasons.kharif?.[0] ?? 6;
+  const agriSeasonText = AGRI_SEASON_NAMES.map(([key, label]) => `${label} (${seasonMonthRange(agriSeasons[key])})`).join(", ");
+  const agriExampleYear = typeof agriSummary?.map_year === "number" ? agriSummary.map_year : 2023;
+  const agriCropland = num(agriSummary?.cropland_km2);
+  const agriMultiShare = num(agriSummary?.multi_season_pct);
+  const agriDominant = agriSummary?.dominant as { label: string; km2: number; pct: number | null } | undefined;
+  const agriSeasonArea = (key: string) => num(agriSummary?.[`${key}_km2`]);
+  const agriChange = agriSummary?.change as Row | undefined;
+  const cropChangeResult = report?.crop_change ?? null;
+  const topAction = cropChangeResult?.decisions?.rules.filter(row => [1, 2, 3, 4].includes(row.rule) && row.ha > 0).sort((a, b) => b.ha - a.ha)[0];
+  const cropChangeDecision = hasAgri && cropChangeResult && topAction
+    ? `Since ${cropChangeResult.first_label}, the largest change pattern on cropland is "${topAction.label}" (${fmt(topAction.ha, cropChangeResult.digits)} ha, ${pctText(topAction.pct)}); Section 5.4 lists what to check first and the patches to visit.`
+    : null;
+  const cropChangePoints = hasAgri && cropChangeResult && cropChangeResult.compared_ha > 0 ? cropChangeInsights(cropChangeResult) : null;
+  const agriChangeText = agriChange
+    ? Math.abs(agriChange.cropland_km2) < 0.005
+      ? `Cropland was essentially unchanged between ${agriChange.start_label} and ${agriChange.end_label}`
+      : `Cropland ${agriChange.cropland_km2 > 0 ? "grew" : "shrank"} by ${areaText(Math.abs(agriChange.cropland_km2))} between ${agriChange.start_label} and ${agriChange.end_label}, and cropland green in two or more seasons ${agriChange.multi_season_km2 >= 0 ? "rose" : "fell"} by ${areaText(Math.abs(agriChange.multi_season_km2))}`
+    : undefined;
+  // both crop charts share one y-axis: the largest cropland bar of either
+  const cropAxisMax = Math.max(0, ...[...cropRows, ...agriRows].map(row => num(row.cropland_km2) ?? 0)) || undefined;
+  const showCropSection = hasCrop || hasAgri;
+  const persistenceText = (
+    <p className="report-runner-text">
+      Annual persistence counts how many of the four calendar seasons each 10 m cell holds active green cover. Unlike the structural land cover in Chapter 2, it shows where vegetation is sustained through the year, which typically indicates irrigation, perennial vegetation or reliable soil moisture.
+      {showCropSection ? " Section 5.3 repeats the count on cropland only." : ""}
+    </p>
+  );
+  // whole-area multi-season share for the vegetation map year (section 5.2)
+  const vegMapRow = rowsOf(vegetation.annual).find(row => row.year === vegMapYear);
+  const vegMultiArea = vegMapRow ? ["double_seasons_km2", "triple_seasons_km2", "all_year_km2"].reduce((sum, key) => sum + (num(vegMapRow[key]) ?? 0), 0) : null;
 
   /* --- Findings & priorities --- */
   const executiveFindings = (report?.findings ?? []).slice(0, (report?.findings ?? []).some(finding => finding.rule_id === "CRP-01") ? 9 : 8).map(finding => ({
@@ -2673,7 +3139,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
     dominantLulc && `${dominantLulc.name} is the dominant land cover (${pctText(dominantLulcShare)} of the area in ${lastLulc?.year ?? "the latest year"})${dominantSoil ? `, largely on ${soilPhrase(dominantSoil.name)}` : ""}${dominantAquifer ? ` over ${dominantAquifer.name.toLowerCase()} aquifers` : ""}.`,
     relief != null && slopeRows.length > 0 && `The terrain is ${terrainIsGentle ? "gently sloping" : "strongly sloping"}, with ${fmt(relief, 0)} m of relief and ${pctText(steepShare)} of the area on slopes of 15% or more${corridorCount ? `; ${fmt(corridorCount, 0)} modelled corridors carry surface runoff` : ""}.`,
     annualRain != null && `Rainfall averages ${fmt(annualRain, 0)} mm a year${monsoonShare != null ? `, ${pctText(monsoonShare, 0)} of it between June and September` : ""}, so water availability is strongly seasonal.`,
-    vegPeakSeason && vegLowSeason && `Satellite-derived green cover averages ${pctText(share(vegMeanSeasonArea, aoiArea), 0)} of the area per season, from ${pctText(share(vegLowSeason.mean, aoiArea), 0)} in ${SEASON_PHRASE[vegLowSeason.season]} to ${pctText(share(vegPeakSeason.mean, aoiArea), 0)} in ${SEASON_PHRASE[vegPeakSeason.season]}${hasCrop && cropMultiShare != null ? `; ${pctText(cropMultiShare, 0)} of cropland stays green in two or more seasons` : ""}.`,
+    vegPeakSeason && vegLowSeason && `Satellite-derived green cover averages ${pctText(share(vegMeanSeasonArea, aoiArea), 0)} of the area per season, from ${pctText(share(vegLowSeason.mean, aoiArea), 0)} in ${SEASON_PHRASE[vegLowSeason.season]} to ${pctText(share(vegPeakSeason.mean, aoiArea), 0)} in ${SEASON_PHRASE[vegPeakSeason.season]}${hasAgri && agriMultiShare != null ? `; ${pctText(agriMultiShare, 0)} of cropland is green in two or more crop seasons (agricultural year ${agriLabel})` : hasCrop && cropMultiShare != null ? `; ${pctText(cropMultiShare, 0)} of cropland stays green in two or more seasons` : ""}.`,
     gwUnique.length > 0 && (gwInsideCount > 0
       ? `Groundwater is monitored at ${gwInsideCount} station(s) inside the boundary and further regional wells nearby.`
       : `Groundwater conditions can only be inferred from ${fmt(gwUnique.length, 0)} regional ${plural(gwUnique.length, "well")} outside the boundary.`),
@@ -2708,6 +3174,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
     ...(report?.landscape_water ? Object.entries(LITERATURE).filter(([id]) => !MODULE_LITERATURE_IDS.has(id) && id !== "fewsNetIndia")
       .map(([key, ref]) => ({ key, text: ref.text, url: "url" in ref ? ref.url : undefined })) : []),
     ...resolvedReferences.flatMap(({ match }) => match?.kind === "literature" ? [{ key: match.id, text: match.text, url: match.url }] : []),
+    ...(report?.modules.terrain?.status === "completed" ? terrainLiterature(terrainDem) : []),
   ].filter((ref, index, all) => all.findIndex(other => other.key === ref.key) === index)
     .sort((a, b) => a.text.localeCompare(b.text));
 
@@ -2726,7 +3193,8 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
   return (
     <ReportPrinting.Provider value={printing}>
     <ReportMapResources.Provider value={mapResources}>
-      <article ref={reportRef} id="report-top" className={`summary-report${printMode ? " is-print-route" : ""}`} style={{ "--report-panel-width": chartWidth ?? 600 } as CSSProperties}>
+    <ReportRefs.Provider value={refLabels}>
+      <article ref={reportRef} id="report-top" className={`summary-report${printMode ? " is-print-route" : " has-side-nav"}`} style={{ "--report-panel-width": chartWidth ?? 600 } as CSSProperties}>
         {/* before the report loads there is no section bar, so the export buttons sit above the content */}
         {!printMode && !report && exportActions}
 
@@ -2747,7 +3215,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
         {error && <div className="report-message is-error" role="alert"><span>{error}</span><button type="button" onClick={() => void load(true)}>Retry</button></div>}
 
         {report && <>
-          {!printMode && <ReportNav actions={exportActions} />}
+          {!printMode && <ReportNav actions={exportActions} revision={report} />}
 
           {/* ==================== COVER ==================== */}
           <section className="report-overview report-cover" aria-labelledby="report-overview-title">
@@ -3264,7 +3732,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
 
             <h4>3.2 Where water collects and flows</h4>
             <p className="report-runner-text">
-              The Topographic Wetness Index (TWI) highlights low, convergent hollows where water draining from upslope tends to accumulate; high classes show a topographic tendency to collect water, not confirmed waterlogging.
+              The Topographic Wetness Index (TWI; {LITERATURE.beven1979.cite}) highlights low, convergent hollows where water draining from upslope tends to accumulate; high classes show a topographic tendency to collect water, not confirmed waterlogging.
               {corridorCount != null ? ` Flow-accumulation modelling delineates ${fmt(corridorCount, 0)} potential runoff corridors${terrain.runoff?.longest_corridor?.aoi_length_km != null ? `, the longest ${fmt(terrain.runoff.longest_corridor.aoi_length_km)} km within the boundary` : ""}; these show where runoff would concentrate during intense rainfall, not observed perennial streams.` : " Runoff corridor modelling is not available for this run."}
               {" "}Read together, the two maps show where water is generated, where it travels, and where it may pond.
             </p>
@@ -3331,7 +3799,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
               ]} />
 
               <DataNoteBox
-                text="Terrain derivatives are computed from the 15 m Google GEM-15 DTM. Summary slope statistics are reported in degrees while slope classes are binned in percent. TWI and runoff networks represent static topographic potential without hydrological flow gauging."
+                text={`${demSentence(terrainDem)} ${TERRAIN_METHODS_SENTENCE} Summary slope statistics are reported in degrees while slope classes are binned in percent. TWI and runoff networks represent static topographic potential without hydrological flow gauging.`}
               />
 
             </ChapterClose>
@@ -3512,7 +3980,9 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
               vegMeanSeasonArea != null && `Vegetation covers an average of ${areaText(vegMeanSeasonArea)} (${pctText(share(vegMeanSeasonArea, aoiArea))} of the area) per season.`,
               vegPeakSeason?.mean != null && vegLowSeason?.mean != null && `Cover is highest in ${SEASON_PHRASE[vegPeakSeason.season]} at ${areaText(vegPeakSeason.mean)} (${pctText(share(vegPeakSeason.mean, aoiArea))}) and lowest in ${SEASON_PHRASE[vegLowSeason.season]} at ${areaText(vegLowSeason.mean)} (${pctText(share(vegLowSeason.mean, aoiArea))}).`,
               vegMonsoonCloudCaveat && `${vegPartialMonths} monthly composites have incomplete clear-sky coverage, concentrated in the cloudy monsoon, so monsoon cover is likely under-estimated.`,
-              hasCrop && cropMultiShare != null && `Within cropland, ${pctText(cropMultiShare, 0)} was green in two or more seasons in ${cropSummary?.map_year}${cropChangeText ? `; ${cropChangeText.charAt(0).toLowerCase()}${cropChangeText.slice(1)}` : ""}.`,
+              hasAgri && agriMultiShare != null
+                ? `Within cropland, ${pctText(agriMultiShare, 0)} was green in two or more crop seasons in agricultural year ${agriLabel}${agriDominant ? `, most commonly ${agriDominant.label}` : ""}${agriChangeText ? `; ${agriChangeText.charAt(0).toLowerCase()}${agriChangeText.slice(1)}` : ""}.`
+                : hasCrop && cropMultiShare != null && `Within cropland, ${pctText(cropMultiShare, 0)} was green in two or more seasons in ${cropSummary?.map_year}${cropChangeText ? `; ${cropChangeText.charAt(0).toLowerCase()}${cropChangeText.slice(1)}` : ""}.`,
               "NDVI-based cover tracks green photosynthetic activity, not a ground-validated crop or habitat map.",
             ]} />
 
@@ -3572,15 +4042,24 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
             )}
 
             <h4>5.2 Annual persistence</h4>
-            <p className="report-runner-text">
-              Annual persistence counts how many seasons each 10 m cell holds active green cover. Unlike the structural land cover in Chapter 2, it shows where vegetation is sustained through the year, which typically indicates irrigation, perennial vegetation or reliable soil moisture.
-              {crop ? " Crop intensity limits the same count to cells mapped as Crops in that year's land cover, so it separates repeated cropping (double or triple seasons) from trees and other perennial cover that also stay green." : ""}
-              {noCropland ? " No cells are mapped as Crops in the land cover, so crop intensity is not shown." : ""}
-            </p>
-            {(vegMapSrc || cropMapSrc) && (
+            {!(vegMapSrc || rowsOf(vegetation.annual).length > 0) && persistenceText}
+            {(vegMapSrc || rowsOf(vegetation.annual).length > 0) && (
               <div className="report-keep-together">
-                <div className="report-panel-pair report-map-pair">
-                  <MapFigure
+                {/* text above the chart on the left, map on the right */}
+                <div className="report-panel-pair report-chart-map-pair">
+                  <div className="report-text-chart-stack">
+                  {persistenceText}
+                  <MiniStackedChart
+                    title="Annual vegetation persistence by number of vegetated seasons"
+                    rows={rowsOf(vegetation.annual)}
+                    xKey="year"
+                    series={VEGETATION_INTENSITY.map(item => ({ ...item }))}
+                    totalArea={aoiArea}
+                    panelHeight={240}
+                    showLegend={false}
+                  />
+                  </div>
+                  {vegMapSrc && <MapFigure
                     geometry={report.aoi?.geometry}
                     title={`Vegetation intensity, ${vegMapYear ?? "latest year"}`}
                     src={vegMapSrc}
@@ -3588,91 +4067,152 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
                     hideLegend
                     hideNotes
                     compact
+                  />}
+                </div>
+                <IntensitySharedLegend includeNotCropland={false} />
+                <CombinedFigureNotes
+                  note={<>Stacked area of cells vegetated in 0–4 calendar seasons per year: winter (Jan–Feb), summer (Mar–May), monsoon (Jun–Sep) and post-monsoon (Oct–Dec). Bar height is the whole area; the map shows {vegMapYear ?? "the latest year"}. Clear-sky observation diagnostics are shown in Annex C.</>}
+                  sources={[SOURCES.ndvi]}
+                />
+              </div>
+            )}
+            {(showCropSection || noCropland) && <h4>5.3 Cropping intensity</h4>}
+            {(showCropSection || noCropland) && (
+              <p className="report-runner-text">
+                Cropping intensity repeats the season count on cells mapped as Crops in the land cover, which separates repeated cropping from trees and other perennial cover that also stay green. It is shown two ways: by the four calendar seasons of Section 5.2 (left), and by the three crop seasons of the agricultural year, {agriSeasonText} (right), where each cropland cell is coloured by the combination of crop seasons it was green in.
+                {noCropland ? " No cells are mapped as Crops in the land cover, so cropping intensity is not shown." : ""}
+              </p>
+            )}
+            {showCropSection && (cropMapSrc || agriMapSrc) && (
+              <div className="report-keep-together">
+                <div className="report-panel-pair report-map-pair">
+                  <MapFigure
+                    geometry={report.aoi?.geometry}
+                    title={`Crop intensity by calendar seasons, ${vegMapYear ?? "latest year"}`}
+                    src={cropMapSrc}
+                    alt="Crop intensity map by calendar seasons, cropland only"
+                    hideLegend
+                    hideNotes
+                    compact
                   />
                   <MapFigure
                     geometry={report.aoi?.geometry}
-                    title={`Crop intensity, ${vegMapYear ?? "latest year"} (cropland only)`}
-                    src={cropMapSrc}
-                    alt="Annual crop intensity map, cropland only"
+                    title={`Crop season combinations, agricultural year ${agriLabel ?? "latest"}`}
+                    src={agriMapSrc}
+                    alt="Map of Kharif, Rabi and Zaid crop season combinations, cropland only"
                     hideLegend
                     hideNotes
                     compact
                   />
                 </div>
-                <IntensitySharedLegend includeNotCropland={!!cropMapSrc} />
+                <div className="report-panel-pair report-legend-pair">
+                  <IntensitySharedLegend includeNotCropland />
+                  <AgriSharedLegend />
+                </div>
               </div>
             )}
-            <div className="report-panel-pair">
-              <MiniStackedChart
-                title="Annual vegetation persistence by number of vegetated seasons"
-                rows={rowsOf(vegetation.annual)}
-                xKey="year"
-                series={VEGETATION_INTENSITY.map(item => ({ ...item }))}
-                totalArea={aoiArea}
-                panelHeight={240}
-                showLegend={false}
-              />
-              {hasCrop && (
-                <MiniStackedChart
-                  title="Annual crop intensity by number of vegetated seasons"
-                  rows={cropRows}
-                  xKey="year"
-                  series={VEGETATION_INTENSITY.map(item => ({ ...item }))}
-                  // Same y-axis as the vegetation chart (the larger of the two), so crop bars sit inside it.
-                  totalArea={aoiArea}
-                  panelHeight={240}
-                  showLegend={false}
-                  markers={cropMarkers}
-                />
-              )}
-            </div>
-            {(vegMapSrc || rowsOf(vegetation.annual).length > 0) && (
+            {showCropSection && (
+              <div className="report-panel-pair">
+                {hasCrop && (
+                  <MiniStackedChart
+                    title="Crop intensity by number of vegetated calendar seasons"
+                    rows={cropRows}
+                    xKey="year"
+                    series={VEGETATION_INTENSITY.map(item => ({ ...item }))}
+                    totalArea={cropAxisMax}
+                    panelHeight={240}
+                    showLegend={false}
+                    markers={cropMarkers}
+                  />
+                )}
+                {hasAgri && (
+                  <MiniStackedChart
+                    title="Cropland by combination of crop seasons"
+                    rows={agriRows}
+                    xKey="label"
+                    xLabel="Agricultural year (June–May)"
+                    series={AGRI_CROP_COMBINATIONS}
+                    totalArea={cropAxisMax}
+                    panelHeight={240}
+                    showLegend={false}
+                    markers={agriMarkers}
+                  />
+                )}
+              </div>
+            )}
+            {showCropSection && (
               <CombinedFigureNotes
                 note={<>
-                  {hasCrop && <>Crop intensity = vegetation intensity within cells mapped as Crops in that year&apos;s land cover.{cropFallbackYears.length && cropFallbackMask != null ? ` ${cropFallbackYears.join(", ")} ${cropFallbackYears.length === 1 ? "uses" : "use"} the ${cropFallbackMask} land-cover mask because later land cover is not yet available (marked † in the crop chart).` : ""}{" "}</>}
-                  Stacked area of cells vegetated in 0–4 seasons per calendar year{hasCrop ? "; total bar height in the crop chart is cropland area" : ""}. Clear-sky observation diagnostics are shown in Annex C.
+                  Cropping intensity is vegetation persistence within cells mapped as Crops in the land cover: that year&apos;s map for calendar years, and the map of the year an agricultural year starts in for agricultural years. Bar height is cropland area, and both charts share one y-axis.
+                  {cropFallbackYears.length && cropFallbackMask != null ? ` ${cropFallbackYears.join(", ")} ${cropFallbackYears.length === 1 ? "uses" : "use"} the ${cropFallbackMask} land-cover map because later land cover is not yet available (marked †).` : ""}
+                  {agriFallbackYears.length ? ` Agricultural ${agriFallbackYears.length === 1 ? "year" : "years"} ${agriFallbackYears.map(agriYearLabel).join(", ")} ${agriFallbackYears.length === 1 ? "uses" : "use"} an earlier land-cover map (marked †).` : ""}
+                  {" "}A crop season without any clear-sky observation counts as not cropped, so cloudy monsoons can under-count Kharif.
+                  <br />
+                  <strong>Agricultural year:</strong> runs from June to May and is named after both calendar years it spans, so its Rabi season crosses the turn of the year. Example: agricultural year {agriYearLabel(agriExampleYear)} covers Kharif {agriSeasonPeriod(agriExampleYear, agriSeasons.kharif ?? [], agriStart)}, Rabi {agriSeasonPeriod(agriExampleYear, agriSeasons.rabi ?? [], agriStart)} and Zaid {agriSeasonPeriod(agriExampleYear, agriSeasons.zaid ?? [], agriStart)}; a field green with a monsoon crop in August {agriExampleYear} and a winter crop in January {agriExampleYear + 1} counts as &ldquo;Rabi + Kharif&rdquo; in {agriYearLabel(agriExampleYear)}. Only agricultural years whose twelve months fall inside the assessment period are shown.
                 </>}
-                sources={hasCrop ? [SOURCES.ndvi, SOURCES.lulc] : [SOURCES.ndvi]}
+                sources={[SOURCES.ndvi, SOURCES.lulc]}
               />
             )}
-            {hasCrop && vegMapYear != null ? (
-              <InsightBlock
-                observation={`In ${cropSummary?.map_year}, ${areaText(vegMulti)} (${pctText(share(vegMulti, aoiArea), 0)}) of the area was vegetated in two or more seasons. Within cropland (${areaText(cropland)}), ${areaText(cropMulti)} (${pctText(cropMultiShare, 0)}) was green in two or more seasons and ${areaText(cropFallow)} (${pctText(cropFallowShare, 0)}) in none.${cropChangeText ? ` ${cropChangeText}.` : ""}`}
-                interpretation={
-                  <>
-                    {cropMultiOnCropland != null && cropMultiOnCropland >= 50
-                      ? "Most multi-season vegetation is on cropland, which suggests repeated cropping, likely supported by irrigation or residual soil moisture."
-                      : "Most multi-season vegetation is not on cropland, which suggests perennial cover such as trees rather than repeated cropping."}
-                    {cropSummary?.cropping_intensity_pct != null
-                      ? ` Cultivated cropland stays green for an average of ${fmt(cropSummary.cropping_intensity_pct / 100, 1)} of the four seasons.`
-                      : ""}
-                    <br />
-                    {"Note: NDVI seasons are not confirmed crop cycles, and a long-duration crop such as sugarcane can show as \"Triple seasons\" or \"All year\"."}
-                  </>
-                }
-                relevance="Double- and triple-season cropland marks where water demand runs beyond the monsoon. Single-season and fallow cropland is where multi-season expansion would depend on new water. Confirm with field crop calendars and irrigation sources before targeting."
-              />
-            ) : (
-              <InsightBlock
-                observation={vegPeakSeason && vegLowSeason ? `Green cover ranges from ${pctText(share(vegLowSeason.mean, aoiArea), 0)} (${SEASON_SHORT[vegLowSeason.season].toLowerCase()}) to ${pctText(share(vegPeakSeason.mean, aoiArea), 0)} (${SEASON_SHORT[vegPeakSeason.season].toLowerCase()}) of the area.` : undefined}
-                interpretation={vegMonsoonCloudCaveat
-                  ? "Vegetation activity is strongly seasonal. The monsoon low is likely to reflect cloud-limited observations rather than a real loss of cover; the post-monsoon peak is the more reliable indicator of the growing season."
-                  : "Vegetation activity is strongly seasonal and follows the rainfall and soil-moisture cycle."}
-                relevance="Vegetation monitoring should compare like-for-like seasons across years, so that normal seasonal swings, or cloud-related gaps, are not mistaken for degradation."
-              />
+            {hasAgri && cropChangeResult && cropChangeResult.compared_ha > 0 && (
+              <CropChangeSection change={cropChangeResult} seasonsPreviewUrl={agriCrop?.preview_url}
+                geometry={report.aoi?.geometry} agriSeasons={agriSeasons} />
             )}
+
+            {/* one insight for chapter 5: whole area (5.2) and cropland (5.3), as bullets; section 5.4 adds its points */}
+            <InsightBlock
+              observation={bullets([
+                vegMultiArea != null && vegMapYear != null && `Whole area, ${vegMapYear}: ${areaText(vegMultiArea)} (${pctText(share(vegMultiArea, aoiArea), 0)}) vegetated in two or more seasons.`,
+                vegPeakSeason && vegLowSeason && `Green cover ranges from ${pctText(share(vegLowSeason.mean, aoiArea), 0)} of the area (${SEASON_SHORT[vegLowSeason.season].toLowerCase()}) to ${pctText(share(vegPeakSeason.mean, aoiArea), 0)} (${SEASON_SHORT[vegPeakSeason.season].toLowerCase()}).`,
+                ...(hasAgri ? [
+                  `Cropland, agricultural year ${agriLabel}: ${areaText(agriCropland)}, of which ${areaText(num(agriSummary?.cropped_km2))} (${pctText(num(agriSummary?.cropped_pct), 0)}) was green in at least one crop season.`,
+                  `By crop season: Kharif ${areaText(agriSeasonArea("kharif"))} (${pctText(num(agriSummary?.kharif_pct), 0)}), Rabi ${areaText(agriSeasonArea("rabi"))} (${pctText(num(agriSummary?.rabi_pct), 0)}), Zaid ${areaText(agriSeasonArea("zaid"))} (${pctText(num(agriSummary?.zaid_pct), 0)}).`,
+                  `${pctText(agriMultiShare, 0)} of cropland was green in two or more crop seasons${agriDominant ? `; ${agriDominant.label} was the most common pattern (${pctText(agriDominant.pct, 0)})` : ""}. ${pctText(num(agriSummary?.fallow_pct), 0)} was green in none.`,
+                  agriChangeText && `${agriChangeText}.`,
+                  ...(cropChangePoints ? cropChangePoints.observation : []),
+                ] : hasCrop ? [
+                  `Cropland, ${cropSummary?.map_year}: ${areaText(cropMulti)} of ${areaText(cropland)} (${pctText(cropMultiShare, 0)}) green in two or more seasons; ${areaText(cropFallow)} (${pctText(cropFallowShare, 0)}) in none.`,
+                  cropChangeText && `${cropChangeText}.`,
+                ] : []),
+              ])}
+              interpretation={bullets([
+                vegMonsoonCloudCaveat
+                  ? "Vegetation is strongly seasonal; the monsoon low is likely to reflect cloud-limited observations rather than a real loss of cover, so the post-monsoon peak is the more reliable growing-season signal."
+                  : "Vegetation is strongly seasonal and follows the rainfall and soil-moisture cycle; cells green in three or four seasons are where water lasts beyond the monsoon.",
+                cropMultiOnCropland != null && (cropMultiOnCropland >= 50
+                  ? "Most multi-season vegetation is on cropland, so repeated cropping drives year-round greenness."
+                  : "Most multi-season vegetation lies outside cropland, in trees and other perennial cover."),
+                hasAgri && ((agriSeasonArea("rabi") ?? 0) > 0 && (agriSeasonArea("rabi") ?? 0) >= 0.5 * (agriSeasonArea("kharif") ?? 0)
+                  ? "A Rabi area comparable to Kharif points to substantial post-monsoon cropping, usually on irrigation or residual soil moisture."
+                  : "Cropping is mainly Kharif, which suggests largely rain-fed agriculture with little post-monsoon water."),
+                hasAgri && (num(agriSummary?.zaid_pct) ?? 0) >= 5 && "Zaid cropping in the hot, dry months almost always relies on irrigation from wells or stored water.",
+                hasAgri && num(agriSummary?.cropping_intensity_pct) != null && `Cropping-intensity index ${fmt(num(agriSummary?.cropping_intensity_pct), 0)}% (100% = every cropped cell green in one season, 300% = in all three).`,
+                ...(cropChangePoints ? cropChangePoints.interpretation : []),
+                showCropSection && `NDVI seasons are not confirmed crop cycles; a long-duration crop such as sugarcane can show as ${hasAgri ? "\"Rabi + Zaid + Kharif\"" : "\"Triple seasons\" or \"All year\""}.`,
+              ])}
+              relevance={bullets([
+                "Compare like-for-like seasons across years, so normal seasonal swings or cloud gaps are not mistaken for degradation.",
+                hasAgri && "Rabi and Zaid cropland marks where crops draw on groundwater or stored water after the monsoon.",
+                hasAgri && "Kharif-only and no-crop cropland is where a second crop would depend on new water.",
+                !hasAgri && hasCrop && "Double- and triple-season cropland marks where water demand runs beyond the monsoon.",
+                ...(cropChangePoints ? cropChangePoints.relevance : []),
+                showCropSection && "Confirm with field crop calendars and irrigation sources before targeting.",
+              ])}
+            />
 
             <ChapterClose>
               <DecisionsBox lines={[
+                cropChangeDecision,
                 vegLowSeason && !vegMonsoonCloudCaveat && `The drop in green cover during ${SEASON_PHRASE[vegLowSeason.season]} marks the period of greatest forage and moisture scarcity.`,
                 vegMonsoonCloudCaveat && "Seasonal comparisons involving the monsoon should be read alongside observation coverage; field crop calendars will clarify actual monsoon cropping.",
-                hasCrop
-                  ? "Cropland vegetated in three or four seasons on the crop-intensity map may indicate irrigation access or reliable soil moisture and merits field confirmation; single-season and fallow cropland would need new water for a second crop."
-                  : "Areas vegetated in three or four seasons may indicate irrigation access or reliable soil moisture and merit field confirmation.",
+                hasAgri
+                  ? "Cropland green in Rabi or Zaid on the crop-season map may indicate irrigation access or reliable soil moisture and merits field confirmation; Kharif-only and no-crop cropland would need new water for a second crop."
+                  : hasCrop
+                    ? "Cropland vegetated in three or four seasons on the crop-intensity map may indicate irrigation access or reliable soil moisture and merits field confirmation; single-season and fallow cropland would need new water for a second crop."
+                    : "Areas vegetated in three or four seasons may indicate irrigation access or reliable soil moisture and merit field confirmation.",
               ]} />
 
               <DataNoteBox
-                text={`Vegetation metrics use consistent seasonal NDVI thresholds across ${yearSpan(vegetation.years) ?? "the assessment period"}. ${vegPartialMonths ? `${vegPartialMonths} monthly composites have partial or no valid clear-sky coverage${hasCrop ? "; monsoon cloud gaps also lower monsoon detections on cropland" : ""}.` : "Cloud cover can reduce valid observations in individual months."}${hasCrop ? ` Crop intensity uses the Crops land-cover class only${cropFallbackYears.length && cropFallbackMask != null ? `; ${cropFallbackYears.join(", ")} ${cropFallbackYears.length === 1 ? "uses" : "use"} the ${cropFallbackMask} land-cover mask` : ""}. Land cover is sampled onto the 10 m vegetation grid by nearest neighbour.` : ""}`}
+                text={`Vegetation metrics use consistent seasonal NDVI thresholds across ${yearSpan(vegetation.years) ?? "the assessment period"}. ${vegPartialMonths ? `${vegPartialMonths} monthly composites have partial or no valid clear-sky coverage${showCropSection ? "; monsoon cloud gaps also lower monsoon and Kharif detections on cropland" : ""}.` : "Cloud cover can reduce valid observations in individual months."}${showCropSection ? ` Cropping intensity uses the Crops land-cover class only${cropFallbackYears.length && cropFallbackMask != null ? `; ${cropFallbackYears.join(", ")} ${cropFallbackYears.length === 1 ? "uses" : "use"} the ${cropFallbackMask} land-cover mask` : ""}. Crop seasons follow agricultural years (June–May): ${agriSeasonText}. Land cover is sampled onto the 10 m vegetation grid by nearest neighbour.` : ""}`}
               />
 
             </ChapterClose>
@@ -3923,8 +4463,8 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
 
             {report.water_cycle && report.water_cycle.variables.length > 1 && <>
               <h5>Rainfall, soil moisture, surface water and groundwater compared</h5>
-              {waterCycleSeasonInsight(report.water_cycle) && <p className="report-runner-text">{waterCycleSeasonInsight(report.water_cycle)}</p>}
-              <WaterCycleSeasonsFigure cycle={report.water_cycle} />
+              {waterCycleSeasonInsight(report.water_cycle, agriSeasons) && <p className="report-runner-text">{waterCycleSeasonInsight(report.water_cycle, agriSeasons)}</p>}
+              <WaterCycleSeasonsFigure cycle={report.water_cycle} seasons={agriSeasons} />
               <p className="report-runner-text">
                 {(() => {
                   const vars = report.water_cycle!.variables;
@@ -4078,11 +4618,12 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
                   <tr><th>Land cover</th><td><a href={SOURCES.lulc.url} target="_blank" rel="noreferrer">{SOURCES.lulc.label}</a></td><td>Satellite observation (classified)</td><td>10 m</td><td>{yearSpan(area.years) ?? "Not available"}</td><td>Supervised optical classification</td></tr>
                   <tr><th>Administrative boundaries</th><td><a href={DATASETS.survey_of_india.url} target="_blank" rel="noreferrer">{DATASETS.survey_of_india.name}</a></td><td>Administrative boundary reference</td><td>Vector</td><td>Static</td><td>Boundary overlay and administrative-unit locators</td></tr>
                   <tr><th>Soils &amp; aquifers</th><td><a href={SOURCES.aquifer.url} target="_blank" rel="noreferrer">India-WRIS / CGWB</a></td><td>Mapped survey (regional)</td><td>Polygon</td><td>Static</td><td>Vector clip &amp; area tabulation</td></tr>
-                  <tr><th>Terrain &amp; runoff</th><td><a href={SOURCES.dtm.url} target="_blank" rel="noreferrer">Google GEM-15 DTM</a></td><td>Modelled (derived)</td><td>15 m</td><td>Static</td><td>D8 flow accumulation, slope &amp; TWI</td></tr>
+                  <tr><th>Terrain &amp; runoff</th><td><a href={SOURCES.dtm.url} target="_blank" rel="noreferrer">Google GEM-15 DTM</a>{isHybrid(terrainDem) && <>{" + "}<a href={SOURCES.copernicusDem.url} target="_blank" rel="noreferrer">Copernicus GLO-30</a> gap fill</>}</td><td>Modelled (derived)</td><td>{isHybrid(terrainDem) ? "15 m (30 m in filled gaps)" : "15 m"}</td><td>Static</td><td>{isHybrid(terrainDem) ? `Hybrid DEM ${demShares(terrainDem).map(share => `${share.label} ${formatShare(share.pct)}`).join(", ")}; ` : ""}D8 flow accumulation, slope &amp; TWI</td></tr>
                   <tr><th>Rainfall &amp; temperature</th><td><a href={SOURCES.era5.url} target="_blank" rel="noreferrer">Copernicus ERA5 / ERA5-Land</a></td><td>Reanalysis</td><td>~25 / 11 km</td><td>{periodText}</td><td>Area-weighted gridded reanalysis</td></tr>
                   <tr><th>Soil moisture</th><td><a href={SOURCES.era5Land.url} target="_blank" rel="noreferrer">Copernicus ERA5-Land</a></td><td>Reanalysis</td><td>~11 km</td><td>{periodText}</td><td>Volumetric water content by depth</td></tr>
                   <tr><th>Vegetation</th><td><a href={SOURCES.ndvi.url} target="_blank" rel="noreferrer">Sentinel-2 / TerraPulse NDVI</a></td><td>Derived indicator</td><td>10 m</td><td>{yearSpan(vegetation.years) ?? "Not available"}</td><td>Seasonal NDVI thresholding</td></tr>
                   {hasCrop && <tr><th>Crop intensity</th><td><a href={SOURCES.ndvi.url} target="_blank" rel="noreferrer">Sentinel-2 / TerraPulse NDVI</a> × <a href={SOURCES.lulc.url} target="_blank" rel="noreferrer">ESRI 10 m Land Cover</a></td><td>Derived indicator</td><td>10 m</td><td>{yearSpan(cropRows.filter(row => row.cropland_km2 != null).map(row => row.year)) ?? "Not available"}{cropFallbackYears.length && cropFallbackMask != null ? ` (${cropFallbackYears.join(", ")} ${cropFallbackYears.length === 1 ? "uses" : "use"} ${cropFallbackMask} mask)` : ""}</td><td>Seasonal NDVI persistence masked to Crops class</td></tr>}
+                  {hasAgri && <tr><th>Crop season combinations</th><td><a href={SOURCES.ndvi.url} target="_blank" rel="noreferrer">Sentinel-2 / TerraPulse NDVI</a> × <a href={SOURCES.lulc.url} target="_blank" rel="noreferrer">ESRI 10 m Land Cover</a></td><td>Derived indicator</td><td>10 m</td><td>{agriRows.length ? `${agriRows[0].label} to ${agriRows[agriRows.length - 1].label}` : "Not available"}</td><td>Kharif / Rabi / Zaid NDVI seasons per agricultural year (June–May), masked to Crops class</td></tr>}
                   <tr><th>Surface water</th><td><a href={SOURCES.water.url} target="_blank" rel="noreferrer">Google Dynamic World</a></td><td>Satellite observation (classified)</td><td>10 m</td><td>{yearSpan(water.years) ?? "Not available"}</td><td>Seasonal water probability composite</td></tr>
                   <tr><th>Groundwater depth</th><td><a href={SOURCES.groundwater.url} target="_blank" rel="noreferrer">India-WRIS / CGWB network</a></td><td>Direct measurement (regional points)</td><td>Point</td><td>{gwPeriod ?? "Not available"}</td><td>Screened depth below ground (m bgl)</td></tr>
                   {rowsOf(groundwater.monthly).length > 0 && <tr><th>Groundwater elevation</th><td><a href={SOURCES.groundwater.url} target="_blank" rel="noreferrer">India-WRIS / CGWB network</a></td><td>Interpolated surface</td><td>Point → surface</td><td>{gwPeriod ?? "Not available"}</td><td>Inverse-distance-weighted interpolation (m AMSL)</td></tr>}
@@ -4134,6 +4675,8 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
                 </table>
               </div>
             </>}
+
+            {isHybrid(terrainDem) && <HybridDemMethod className="report-runner-text" />}
 
             {report.landscape_water && <>
               <h5>How candidate zones for water structures are identified</h5>
@@ -4270,6 +4813,7 @@ export default function SummaryReport({ batchId, revision, printAfterLoad = fals
           </footer>
         </>}
       </article>
+    </ReportRefs.Provider>
     </ReportMapResources.Provider>
     </ReportPrinting.Provider>
   );

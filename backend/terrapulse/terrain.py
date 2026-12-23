@@ -1,4 +1,4 @@
-"""GEM-15 raster assembly and terrain derivative production."""
+"""Elevation (hybrid DEM or GEM-15) assembly and terrain derivative production."""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
@@ -93,9 +93,14 @@ def build_processing_grid(
     return TerrainGrid(crs, transform, width, height, aoi_mask, projected)
 
 
-def assemble_dtm(windows, grid: TerrainGrid) -> tuple[np.ndarray, np.ndarray]:
-    """Warp source-aligned windows to the AOI's 15 m UTM grid, preserving valid source pixels."""
+def assemble_dtm(windows, grid: TerrainGrid, with_source: bool = False):
+    """Warp source-aligned windows to the AOI's 15 m UTM grid, preserving valid source pixels.
+
+    Returns (elevation, valid), or with with_source (elevation, valid, source codes or None). Where windows of
+    two GEM-15 items overlap, an original GEM-15 pixel wins over a filled one."""
     elevation = np.full((grid.height, grid.width), np.nan, dtype=np.float32)
+    has_source = with_source and bool(windows) and all(w.source is not None for w in windows)
+    source_codes = np.zeros((grid.height, grid.width), dtype=np.uint8) if has_source else None
     for window in windows:
         source = window.values.filled(np.nan).astype(np.float32, copy=False)
         # Warp only the part of the AOI grid this window can reach; warping all of it for every 1 km
@@ -121,12 +126,33 @@ def assemble_dtm(windows, grid: TerrainGrid) -> tuple[np.ndarray, np.ndarray]:
             init_dest_nodata=True,
         )
         fill = ~np.isfinite(target) & np.isfinite(warped)
+        if source_codes is not None:
+            codes = np.zeros(target.shape, dtype=np.uint8)
+            reproject(
+                source=np.asarray(window.source, dtype=np.uint8),
+                destination=codes,
+                src_transform=window.transform,
+                src_crs=window.crs,
+                src_nodata=0,
+                dst_transform=grid.transform @ rasterio.Affine.translation(col0, row0),
+                dst_crs=grid.crs,
+                dst_nodata=0,
+                resampling=Resampling.nearest,
+                init_dest_nodata=True,
+            )
+            target_codes = source_codes[row0:row1, col0:col1]
+            fill |= np.isfinite(warped) & (codes == 1) & (target_codes > 1)   # 1 = original GEM-15
+            target_codes[fill] = np.where(codes[fill] > 0, codes[fill], 3)   # edge pixel: an interpolated value
         target[fill] = warped[fill]
     valid = np.isfinite(elevation)
     if not valid.any():
-        raise ValueError("GEM-15 source windows contain no valid elevation pixels for this AOI")
+        raise ValueError("Elevation source windows contain no valid elevation pixels for this AOI")
     if not np.any(valid & grid.aoi_mask):
-        raise ValueError("GEM-15 source windows do not cover the selected AOI")
+        raise ValueError("Elevation source windows do not cover the selected AOI")
+    if with_source:
+        if source_codes is not None:
+            source_codes[~valid] = 0
+        return elevation, valid, source_codes
     return elevation, valid
 
 
@@ -213,12 +239,12 @@ def derive_terrain_products(
     }
 
 
-def fetch_terrain_windows(geometry, national_grid, data_dir, progress=lambda *_args: None):
-    """Fetch the same GEM-15 AOI and context windows used for terrain analysis."""
-    from .terrain_source import (
-        Gem15Catalog,
-        TerrainCellStore,
-    )
+def fetch_terrain_windows(geometry, national_grid, data_dir, progress=lambda *_args: None, store=None, dem=None):
+    """Fetch the AOI and context elevation windows used for terrain analysis.
+
+    `store` reads one cell (default: the store `dem` selects, normally the hybrid DEM cache)."""
+    from .dem_cache import make_terrain_store
+    from .terrain_source import Gem15Catalog
 
     preliminary = build_processing_grid(geometry)
     inverse = Transformer.from_crs(preliminary.crs, 4326, always_xy=True)
@@ -271,7 +297,7 @@ def fetch_terrain_windows(geometry, national_grid, data_dir, progress=lambda *_a
     def intersects(left, right):
         return left[0] <= right[2] and left[2] >= right[0] and left[1] <= right[3] and left[3] >= right[1]
 
-    store = TerrainCellStore(data_dir, national_grid)
+    store = store if store is not None else make_terrain_store(data_dir, national_grid, dem)
     cell_transformer = Transformer.from_crs(national_grid.crs, 4326, always_xy=True)
     requests = []
     total = max(1, len(cells) * len(items))
@@ -302,13 +328,17 @@ def fetch_terrain_windows(geometry, national_grid, data_dir, progress=lambda *_a
     return grid, windows, items
 
 
-def process_terrain_aoi(geometry, national_grid, data_dir, progress=lambda *_args: None) -> dict:
-    """Fetch cached GEM-15 cell windows and calculate products for a WGS84 AOI."""
+def process_terrain_aoi(geometry, national_grid, data_dir, progress=lambda *_args: None, dem=None) -> dict:
+    """Load the cached (hybrid) DEM for a WGS84 AOI and calculate terrain products from it."""
+    from .dem_cache import get_dem
+    from .dem_sources import COPERNICUS_ATTRIBUTION, COPERNICUS_LICENSE
     from .terrain_source import GEM15_ATTRIBUTION, GEM15_DATASET, GEM15_LICENSE, GEM15_VERSION, GEM15_VERTICAL_DATUM
 
-    grid, windows, items = fetch_terrain_windows(geometry, national_grid, data_dir, progress)
-    elevation, valid = assemble_dtm(windows, grid)
+    loaded = get_dem(geometry, national_grid, data_dir, dem, progress)
+    grid, elevation, valid, items = loaded["grid"], loaded["elevation"], loaded["valid"], loaded["items"]
     products = derive_terrain_products(elevation, valid, grid)
+    if loaded["source"] is not None:
+        products["rasters"]["dem_source"] = loaded["source"].astype(np.int8)
     geographic_transform = Transformer.from_crs(grid.crs, 4326, always_xy=True)
     contour_features = []
     for level, line in products.pop("contours"):
@@ -335,12 +365,16 @@ def process_terrain_aoi(geometry, national_grid, data_dir, progress=lambda *_arg
         "type": "FeatureCollection",
         "features": contour_features,
     }
+    dem_metadata = loaded["metadata"]
+    hybrid = dem_metadata["dem_source"] == "hybrid"
     products["metadata"] = {
-        "dataset": GEM15_DATASET,
-        "version": GEM15_VERSION,
-        "license": GEM15_LICENSE,
-        "attribution": GEM15_ATTRIBUTION,
+        "dataset": dem_metadata["dataset"],
+        "version": dem_metadata["processing_version"] if hybrid else GEM15_VERSION,
+        "license": GEM15_LICENSE + (f"; {COPERNICUS_LICENSE}" if hybrid else ""),
+        "attribution": GEM15_ATTRIBUTION + (f". {COPERNICUS_ATTRIBUTION}" if hybrid else ""),
         "vertical_datum": GEM15_VERTICAL_DATUM,
+        "dem": dem_metadata,
+        "primary_dataset": f"{GEM15_DATASET} {GEM15_VERSION}",
         "source_items": [
             {"id": source_item.item_id, "updated": source_item.updated}
             for source_item in items

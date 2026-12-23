@@ -228,6 +228,8 @@ def test_terrain_aoi_orchestrates_context_cells_and_products(gem15_source, monke
     from shapely.geometry import box
     from terrapulse.terrain import fetch_terrain_windows, process_terrain_aoi
     from terrapulse.terrain_source import TerrainCellStore, TerrainWindow
+    from terrapulse.dem_cache import DemSettings
+    gem15_only = DemSettings(source="gem15")
 
     longitude, latitude = settings.region.center_lonlat
     geometry = box(longitude - 0.002, latitude - 0.002, longitude + 0.002, latitude + 0.002)
@@ -253,13 +255,14 @@ def test_terrain_aoi_orchestrates_context_cells_and_products(gem15_source, monke
     with monkeypatch.context() as context:
         context.setattr("terrapulse.terrain.derive_terrain_products",
                         lambda *_args: pytest.fail("DEM preparation must not calculate terrain derivatives"))
-        terrain_grid, windows, items = fetch_terrain_windows(geometry, grid, settings.data_dir)
+        terrain_grid, windows, items = fetch_terrain_windows(geometry, grid, settings.data_dir, dem=gem15_only)
         assert windows and items == [item]
         assert terrain_grid.aoi_mask.any()
     progress = []
     products = process_terrain_aoi(
         geometry, grid, settings.data_dir,
         lambda done, total, label: progress.append((done, total, label)),
+        dem=gem15_only,
     )
 
     assert products["summary"]["valid_aoi_pct"] == 100

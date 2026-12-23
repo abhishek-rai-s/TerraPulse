@@ -49,14 +49,29 @@ def active_manifest(data_dir: Path) -> dict:
                 or not isinstance(layer.get("key_fields"), list)
                 or not all(isinstance(field, str) for field in layer["key_fields"])):
             raise ValueError(f"The active administrative-boundary manifest has invalid fields for {layer_id}")
-    return {**manifest, "url": f"/api/boundaries/tiles/{version}.pmtiles"}
+    extra = {}
+    if "parent_names" in manifest:
+        if manifest["parent_names"] != f"{version}.parents.json":
+            raise ValueError("The active administrative-boundary manifest has an invalid parent names file")
+        parent_names_path(data_dir, version)
+        extra["parent_names_url"] = f"/api/boundaries/tiles/{version}.parents.json"
+    return {**manifest, "url": f"/api/boundaries/tiles/{version}.pmtiles", **extra}
 
 
-def archive_path(data_dir: Path, version: str) -> Path:
+def _versioned_file(data_dir: Path, version: str, suffix: str) -> Path:
     if not VERSION_PATTERN.fullmatch(version):
         raise FileNotFoundError(version)
     directory = archive_directory(data_dir).resolve()
-    path = (directory / f"{version}.pmtiles").resolve()
+    path = (directory / f"{version}{suffix}").resolve()
     if path.parent != directory or not path.is_file():
         raise FileNotFoundError(path)
     return path
+
+
+def archive_path(data_dir: Path, version: str) -> Path:
+    return _versioned_file(data_dir, version, ".pmtiles")
+
+
+def parent_names_path(data_dir: Path, version: str) -> Path:
+    """Sub-district names for village popups, written next to the archive of the same version."""
+    return _versioned_file(data_dir, version, ".parents.json")

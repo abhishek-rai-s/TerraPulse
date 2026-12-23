@@ -332,7 +332,7 @@ describe("Summary report view", () => {
     }
   });
 
-  it("lays out section 5.2 as two maps, one shared legend and two charts on a shared axis", async () => {
+  it("lays out 5.2 as chart beside map and 5.3 as two crop maps over two crop charts on one axis", async () => {
     const annual = [
       { year: 2025, no_season_km2: 4, single_season_km2: 3, double_seasons_km2: 3, triple_seasons_km2: 1, all_year_km2: 1 },
       { year: 2026, no_season_km2: 3, single_season_km2: 4, double_seasons_km2: 3, triple_seasons_km2: 1, all_year_km2: 1 },
@@ -340,6 +340,10 @@ describe("Summary report view", () => {
     const cropAnnual = [
       { year: 2025, mask_year: 2025, mask_fallback: false, no_season_km2: 1, single_season_km2: 2, double_seasons_km2: 2, triple_seasons_km2: 0, all_year_km2: 0, no_data_km2: 0, cropland_km2: 5 },
       { year: 2026, mask_year: 2025, mask_fallback: true, no_season_km2: 1, single_season_km2: 1, double_seasons_km2: 3, triple_seasons_km2: 0, all_year_km2: 0, no_data_km2: 0, cropland_km2: 5 },
+    ];
+    const agriAnnual = [
+      { year: 2024, label: "2024-25", mask_year: 2024, mask_fallback: false, no_crop_km2: 1, kharif_only_km2: 2, kharif_rabi_km2: 3, no_data_km2: 0, cropland_km2: 6 },
+      { year: 2025, label: "2025-26", mask_year: 2025, mask_fallback: false, no_crop_km2: 1, kharif_only_km2: 1, kharif_rabi_km2: 2, rabi_zaid_km2: 1, no_data_km2: 0, cropland_km2: 5 },
     ];
     const report = {
       ...sampleReport, aoi: { ...sampleReport.aoi, area_km2: 12 },
@@ -356,29 +360,154 @@ describe("Summary report view", () => {
           change: { start_year: 2017, end_year: 2025, cropland_km2: -0.5, multi_season_km2: 0.2 },
         },
       },
+      crop_seasons: {
+        annual: agriAnnual, preview_url: "/api/reports/batch-1/crop-seasons/preview",
+        summary: {
+          has_cropland: true, map_year: 2025, map_label: "2025-26", map_mask_year: 2025, map_mask_fallback: false, fallback_years: [],
+          land_cover_years: [2024, 2025], cropland_km2: 5, cropped_km2: 4, cropped_pct: 80, multi_season_km2: 3, multi_season_pct: 60,
+          fallow_km2: 1, fallow_pct: 20, kharif_km2: 3, kharif_pct: 60, rabi_km2: 3, rabi_pct: 60, zaid_km2: 1, zaid_pct: 20,
+          cropping_intensity_pct: 175, dominant: { key: "kharif_rabi_km2", label: "Rabi + Kharif", km2: 2, pct: 40 },
+          seasons: { kharif: [6, 7, 8, 9, 10], rabi: [11, 12, 1, 2], zaid: [3, 4, 5] },
+          change: { start_year: 2024, end_year: 2025, start_label: "2024-25", end_label: "2025-26", start_cropland_km2: 6, cropland_km2: -1, multi_season_km2: 0 },
+        },
+      },
     };
     vi.mocked(post).mockImplementation(async path => path === "/api/reports/map-context"
       ? { bounds: [75, 12, 77, 14], outlines: {}, insets: {}, warnings: [] } as any
       : report as any);
     render(<SummaryReport batchId="batch-1" />);
 
-    await screen.findByRole("img", { name: /Vegetation intensity, 2026, static map/ });
-    await screen.findByRole("img", { name: /Crop intensity, 2026 \(cropland only\), static map/ });
+    // 5.2: text over the whole-area chart on the left, map on the right
+    const vegMap = await screen.findByRole("img", { name: /Vegetation intensity, 2026, static map/ }, { timeout: 5000 });
+    const vegChart = (await screen.findByText("Annual vegetation persistence by number of vegetated seasons (km²)", { selector: "figcaption" })).closest("figure")!;
+    const vegPair = vegChart.closest(".report-panel-pair")!;
+    expect(vegPair.contains(vegMap)).toBe(true);
+    expect(vegPair.firstElementChild!.contains(vegChart)).toBe(true);
+    expect(vegPair.firstElementChild!.firstElementChild!.textContent).toMatch(/^Annual persistence counts how many/);
+    await waitFor(() => expect(Array.from(vegChart.querySelectorAll(".recharts-yAxis-tick-labels .recharts-cartesian-axis-tick-value"))
+      .map(tick => Number(tick.textContent)).at(-1)).toBe(12));
+
+    // 5.3: both crop maps side by side, both legends, both charts on the cropland axis
+    expect(screen.getByRole("heading", { name: "5.3 Cropping intensity" })).toBeTruthy();
+    await screen.findByRole("img", { name: /Crop intensity by calendar seasons, 2026, static map/ });
+    await screen.findByRole("img", { name: /Crop season combinations, agricultural year 2025-26, static map/ });
     expect(renderReportMap).toHaveBeenCalledWith(expect.objectContaining({ src: "/api/reports/batch-1/crop-intensity/preview?year=2026" }));
-    expect(screen.getAllByText("Number of seasons classified as vegetated (0–4)")).toHaveLength(1);
-    expect(screen.getByText("Not cropland (crop map only): basemap shown")).toBeTruthy();
+    expect(renderReportMap).toHaveBeenCalledWith(expect.objectContaining({ src: "/api/reports/batch-1/crop-seasons/preview?year=2025" }));
+    expect(screen.getAllByText("Number of seasons classified as vegetated (0–4)")).toHaveLength(2);
+    expect(screen.getByText("Crop seasons in which cropland was green")).toBeTruthy();
     for (const title of [
-      "Annual vegetation persistence by number of vegetated seasons (km²)",
-      "Annual crop intensity by number of vegetated seasons (km²)",
+      "Crop intensity by number of vegetated calendar seasons (km²)",
+      "Cropland by combination of crop seasons (km²)",
     ]) {
       const figure = (await screen.findByText(title, { selector: "figcaption" })).closest("figure")!;
       expect(figure.querySelector(".report-chart-legend")).toBeNull();
       await waitFor(() => expect(Array.from(figure.querySelectorAll(".recharts-yAxis-tick-labels .recharts-cartesian-axis-tick-value"))
-        .map(tick => Number(tick.textContent)).at(-1)).toBe(12));
+        .map(tick => Number(tick.textContent)).at(-1)).toBe(6));
     }
-    expect(screen.getByText(/Within cropland \(5(\.0+)? km²\), 3(\.0+)? km² \(60%\) was green in two or more seasons/)).toBeTruthy();
-    expect(screen.getByText(/Cropland decreased by 0\.50? km² between 2017 and 2025/)).toBeTruthy();
-    expect(screen.getAllByText(/2026 uses the 2025 land-cover mask/).length).toBeGreaterThan(0);
+    // agricultural-year note with its worked example, and the agricultural insight
+    expect(screen.getByText(/agricultural year 2025-26 covers Kharif June–October 2025, Rabi November 2025–February 2026 and Zaid March–May 2026/)).toBeTruthy();
+    // one combined insight for 5.2 and 5.3, written as bullets
+    const insights = document.querySelectorAll("#report-ch-5 .report-insight");
+    expect(insights).toHaveLength(1);
+    const observation = [...insights[0].querySelectorAll("dd")[0].querySelectorAll("li")].map(item => item.textContent);
+    expect(observation.some(text => /^Whole area, 2026:/.test(text ?? ""))).toBe(true);
+    expect(observation.some(text => /^Cropland, agricultural year 2025-26: 5(\.0+)? km², of which 4(\.0+)? km² \(80%\)/.test(text ?? ""))).toBe(true);
+    expect(observation.some(text => /^By crop season: Kharif/.test(text ?? ""))).toBe(true);
+    expect(insights[0].querySelectorAll("dd")[1].querySelectorAll("li").length).toBeGreaterThan(1);
+    expect(screen.getAllByText(/Rabi \+ Kharif was the most common pattern|most commonly Rabi \+ Kharif/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/2026 uses the 2025 land-cover map/).length).toBeGreaterThan(0);
+  });
+
+  it("adds 5.4 change in crop pattern as one combined change figure and points in the chapter insight", async () => {
+    const agriAnnual = [
+      { year: 2017, label: "2017-18", mask_year: 2017, mask_fallback: false, no_crop_km2: 1, kharif_only_km2: 2, no_data_km2: 0, cropland_km2: 3 },
+      { year: 2025, label: "2025-26", mask_year: 2025, mask_fallback: false, no_crop_km2: 1, kharif_rabi_km2: 2, no_data_km2: 0, cropland_km2: 3 },
+    ];
+    const cropChange = {
+      first_year: 2017, last_year: 2025, first_label: "2017-18", last_label: "2025-26", digits: 1,
+      compared_ha: 300, excluded_ha: 12.5, excluded_one_year_only_ha: 10, excluded_no_data_ha: 2.5,
+      more_ha: 200, fewer_ha: 20, shift_ha: 30, no_change_ha: 50, more_pct: 66.7, fewer_pct: 6.7, shift_pct: 10, no_change_pct: 16.6,
+      transitions: [
+        { label: "No crop to single crop", kind: "more", main: true, ha: 0, pct: 0 },
+        { label: "Single crop to double crop", kind: "more", main: true, ha: 200, pct: 66.7 },
+        { label: "Double crop to triple crop", kind: "more", main: true, ha: 0, pct: 0 },
+        { label: "Single crop to no crop", kind: "fewer", main: true, ha: 0, pct: 0 },
+        { label: "Double crop to single crop", kind: "fewer", main: true, ha: 20, pct: 6.7 },
+        { label: "Triple crop to double crop", kind: "fewer", main: true, ha: 0, pct: 0 },
+        { label: "Same number of crops, different seasons", kind: "shift", ha: 30, pct: 10 },
+        { label: "No change (same seasons)", kind: "no_change", ha: 50, pct: 16.6 },
+      ],
+      seasons: [
+        { season: "rabi", label: "Rabi", gained_ha: 210, lost_ha: 25, net_ha: 185 },
+        { season: "zaid", label: "Zaid", gained_ha: 5, lost_ha: 5, net_ha: 0 },
+        { season: "kharif", label: "Kharif", gained_ha: 10, lost_ha: 40, net_ha: -30 },
+      ],
+      driver: { season: "rabi", label: "Rabi", net_ha: 185, share_of_net_pct: 86 },
+      concentration: { zone: "north-west", changed_share_pct: 45, cropland_share_pct: 20, changed_rate_pct: 90, concentrated: true },
+      rainfall: null,
+      preview_url: "/api/reports/batch-1/crop-change/preview",
+    };
+    const report = {
+      ...sampleReport,
+      crop_seasons: {
+        annual: agriAnnual, preview_url: "/api/reports/batch-1/crop-seasons/preview",
+        summary: { has_cropland: true, map_year: 2025, map_label: "2025-26", fallback_years: [], land_cover_years: [2017, 2025],
+          cropland_km2: 3, seasons: { kharif: [6, 7, 8, 9, 10], rabi: [11, 12, 1, 2], zaid: [3, 4, 5] } },
+      },
+      crop_change: cropChange,
+    };
+    vi.mocked(post).mockImplementation(async path => path === "/api/reports/map-context"
+      ? { bounds: [75, 12, 77, 14], outlines: {}, insets: {}, warnings: [] } as any
+      : report as any);
+    render(<SummaryReport batchId="batch-1" />);
+
+    expect(await screen.findByRole("heading", { name: "5.4 Change in crop pattern, 2017-18 to 2025-26" })).toBeTruthy();
+    const finding = screen.getByRole("complementary", { name: "Key finding" });
+    expect(finding.textContent).toMatch(/Of the 300 ha of cropland that could be compared .* 200 ha \(66\.7%\) had more crops per year in 2025-26, 20 ha \(6\.7%\) had fewer, 30 ha \(10%\) kept the same number of crops in different seasons, and 50 ha \(16\.6%\) stayed the same\./);
+    for (const src of [
+      "/api/reports/batch-1/crop-seasons/preview?year=2017",
+      "/api/reports/batch-1/crop-change/preview?first=2017&last=2025&map=change",
+      "/api/reports/batch-1/crop-change/preview?first=2017&last=2025&map=rabi",
+      "/api/reports/batch-1/crop-change/preview?first=2017&last=2025&map=zaid",
+      "/api/reports/batch-1/crop-change/preview?first=2017&last=2025&map=kharif",
+    ]) await waitFor(() => expect(renderReportMap).toHaveBeenCalledWith(expect.objectContaining({ src })));
+    // change figure: two years on the left, change map on the right; season figure: three maps side by side
+    const combos = [...document.querySelectorAll("figure.report-crop-change-combo")] as HTMLElement[];
+    expect(combos).toHaveLength(2);
+    await waitFor(() => combos.forEach(combo => expect(combo.dataset.figureNum).toMatch(/^5\.\d+$/)));
+    const [changeFigure, seasonFigure] = combos;
+    const titles = (figure: HTMLElement) => [...figure.querySelectorAll("figure.report-map-figure > figcaption")].map(caption => caption.textContent);
+    expect(titles(changeFigure)).toEqual(["Agricultural year 2017-18", "Agricultural year 2025-26", "Change in crop pattern, 2017-18 to 2025-26"]);
+    expect([...changeFigure.querySelectorAll(".report-crop-change-side > figure > figcaption")].map(caption => caption.textContent))
+      .toEqual(["Agricultural year 2017-18", "Agricultural year 2025-26"]);
+    expect(changeFigure.querySelector(".report-crop-change-main figcaption")!.textContent).toBe("Change in crop pattern, 2017-18 to 2025-26");
+    expect(titles(seasonFigure)).toEqual(["Rabi season", "Zaid season", "Kharif season"]);
+    expect(seasonFigure.querySelector(".report-map-trio")).toBeTruthy();
+    combos.forEach(combo => combo.querySelectorAll("figure.report-map-figure").forEach(inner => expect((inner as HTMLElement).dataset.figureNum).toBeUndefined()));
+    const chapterText = document.querySelector("#report-ch-5")!.textContent;
+    expect(chapterText).toContain(`Figure ${changeFigure.dataset.figureNum} shows the two years on the left`);
+    expect(chapterText).toContain(`Figure ${seasonFigure.dataset.figureNum} splits the change by season`);
+    // no transition table, method or limitations; the season table remains
+    expect(screen.queryByText(/^Main transitions in crops per year/)).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Method" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Limitations" })).toBeNull();
+    const seasons = screen.getByText(/^Cropland gained and lost by season/, { selector: "caption" }).closest("table")!;
+    expect([...seasons.querySelectorAll("tbody tr th")].map(cell => cell.textContent)).toEqual(["Rabi", "Zaid", "Kharif"]);
+    expect(seasons.querySelector("tbody tr:last-child td:last-child")!.textContent).toBe("−30");
+    expect(screen.getByText(/a further 12\.5 ha is excluded, of which 10 ha was cropland in only one of the two years and 2\.5 ha had no data/)).toBeTruthy();
+    // 5.4 points sit in the chapter insight, which now closes the chapter after 5.4
+    const insights = document.querySelectorAll("#report-ch-5 .report-insight");
+    expect(insights).toHaveLength(1);
+    const heading = screen.getByRole("heading", { name: /^5\.4 / });
+    expect(heading.compareDocumentPosition(insights[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const [observation, interpretation, relevance] = [...insights[0].querySelectorAll("dd")].map(dd => dd.textContent ?? "");
+    expect(observation).toMatch(/Change in crop pattern, 2017-18 to 2025-26: of 300 ha of cropland compared/);
+    expect(observation).toMatch(/Net change by season: Rabi \+185 ha, Zaid 0 ha, Kharif −30 ha\./);
+    expect(interpretation).toMatch(/concentrated in the north-west of the area/);
+    expect(interpretation).toMatch(/The Rabi season drove the difference between the two years/);
+    expect(interpretation).toMatch(/no data that link this difference to a cause/);
+    expect(relevance).toMatch(/Cropland that gained Zaid \(5 ha\) or Rabi \(210 ha\) cropping/);
+    expect(relevance).toMatch(/The 20 ha with fewer crops per year/);
   });
 
   it("labels report chart axes and omits the heatmap hover instruction", async () => {

@@ -25,11 +25,11 @@ from rasterio.errors import RasterioError
 from rasterio.windows import Window, from_bounds
 
 GEM15_DATASET = "GEM-15"
-GEM15_VERSION = "v1"
+GEM15_VERSION = "v1.1.0"
 GEM15_LICENSE = "CC-BY-4.0"
 GEM15_ATTRIBUTION = "This dataset is produced by Google"
 GEM15_VERTICAL_DATUM = "EGM96 (EPSG:5773)"
-GEM15_STAC_ROOT = "https://storage.googleapis.com/climate-and-sustainability/gem-15/stac/catalog.json"
+GEM15_STAC_ROOT = "https://storage.googleapis.com/climate-and-sustainability/gem-15_v1.1.0/stac/catalog.json"
 
 
 class TerrainSourceError(RuntimeError):
@@ -116,6 +116,7 @@ class TerrainWindow:
     crs: CRS
     transform: Affine
     cache_hit: bool
+    source: np.ndarray | None = None   # hybrid DEM source codes (dem_hybrid.SOURCE_*); None for GEM-15 only
 
 
 def _fetch_stac_json(url: str, timeout_seconds: float) -> dict:

@@ -167,10 +167,16 @@ describe("analysis results charts", () => {
     ]);
     expect(screen.getByText(/Sentinel-2 Level-2A/)).toBeTruthy();
     expect(screen.getByText(/Monthly NDVI is cloud-masked/)).toBeTruthy();
-    expect(screen.getByRole("tab", { name: "Vegetation" })).toBeTruthy();
+    // the main Vegetation tab and the Vegetation sub-tab (beside Cropland), which is selected by default
+    expect(screen.getAllByRole("tab", { name: "Vegetation" })).toHaveLength(2);
+    const views = within(screen.getByRole("tablist", { name: "Vegetation section" }));
+    expect(views.getByRole("tab", { name: "Vegetation" }).getAttribute("aria-selected")).toBe("true");
+    expect(views.getByRole("tab", { name: "Cropland" })).toBeTruthy();
     expect(screen.getByRole("tab", { name: "Surface Water" })).toBeTruthy();
     expect(screen.getByRole("tab", { name: "Climatology" })).toBeTruthy();
     expect(screen.getByLabelText("Annual category order").textContent).toBe("No seasonSingle seasonDouble seasonsTriple seasonsAll yearNo data");
+    fireEvent.click(views.getByRole("tab", { name: "Cropland" }));
+    expect(screen.getByText(/Run vegetation together with Site Profile/)).toBeTruthy();
     
   });
   it("shows Surface Water after Vegetation with the same three-chart layout", () => {

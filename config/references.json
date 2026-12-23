@@ -3,10 +3,17 @@
 
   "datasets": {
     "gem15": {
-      "name": "Google GEM-15 v1 Digital Terrain Model",
+      "name": "Google GEM-15 v1.1.0 Digital Terrain Model",
       "url": "https://developers.google.com/earth-engine/datasets/catalog/projects_climate-and-sustainability_assets_gem-15_v1",
-      "data_url": "https://storage.googleapis.com/climate-and-sustainability/gem-15/stac/catalog.json",
-      "aliases": ["GEM-15"]
+      "data_url": "https://storage.googleapis.com/climate-and-sustainability/gem-15_v1.1.0/stac/catalog.json",
+      "aliases": ["GEM-15", "TerraPulse Hybrid DEM"]
+    },
+    "copernicus_glo30": {
+      "name": "Copernicus GLO-30 Digital Surface Model",
+      "url": "https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM",
+      "data_url": "https://earth-search.aws.element84.com/v1/collections/cop-dem-glo-30",
+      "aliases": ["Copernicus GLO-30", "Copernicus GLO-30 DSM"],
+      "attribution": "Produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018, provided under COPERNICUS by the European Union and ESA"
     },
     "sentinel2": {
       "name": "Sentinel-2 Level-2A",
@@ -67,6 +74,42 @@
   },
 
   "literature": {
+    "grohman2006": {
+      "name": "Delta surface fill method (Grohman et al., 2006)",
+      "cite": "Grohman et al., 2006",
+      "text": "Grohman, G., Kroenung, G. and Strebeck, J. (2006). Filling SRTM voids: The delta surface fill method. Photogrammetric Engineering & Remote Sensing, 72(3), 213-216.",
+      "url": "https://scholar.google.com/scholar?q=%22Filling+SRTM+voids%3A+The+delta+surface+fill+method%22"
+    },
+    "tao2024": {
+      "name": "Adaptive DEM void filling by raster distance transform (Tao et al., 2024)",
+      "cite": "Tao et al., 2024",
+      "text": "Tao, P., Li, Z., Hu, Z., Xiong, Q. and Chen, Q. (2024). A simple adaptive DEM void filling method based on raster distance transform. IEEE Geoscience and Remote Sensing Letters, 21, 1-5.",
+      "url": "https://doi.org/10.1109/LGRS.2024.3431084"
+    },
+    "horn1981": {
+      "name": "Horn slope method (Horn, 1981)",
+      "cite": "Horn, 1981",
+      "text": "Horn, B.K.P. (1981). Hill shading and the reflectance map. Proceedings of the IEEE, 69(1), 14-47.",
+      "url": "https://doi.org/10.1109/PROC.1981.11918"
+    },
+    "barnes2014": {
+      "name": "Priority-flood depression filling (Barnes et al., 2014)",
+      "cite": "Barnes et al., 2014",
+      "text": "Barnes, R., Lehman, C. and Mulla, D. (2014). Priority-flood: An optimal depression-filling and watershed-labeling algorithm for digital elevation models. Computers & Geosciences, 62, 117-127.",
+      "url": "https://doi.org/10.1016/j.cageo.2013.04.024"
+    },
+    "ocallaghan1984": {
+      "name": "D8 flow routing (O'Callaghan and Mark, 1984)",
+      "cite": "O'Callaghan and Mark, 1984",
+      "text": "O'Callaghan, J.F. and Mark, D.M. (1984). The extraction of drainage networks from digital elevation data. Computer Vision, Graphics, and Image Processing, 28(3), 323-344.",
+      "url": "https://doi.org/10.1016/S0734-189X(84)80011-0"
+    },
+    "beven1979": {
+      "name": "Topographic Wetness Index (Beven and Kirkby, 1979)",
+      "cite": "Beven and Kirkby, 1979",
+      "text": "Beven, K.J. and Kirkby, M.J. (1979). A physically based, variable contributing area model of basin hydrology. Hydrological Sciences Bulletin, 24(1), 43-69.",
+      "url": "https://doi.org/10.1080/02626667909491834"
+    },
     "imsd": { "cite": "NRSA, 1995", "text": "National Remote Sensing Agency (NRSA) (1995). Integrated Mission for Sustainable Development: Technical guidelines. Department of Space, Government of India, Hyderabad." },
     
     "cgwbPlan": { "cite": "CGWB, 2021", "text": "Central Ground Water Board (2021). Master plan for artificial recharge to groundwater in India – 2020. Ministry of Jal Shakti, Government of India.", "url": "https://cgwb.gov.in/cgwbpnm/public/uploads/documents/168613326251844776file.pdf" },
@@ -92,14 +135,16 @@
 
   "module_sources": {
     "soil": ["india_wris", "usdaSoilSurveyCh3", "usdaAgronomy", "faoSoilWater", "nbsslupTraining", "nbsslup2023"],
-    "aquifer": ["india_wris", "cgwbGec2015", "cgwbDynamic2023"]
+    "aquifer": ["india_wris", "cgwbGec2015", "cgwbDynamic2023"],
+    "terrain": ["gem15", "copernicus_glo30", "grohman2006", "tao2024", "horn1981", "barnes2014", "ocallaghan1984", "beven1979"]
   },
 
   "report_credits": {
     "lulc": { "label": "ESRI 10m Annual Land Cover (2017-2025)", "source": "esri_lulc", "module": "area_profile" },
     "soil": { "label": "India-WRIS", "source": "india_wris", "module": "area_profile" },
     "aquifer": { "label": "Central Ground Water Board (CGWB) / India-WRIS", "source": "india_wris", "module": "area_profile" },
-    "dtm": { "label": "Google GEM-15 Digital Terrain Model (15 m)", "source": "gem15", "module": "terrain" },
+    "dtm": { "label": "Hybrid DEM: Google GEM-15 DTM (15 m), gaps filled from Copernicus GLO-30", "source": "gem15", "module": "terrain" },
+    "copernicusDem": { "label": "Copernicus GLO-30 DSM (30 m)", "source": "copernicus_glo30", "module": "terrain" },
     "era5": { "label": "Copernicus ERA5 via Open-Meteo", "source": "open_meteo_era5", "module": "climate" },
     "era5Land": { "label": "Copernicus ERA5-Land via Open-Meteo", "source": "open_meteo_era5_land", "module": "climate" },
     "era5Combined": { "label": "Copernicus ERA5 & ERA5-Land via Open-Meteo", "source": "open_meteo_era5", "module": "climate" },

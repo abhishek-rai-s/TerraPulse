@@ -98,21 +98,32 @@
 .report-export-actions p{margin:0;color:#52645a;font-size:12px}
 .report-export-actions p[role="alert"]{color:var(--report-alert)}
 
-/* ---------- Sticky section navigation (web only) ---------- */
-.report-sticky-nav{
-  position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:2px;overflow-x:auto;scrollbar-width:none;
-  margin:0 0 var(--sp-2);padding:6px 0;background:rgba(255,255,255,.96);border-bottom:1px solid var(--report-line);
-  backdrop-filter:saturate(1.2) blur(4px);
+/* ---------- Left-hand section outline (web only) ---------- */
+/* the report keeps its 1080 px column, centred when there is room and pushed right of the outline when not */
+.summary-report.has-side-nav{--side-nav-width:236px;margin-left:max(calc(var(--side-nav-width) + 16px),calc((100vw - 1080px) / 2));margin-right:auto}
+.report-side-nav{
+  position:fixed;top:0;bottom:0;z-index:20;width:var(--side-nav-width);
+  left:max(8px,calc((100vw - 1080px) / 2 - var(--side-nav-width) - 8px));
+  overflow-y:auto;padding:14px 8px 24px 0;background:#fff;border-right:1px solid var(--report-line);font:500 12.5px/1.35 var(--font-body)
 }
-.report-sticky-nav::-webkit-scrollbar{display:none}
-.report-sticky-nav a{flex:none;padding:5px 9px;border-radius:3px;color:var(--report-muted);font:500 12.5px/1.2 var(--font-body);text-decoration:none;white-space:nowrap}
-.report-sticky-nav a:hover{color:var(--report-navy);background:var(--report-surface)}
-.report-sticky-nav a.is-active{color:var(--report-navy);box-shadow:inset 0 -2px 0 var(--sattva-accent)}
-.report-sticky-nav .report-back-top{margin-left:auto;color:var(--report-blue)}
-/* export buttons ride in the sticky bar so they stay reachable while scrolling */
-.report-sticky-nav .report-export-actions{flex:none;flex-wrap:nowrap;margin:0 0 0 var(--sp-2);padding-left:var(--sp-2);border-left:1px solid var(--report-line)}
-.report-sticky-nav .report-export-actions button{padding:5px 10px}
-.report-sticky-nav .report-export-actions p{white-space:nowrap}
+.report-side-nav-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 10px;padding:0 0 10px 10px;border-bottom:1px solid var(--report-line)}
+.report-side-nav-head .report-back-top{color:var(--report-blue);text-decoration:none;padding:4px 6px}
+.report-side-nav-head .report-export-actions{margin:0;gap:6px}
+.report-side-nav-head .report-export-actions button{padding:5px 9px}
+.report-side-nav ol{list-style:none;margin:0;padding:0}
+.report-side-nav a{display:block;padding:5px 10px;border-left:3px solid transparent;color:var(--report-muted);text-decoration:none}
+.report-side-nav a:hover{color:var(--report-navy);background:var(--report-surface)}
+.report-side-nav li.is-current>a{color:var(--report-navy);font-weight:700}
+.report-side-nav a.is-active{color:var(--report-navy);background:var(--report-surface);border-left-color:var(--sattva-accent)}
+.report-side-nav li ol{margin:2px 0 6px}
+.report-side-nav li ol a{padding:4px 10px 4px 22px;font-weight:400;font-size:12px}
+/* narrow windows: the outline sits above the report instead of beside it */
+@media (max-width:1000px){
+  .summary-report.has-side-nav{margin-left:auto}
+  .report-side-nav{position:static;width:auto;max-height:none;margin:0 0 var(--sp-4);padding:8px 0;border:1px solid var(--report-line)}
+}
+/* headings jumped to from the outline clear the top of the window */
+.summary-report.has-side-nav h4[id],.summary-report.has-side-nav [id^="report-"]{scroll-margin-top:16px}
 
 /* ---------- Cover ---------- */
 .report-cover{
@@ -345,6 +356,8 @@
 .report-insight dt .report-icon{margin-top:2px;color:var(--sattva-accent)}
 .report-insight dd{margin:0;font-size:14px;line-height:1.6}
 .report-insight dl>div:first-child dd{color:var(--report-navy);font-weight:400}
+.report-insight-bullets{margin:0;padding-left:18px}
+.report-insight-bullets li+li{margin-top:3px}
 
 /* ---------- Framework diagram ---------- */
 .report-framework-flow{display:grid;grid-template-columns:repeat(auto-fit,minmax(112px,1fr));gap:6px;margin:var(--sp-2) 0 0}
@@ -436,6 +449,21 @@
 .report-thumb-grid .report-chart-plot[class*="report-panel-"]{aspect-ratio:auto;height:250px}
 .report-map-compact .report-map-frame,.report-map-pair .report-map-frame{width:100%}
 .report-map-pair .report-map-legend-note{font-size:11px}
+/* 5.2: annual chart beside the map; 5.3: the two crop legends side by side under their maps */
+.report-chart-map-pair .report-map-frame{width:100%}
+.report-legend-pair{margin:calc(-1 * var(--sp-3)) 0 var(--sp-4)}
+.report-legend-pair>.report-shared-legend{margin:0}
+/* crop-season combinations: two rows of four */
+.report-agri-legend .report-map-legend-note[aria-label]{display:grid;grid-template-columns:repeat(4,minmax(0,max-content));column-gap:20px;row-gap:6px;justify-content:start;align-items:center}
+.report-agri-legend .report-map-legend-note[aria-label]>span{margin:0;white-space:nowrap}
+/* title and the map-only "not cropland" key each take a full row, so they never widen a column */
+.report-agri-legend .report-map-legend-note[aria-label]>b,
+.report-agri-legend .report-map-legend-note[aria-label]>span:last-child{grid-column:1/-1}
+.report-agri-legend .report-map-legend-note[aria-label]>span:last-child{margin-top:2px;color:var(--report-muted)}
+/* 5.2: explanatory text above the chart in the left column, map on the right */
+.report-text-chart-stack{display:flex;flex-direction:column;gap:var(--sp-3);min-width:0}
+.report-text-chart-stack>.report-runner-text{margin:0}
+.report-text-chart-stack>.report-chart{width:100%;margin:0}
 
 .report-dual-stack{display:flex;flex-direction:column;gap:var(--sp-1)}
 .report-trend-chart .report-chart-plot{min-height:260px}
@@ -610,7 +638,7 @@
   .report-metric-line strong{font-size:8.5pt}
 
   /* Web-only chrome */
-  .report-export-actions,.report-message,.report-sticky-nav,.report-chart-legend button[aria-pressed="false"]{display:none!important}
+  .report-export-actions,.report-message,.report-side-nav,.report-chart-legend button[aria-pressed="false"]{display:none!important}
   .report-index summary{list-style:none}
   .report-index summary::marker,.report-index summary::-webkit-details-marker{display:none;content:""}
 
@@ -777,3 +805,33 @@
 .report-map-layers{position:relative;overflow:hidden}
 .report-map-layers>img{position:absolute;inset:0;display:block;width:100%;height:100%}
 .report-map-layers>.report-map-vector{pointer-events:none}
+/* section 5.4: combined figures. Change figure: the change map keeps the usual half-page map size on the right,
+   the first- and last-year maps (a quarter of its size) sit above and below each other on its left. Season figure:
+   three maps side by side. Nested maps take no figure number of their own. */
+.report-chapter .report-map-figure.report-crop-change-combo{width:100%;margin-left:0}
+.report-crop-change-combo .report-map-figure{width:100%;margin:0}
+.report-crop-change-combo .report-map-frame{width:100%}
+.report-crop-change-combo .report-map-compact>figcaption{font-size:11px}
+.report-crop-change-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:16px;align-items:stretch}
+/* left column stretches to the change map's height; each year map takes half of it (less its title), sized from
+   that height and kept square, with no scale bar or north arrow of its own */
+.report-crop-change-side{display:flex;flex-direction:column;gap:12px;min-height:0}
+.report-crop-change-side>.report-map-figure{flex:1 1 0;min-height:0;display:flex;flex-direction:column}
+.report-crop-change-side .report-map-frame{flex:1 1 0;min-height:0;display:flex}
+.report-crop-change-side .report-static-map-image{height:100%;width:auto;max-width:100%;aspect-ratio:1/1;flex:0 0 auto}
+.report-crop-change-side .report-map-furniture{display:none}
+/* the change map's scale bar and north arrow get a fixed-height strip below the map, and the year-map column leaves
+   the same space at its foot, so the year maps end level with the map itself and nothing overlaps the legend below */
+.report-crop-change-main .report-map-furniture{height:28px;margin-top:6px;box-sizing:border-box}
+.report-crop-change-side{padding-bottom:34px}
+.report-crop-change-grid+.report-crop-change-legends{margin-top:var(--sp-4)}
+/* section 5.4 decision table: colour key of each pattern */
+.report-pattern-key{display:inline-block;width:10px;height:10px;margin-right:6px;border:1px solid rgba(0,0,0,.25);vertical-align:-1px}
+.report-crop-priority-legend{margin-top:var(--sp-3)}
+.report-crop-change-legends{margin:var(--sp-3) 0 0}
+.report-panel-pair.report-map-trio{grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin-bottom:var(--sp-3)}
+/* season maps share one scale bar (under the first map) and one north arrow (under the last); the hidden ones keep
+   their space so the three maps stay aligned. The legend sits clear of the scale bar. */
+.report-crop-change-seasons .report-map-trio>figure:not(:first-of-type) .report-scale-bar,
+.report-crop-change-seasons .report-map-trio>figure:not(:last-of-type) .report-north-arrow{visibility:hidden}
+.report-crop-change-seasons>.report-shared-legend{margin-top:var(--sp-4)}

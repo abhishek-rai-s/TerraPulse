@@ -1,5 +1,7 @@
+import { demMetadata, demShares, formatShare, isHybrid } from "../lib/dem-source";
 import { DATASETS } from "../lib/references";
-import { useId, useState } from "react";
+import { Cite } from "./Cite";
+import { useId, useState, type ReactNode } from "react";
 import {
   Bar, BarChart, CartesianGrid, Cell, Rectangle, ReferenceDot, ReferenceLine, ResponsiveContainer,
   XAxis, YAxis, useXAxisScale,
@@ -166,6 +168,12 @@ function slopePosition(value: number, classes: Array<{ class: string }>, maximum
     }
   }
   return null;
+}
+
+/** A data-source mention linked to its page in references.json. */
+function DataLink({ id, children }: { id: keyof typeof DATASETS; children: ReactNode }) {
+  const url = DATASETS[id].url ?? DATASETS[id].data_url;
+  return url ? <a href={url} target="_blank" rel="noopener noreferrer">{children}</a> : <>{children}</>;
 }
 
 function Stat({ label, value, detail }: { label: string; value: string; detail: string }) {
@@ -385,6 +393,8 @@ export default function TerrainResults({
   const wetness = summary?.twi_classes ?? [];
   const aoiPixels = summary?.aoi_pixels;
   const resolution = result?.source?.resolution_m;
+  const dem = demMetadata(result?.source);
+  const hybrid = isHybrid(dem);
   const pixelArea = typeof resolution === "number" && Number.isFinite(resolution) && resolution > 0
     ? resolution * resolution / 1e6
     : typeof elevation?.area_km2 === "number" && Number.isFinite(elevation.area_km2) &&
@@ -576,13 +586,34 @@ export default function TerrainResults({
     {error && <div className="err terrain-error" role="alert">{error}</div>}
     <div className="climate-method terrain-method">
       <b>Source</b>
+      {hybrid && <div className="terrain-dem-source" aria-label="Elevation sources">
+        <p>Hybrid DEM: <DataLink id="gem15">GEM-15</DataLink> is
+          used wherever it is valid; its gaps are filled from <DataLink id="copernicus_glo30">Copernicus GLO-30</DataLink> corrected
+          by the local GEM-15 − Copernicus difference (a modified delta surface fill after <Cite id="grohman2006" />, with
+          distance-aware interpolation informed by <Cite id="tao2024" />), then by interpolation within a short distance.
+          Share of the AOI by source:</p>
+        <ul>
+          {demShares(dem).map(share => <li key={share.key}>
+            <span className={`terrain-dem-swatch terrain-dem-${share.key}`} aria-hidden="true" />
+            {share.label}: <b>{formatShare(share.pct)}</b>
+          </li>)}
+        </ul>
+        {(dem?.flags?.length ?? 0) > 0 && <p className="terrain-dem-flags" role="note">
+          Flagged for review: {dem!.flags!.join("; ")}.</p>}
+      </div>}
       <p><a href={DATASETS.gem15.data_url}
         target="_blank" rel="noopener noreferrer">{DATASETS.gem15.name}</a>, native 15 m resolution.
         Produced by Google under CC BY 4.0. Elevation is referenced to EGM96 (EPSG:5773); built from sub-meter optical stereo imagery captured between 2022 and 2024.
-        published India-specific vertical offsets are not corrected.<br /><br />
+        published India-specific vertical offsets are not corrected.
+        {hybrid && <> Gap fill: <a href={DATASETS.copernicus_glo30.url} target="_blank" rel="noopener noreferrer">
+          {DATASETS.copernicus_glo30.name}</a> (30 m, EGM2008, a surface model), accessed through the public{" "}
+          <a href={DATASETS.copernicus_glo30.data_url} target="_blank" rel="noopener noreferrer">Earth Search STAC</a>;
+          filled areas do not carry 15 m detail.</>}<br /><br />
         Elevation and TWI histograms and slope-class areas are weighted by pixel area and summarized within the AOI.
-        Slope uses the Horn 3×3 method; hydrology uses depression conditioning and D8 flow accumulation over a 3 km
-        context around the AOI. TWI is a modelled topographic indicator, not measured hydrological flow or soil moisture or observed flow.
+        Slope uses Horn's 3×3 method (<Cite id="horn1981" />); depressions are filled with priority-flood
+        (<Cite id="barnes2014" />) before D8 flow routing (<Cite id="ocallaghan1984" />); TWI is ln(a / tan β), with a the
+        specific contributing area and β the slope (<Cite id="beven1979" />). Flow is routed over a 3 km context around the AOI.
+        TWI is a modelled topographic indicator, not measured hydrological flow or soil moisture or observed flow.
         The longest corridor follows connected runoff cells; its upstream AOI area is based on the downstream end of its last
         intersecting grid link and can be incomplete where flow enters from beyond the processing context.
         </p>

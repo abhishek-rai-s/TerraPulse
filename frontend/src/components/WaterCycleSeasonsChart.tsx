@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import {
-  CROP_SEASONS, STAGE_DASH, STAGE_LABEL, WATER_CYCLE_COLORS, YEAR_EDGE, contiguousRuns, laneGeometry, layoutPeakLabels,
+  CROP_SEASONS, DEFAULT_AGRI_SEASONS, STAGE_DASH, STAGE_LABEL, WATER_CYCLE_COLORS, YEAR_EDGE, analysisLane, contiguousRuns, layoutPeakLabels,
   peakMonth, rgb, rollingThreeMonth, scaleToUnit, smoothBand, smoothPath,
 } from "../lib/water-cycle-seasons";
 import type { MonthSeries } from "../lib/water-cycle-seasons";
@@ -53,7 +53,19 @@ const Y_MIN = -0.12, Y_MAX = 1.12;
 const LANE_FIRST = PLOT_BOTTOM + 52, LANE_STEP = 36;
 const H = LANE_FIRST + LANE_STEP * (CROP_SEASONS.length - 1) + 18;
 const MUTED = "#5f6b73", GRID = "#e6eae8", PEAK = "#8a959c";
-const ARROW = 9;
+const ARROW = 9, TICK = 7;
+
+/** Season start: a vertical bar. */
+function StartMark({ at, laneY, color }: { at: number; laneY: number; color: string }) {
+  return <line x1={at} x2={at} y1={laneY - TICK} y2={laneY + TICK} stroke={color} strokeWidth={2.5} strokeLinecap="butt" />;
+}
+/** Season end: an arrowhead against a vertical bar. */
+function EndMark({ at, laneY, color }: { at: number; laneY: number; color: string }) {
+  return <g>
+    <polygon points={`${at - 1.5},${laneY} ${at - 1.5 - ARROW},${laneY - 5} ${at - 1.5 - ARROW},${laneY + 5}`} fill={color} />
+    <line x1={at} x2={at} y1={laneY - TICK} y2={laneY + TICK} stroke={color} strokeWidth={2.5} strokeLinecap="butt" />
+  </g>;
+}
 
 const x = (u: number) => LEFT + (u + 0.5) * COL;
 const y = (v: number) => PLOT_TOP + ((Y_MAX - v) / (Y_MAX - Y_MIN)) * PLOT_H;
@@ -62,7 +74,8 @@ function fmtValue(v: number, digits: number) {
   return v.toLocaleString("en-IN", { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
 
-export function WaterCycleSeasonsChart({ months }: { months: Row[] }) {
+/** `seasons`: the analysis crop seasons (months 1-12), drawn bold; the national timelines outside them are thin. */
+export function WaterCycleSeasonsChart({ months, seasons = DEFAULT_AGRI_SEASONS }: { months: Row[]; seasons?: Record<string, number[]> }) {
   const { series, band } = useMemo(() => processWaterCycle(months), [months]);
   const [hover, setHover] = useState<number | null>(null);
   if (series.length < 2) return null;
@@ -114,27 +127,33 @@ export function WaterCycleSeasonsChart({ months }: { months: Row[] }) {
         {/* month axis */}
         {MONTHS.map((m, i) => <text key={m} x={x(i)} y={PLOT_BOTTOM + 20} textAnchor="middle" className="report-wcs-axis">{m}</text>)}
 
-        {/* crop-season lanes */}
+        {/* month boundaries across the lanes: each season fills whole month columns */}
+        {MONTHS.map((m, i) => i === 0 ? null : <line key={`edge-${m}`} x1={x(i - 0.5)} x2={x(i - 0.5)} y1={PLOT_BOTTOM + 30} y2={H - 6}
+          stroke={GRID} strokeWidth={1} />)}
+
+        {/* crop-season lanes: bold = analysis season, thin = national timeline beyond it */}
         {CROP_SEASONS.map((season, k) => {
           const laneY = LANE_FIRST + k * LANE_STEP;
-          const g = laneGeometry(season);
+          const window = seasons[season.key];
+          if (!window?.length) return null;
+          const g = analysisLane(season, window);
           return (
             <g key={season.key}>
               <text x={4} y={laneY + 4} fill={season.color} className="report-wcs-lane">{season.label}</text>
               <line x1={LEFT} x2={RIGHT} y1={laneY} y2={laneY} stroke={GRID} strokeWidth={1} />
-              {season.window && <line x1={x(season.window[0])} x2={x(season.window[1])} y1={laneY} y2={laneY}
-                stroke={season.color} strokeOpacity={0.22} strokeWidth={1.5} />}
-              {g.pieces.map((piece, i) => {
+              {g.thin.map((piece, i) => <line key={`thin-${i}`} className="report-wcs-overlap" x1={x(piece.from)} x2={x(piece.to)} y1={laneY} y2={laneY}
+                stroke={season.color} strokeOpacity={0.6} strokeWidth={2} />)}
+              {g.bold.map((piece, i) => {
                 const endsAtArrow = Math.abs(piece.to - g.end) < 1e-9 && piece.to !== YEAR_EDGE;
                 const style = STAGE_DASH[piece.stage];
-                return <line key={i} x1={x(piece.from)} x2={x(piece.to) - (endsAtArrow ? ARROW - 1 : 0)} y1={laneY} y2={laneY}
+                return <line key={i} x1={x(piece.from)} x2={x(piece.to) - (endsAtArrow ? ARROW : 0)} y1={laneY} y2={laneY}
                   stroke={season.color} strokeWidth={3} strokeDasharray={style.dash} strokeLinecap={style.cap} />;
               })}
               {g.labels.map(label => (
-                <text key={label.stage} x={x(label.at)} y={laneY - 8} textAnchor="middle" className="report-wcs-stage">{STAGE_LABEL[label.stage]}</text>
+                <text key={label.stage} x={x(label.at)} y={laneY - 9} textAnchor="middle" className="report-wcs-stage">{STAGE_LABEL[label.stage]}</text>
               ))}
-              <polygon points={`${x(g.end)},${laneY} ${x(g.end) - ARROW},${laneY - 5} ${x(g.end) - ARROW},${laneY + 5}`} fill={season.color} />
-              <circle cx={x(g.start)} cy={laneY} r={4.5} fill={season.color} stroke="#fff" strokeWidth={1.5} />
+              <StartMark at={x(g.start)} laneY={laneY} color={season.color} />
+              <EndMark at={x(g.end)} laneY={laneY} color={season.color} />
               {g.wraps && <>
                 <text x={RIGHT + 4} y={laneY + 5} fill={season.color} className="report-wcs-continue">»</text>
                 <text x={LEFT - 4} y={laneY + 5} textAnchor="end" fill={season.color} className="report-wcs-continue">»</text>
@@ -170,16 +189,19 @@ export function WaterCycleSeasonsChart({ months }: { months: Row[] }) {
         )}
       </div>
       <div className="report-chart-legend report-wcs-legend">
-        <span><svg className="report-wcs-sample" viewBox="0 0 30 12" aria-hidden="true"><circle cx={15} cy={6} r={4.5} fill={MUTED} stroke="#fff" strokeWidth={1.5} /></svg>Start</span>
-        <span><svg className="report-wcs-sample" viewBox="0 0 30 12" aria-hidden="true"><polygon points="21,6 12,1 12,11" fill={MUTED} /></svg>End</span>
-        {(["sow", "grow", "harvest"] as const).map(stage => (
+        <span><svg className="report-wcs-sample" viewBox="0 0 30 12" aria-hidden="true"><line x1={4} x2={4} y1={0} y2={12} stroke={MUTED} strokeWidth={2.5} /><line x1={4} x2={28} y1={6} y2={6} stroke={MUTED} strokeWidth={3} /></svg>Season start</span>
+        <span><svg className="report-wcs-sample" viewBox="0 0 30 12" aria-hidden="true"><line x1={2} x2={17} y1={6} y2={6} stroke={MUTED} strokeWidth={3} /><polygon points="25,6 16,1 16,11" fill={MUTED} /><line x1={26.5} x2={26.5} y1={0} y2={12} stroke={MUTED} strokeWidth={2.5} /></svg>Season end</span>
+        {(["sow", "harvest"] as const).map(stage => (
           <span key={stage}>
             <svg className="report-wcs-sample" viewBox="0 0 30 12" aria-hidden="true">
               <line x1={2} x2={28} y1={6} y2={6} stroke={MUTED} strokeWidth={3} strokeDasharray={STAGE_DASH[stage].dash} strokeLinecap={STAGE_DASH[stage].cap} />
             </svg>
-            {{ sow: "Sowing", grow: "Mid-season", harvest: "Harvest" }[stage]}
+            {{ sow: "Sowing", harvest: "Harvest" }[stage]}
           </span>
         ))}
+        <span><svg className="report-wcs-sample" viewBox="0 0 30 12" aria-hidden="true">
+          <line x1={1} x2={29} y1={6} y2={6} stroke={MUTED} strokeOpacity={0.6} strokeWidth={2} />
+          </svg>National timeline beyond the Analysis Seasons (overlap)</span>
         <span><b className="report-wcs-continue-key">»</b>Continues</span>
         <span><svg className="report-wcs-sample" viewBox="0 0 30 12" aria-hidden="true"><line x1={1} x2={29} y1={6} y2={6} stroke={PEAK} strokeWidth={1.5} strokeDasharray="6 4" /></svg>Peak month</span>
       </div>

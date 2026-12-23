@@ -3,91 +3,27 @@ import * as L from "leaflet";
 import { maplibreGL } from "@maplibre/maplibre-gl-leaflet";
 import * as maplibregl from "maplibre-gl";
 import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url";
-import type { ErrorEventType, MapGeoJSONFeature, StyleSpecification } from "maplibre-gl";
+import type { AddProtocolAction, ErrorEventType, MapGeoJSONFeature, StyleSpecification } from "maplibre-gl";
 import { Protocol } from "pmtiles";
 import { useMap } from "react-leaflet";
-import { BOUNDARY_HIGHLIGHT, BOUNDARY_LEVELS, BOUNDARY_STYLES, DASH_ARRAYS, WIDTH_ZOOM_STOPS } from "../boundaryStyles";
+import { BOUNDARY_LEVELS } from "../boundaryStyles";
+import {
+  BOUNDARY_RENDER_ORDER as RENDER_ORDER,
+  BOUNDARY_SOURCE_ID as SOURCE_ID,
+  boundaryLayers,
+  type BoundaryTileManifest,
+} from "../lib/boundary-layers";
+import { cachedTileProtocol } from "../lib/tile-cache";
+import { parentLookup, withParentNames, type ParentLookup } from "../lib/boundary-parents";
 
-interface BoundaryTileLayer {
-  id: string;
-  fields: string[];
-  key_fields: string[];
-  min_zoom: number;
-  max_zoom: number;
-}
+export type { BoundaryTileManifest } from "../lib/boundary-layers";
 
-export interface BoundaryTileManifest {
-  version: string;
-  url: string;
-  layers: BoundaryTileLayer[];
-}
-
-const SOURCE_ID = "administrative-boundaries";
 const FEATURE_LAYERS = BOUNDARY_LEVELS;
-// Draw finer boundaries first so coarser outlines stay on top.
-const RENDER_ORDER = [...BOUNDARY_LEVELS].reverse();
 
-function zoomWidth(width: number): any {
-  const at = (scale: number) => [
-    "case",
-    ["boolean", ["feature-state", "selected"], false], width * scale * 1.8,
-    ["boolean", ["feature-state", "hover"], false], width * scale * 1.4,
-    width * scale,
-  ];
-  if (WIDTH_ZOOM_STOPS.length < 2) return at(WIDTH_ZOOM_STOPS[0]?.[1] ?? 1);
-  return ["interpolate", ["linear"], ["zoom"], ...WIDTH_ZOOM_STOPS.flatMap(([zoom, scale]) => [zoom, at(scale)])];
-}
-
-function boundaryLayers(manifest: BoundaryTileManifest) {
-  const ordered = manifest.layers
-    .filter(layer => layer.id in BOUNDARY_STYLES)
-    .sort((a, b) => RENDER_ORDER.indexOf(a.id) - RENDER_ORDER.indexOf(b.id));
-  // Transparent fills make the whole shape clickable; they are bottom-most so lines draw above.
-  const fills = ordered.map(layer => ({
-    id: `admin-fill-${layer.id}`,
-    type: "fill" as const,
-    source: SOURCE_ID,
-    "source-layer": layer.id,
-    minzoom: layer.min_zoom,
-    maxzoom: layer.max_zoom + 1,
-    paint: {
-      "fill-color": BOUNDARY_HIGHLIGHT,
-      "fill-opacity": [
-        "case",
-        ["boolean", ["feature-state", "selected"], false], 0.18,
-        ["boolean", ["feature-state", "hover"], false], 0.1,
-        0,
-      ] as any,
-    },
-  }));
-  const lines = ordered.map(layer => {
-    const style = BOUNDARY_STYLES[layer.id];
-    return {
-      id: `admin-${layer.id}`,
-      type: "line" as const,
-      source: SOURCE_ID,
-      "source-layer": layer.id,
-      minzoom: layer.min_zoom,
-      maxzoom: layer.max_zoom + 1,
-      layout: { "line-cap": "butt" as const, "line-join": "round" as const },
-      paint: {
-        "line-color": [
-          "case",
-          ["boolean", ["feature-state", "selected"], false], BOUNDARY_HIGHLIGHT,
-          ["boolean", ["feature-state", "hover"], false], BOUNDARY_HIGHLIGHT,
-          style.color,
-        ] as any,
-        "line-opacity": style.opacity,
-        "line-width": zoomWidth(style.width),
-        ...(style.lineType === "solid" ? {} : { "line-dasharray": DASH_ARRAYS[style.lineType] }),
-      },
-    };
-  });
-  return [...fills, ...lines];
-}
 maplibregl.setWorkerUrl(workerUrl);
 const protocol = new Protocol();
-maplibregl.addProtocol("pmtiles", protocol.tile);
+// Overzoomed views re-request the archive's deepest tiles; serve repeats from memory.
+maplibregl.addProtocol("pmtiles", cachedTileProtocol(protocol.tile as AddProtocolAction));
 
 // Names shown on click, lowest level first, ending at State (Country shows only itself).
 const NAME_FIELDS: Record<string, string[]> = {
@@ -169,6 +105,14 @@ export default function AdministrativeBoundaryTiles({
     let hovered: { sourceLayer: string; id: string | number } | null = null;
     let selected: { sourceLayer: string; id: string | number } | null = null;
     let popup: maplibregl.Popup | null = null;
+    // Newer archives keep village parent names in one small file; load it once per archive version.
+    let parents: ParentLookup | null = null;
+    const parentsReady: Promise<void> = manifest.parent_names_url
+      ? fetch(new URL(manifest.parent_names_url, window.location.href).href)
+        .then(response => { if (!response.ok) throw new Error(`HTTP ${response.status}`); return response.json(); })
+        .then(file => { if (active) parents = parentLookup(file); })
+        .catch(error => { if (active) onErrorRef.current(`Could not load sub-district names: ${error instanceof Error ? error.message : error}`); })
+      : Promise.resolve();
 
     const setState = (
       feature: { sourceLayer: string; id: string | number } | null,
@@ -220,8 +164,14 @@ export default function AdministrativeBoundaryTiles({
       setState(selected, "selected", true);
       const nextPopup = new maplibregl.Popup({ closeButton: false, closeOnClick: true, maxWidth: "320px" })
         .setLngLat([event.latlng.lng, event.latlng.lat])
-        .setDOMContent(popupContent(key.sourceLayer, feature.properties ?? {}))
+        .setDOMContent(popupContent(key.sourceLayer, withParentNames(feature.properties ?? {}, parents)))
         .addTo(map);
+      if (!parents && manifest.parent_names_url && feature.properties && "parent_tp_id" in feature.properties) {
+        const properties = feature.properties;
+        void parentsReady.then(() => {
+          if (active && popup === nextPopup && parents) nextPopup.setDOMContent(popupContent(key.sourceLayer, withParentNames(properties, parents)));
+        });
+      }
       nextPopup.on("close", () => {
         setState(key, "selected", false);
         if (sameFeature(selected, key)) selected = null;

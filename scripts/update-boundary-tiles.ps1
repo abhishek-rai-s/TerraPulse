@@ -4,10 +4,16 @@
 #   .\scripts\update-boundary-tiles.ps1 villages
 #   .\scripts\update-boundary-tiles.ps1 states districts
 #   .\scripts\update-boundary-tiles.ps1 villages -Force
+#   .\scripts\update-boundary-tiles.ps1 all -Prune                      # also delete old archives/caches
+#   .\scripts\update-boundary-tiles.ps1 all -State "West Bengal"        # test build, app unaffected
+#   .\scripts\update-boundary-tiles.ps1 all -Bbox "87.0,22.0,88.0,23.0" # test build, app unaffected
 # Layers: country, states, districts, subdistricts, villages (or 'all').
 param(
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$Layers,
-    [switch]$Force
+    [switch]$Force,
+    [switch]$Prune,
+    [string]$State,
+    [string]$Bbox
 )
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -22,5 +28,8 @@ if ($LASTEXITCODE -ne 0) {
 
 $arguments = @($Layers | Where-Object { $_ })
 if ($Force) { $arguments += "--force" }
+if ($Prune) { $arguments += "--prune" }
+if ($State) { $arguments += @("--state", $State) }
+if ($Bbox) { $arguments += @("--bbox", $Bbox) }
 & $python (Join-Path $PSScriptRoot "build_boundary_tiles.py") @arguments
 exit $LASTEXITCODE

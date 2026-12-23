@@ -14,6 +14,27 @@ export const VEGETATION_INTENSITY = [
   { key: "no_data_km2", label: "No data", color: "#d5dad7" },
 ] as const;
 
+/* Kharif / Rabi / Zaid combinations on cropland (backend crop_intensity.AGRI_COMBINATION_ITEMS: same keys, order,
+   labels and colours). The eight combinations fill two legend rows of four; "No data" is listed after them. */
+export const AGRI_CROP_COMBINATIONS = [
+  { key: "no_crop_km2", label: "No crop", color: "#ece7dc" },
+  { key: "rabi_only_km2", label: "Rabi only", color: "#f2c14e" },
+  { key: "zaid_only_km2", label: "Zaid only", color: "#ee9cc4" },
+  { key: "kharif_only_km2", label: "Kharif only", color: "#8fd175" },
+  { key: "rabi_zaid_km2", label: "Rabi + Zaid", color: "#e0701b" },
+  { key: "kharif_rabi_km2", label: "Rabi + Kharif", color: "#1a7a33" },
+  { key: "kharif_zaid_km2", label: "Zaid + Kharif", color: "#b0306e" },
+  { key: "all_three_km2", label: "Rabi + Zaid + Kharif", color: "#5b2a86" },
+  { key: "no_data_km2", label: "No data", color: "#d5dad7" },
+] as const;
+
+/** Month names of a season, e.g. [11, 12, 1, 2] -> "Nov–Feb". */
+export function seasonMonthRange(months: readonly number[] | undefined) {
+  if (!months?.length) return "";
+  const names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return months.length === 1 ? names[months[0] - 1] : `${names[months[0] - 1]}–${names[months[months.length - 1] - 1]}`;
+}
+
 export const WATER_INTENSITY = [
   { key: "intensity_0_km2", label: "No seasons", color: "#d9c99d" },
   { key: "intensity_1_km2", label: "Single season", color: "#c6dbef" },
@@ -43,3 +64,19 @@ export const CLIMATE_CHART_COLORS = {
   soilMoisture: "#5b8f61",
 } as const;
 export const groundwaterStationColor = (index: number) => `hsl(${(index * 67) % 360} 42% 52%)`;
+
+/* Change in crops per year between two agricultural years (report section 5.4; backend crop_change: same labels and
+   colours). Teal = more / gained, brown = fewer / lost, purple = season shift, greys = unchanged. */
+export const CROP_CHANGE_CLASSES = [
+  { label: "More crops per year", color: "#1b9e9a" },
+  { label: "Fewer crops per year", color: "#9c5b22" },
+  { label: "Same number of crops, different seasons", color: "#7b4fa6" },
+  { label: "No change", color: "#d9d9d9" },
+] as const;
+export const CROP_SEASON_CHANGE_CLASSES = [
+  { label: "Gained (green in last year only)", color: "#1b9e9a" },
+  { label: "Lost (green in first year only)", color: "#9c5b22" },
+  { label: "Green in both years", color: "#6b6b6b" },
+  { label: "Green in neither year", color: "#d9d9d9" },
+] as const;
+export const CROP_CHANGE_NO_DATA = { label: "No data in one or both years (cropland)", color: "#111111" } as const;

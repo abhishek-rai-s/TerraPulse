@@ -487,7 +487,8 @@ class AnalysisService:
         sequences = {
             1: ("terrain", "runoff", "vegetation", "water", "area_profile"),
             2: ("area_profile", "terrain", "runoff", "vegetation", "water"),
-            3: ("area_profile", "terrain", "runoff", "vegetation", "water"),
+            # crop: crop intensity and monthly cropland green cover from the vegetation and land-cover results
+            3: ("area_profile", "terrain", "runoff", "vegetation", "water", "crop"),
         }
         if initial_batch["sequence_version"] not in sequences:
             raise AnalysisError("Unknown analysis batch sequence version")
@@ -503,18 +504,19 @@ class AnalysisService:
                 name = steps[step]
                 if self.db.cancellation_requested(batch_id):
                     raise JobCancelled("Cancelled from terminal.")
-                if ("terrain" if name == "runoff" else name) not in selected:
+                needs = {"vegetation", "area_profile"} if name == "crop" else {"terrain" if name == "runoff" else name}
+                if not needs <= selected:
                     self.db.update_analysis_batch(batch_id, step=step + 1)
                     continue
                 self.db.update_job_stage(batch_id, name)
-                label = "Site Profile" if name == "area_profile" else name.title()
+                label = {"area_profile": "Site Profile", "crop": "Crop intensity"}.get(name, name.title())
                 if name == "area_profile":
                     from .lulc_source import GEE_COLLECTION
                 errors = json.loads(batch["errors"])
                 stage_id = self.run_logger.start_stage(
                     run_id,
                     f"{label} processing",
-                    "Local" if name in ("terrain", "runoff") else "GEE / Local",
+                    "Local" if name in ("terrain", "runoff", "crop") else "GEE / Local",
                     module=name,
                     dataset=GEE_COLLECTION if name == "area_profile" else None,
                     parent_id=parent_stage_id,
@@ -531,7 +533,10 @@ class AnalysisService:
                 step_status = "Completed"
                 step_error = None
                 try:
-                    if name == "runoff":
+                    if name == "crop":
+                        self._run_crop(batch)
+                        job = {"status": "completed", "last_error": None}
+                    elif name == "runoff":
                         terrain = self.db.get_analysis(batch["terrain_id"]) if batch["terrain_id"] else None
                         if not terrain or terrain["status"] != "completed":
                             raise AnalysisError("Runoff skipped because terrain did not complete")
@@ -628,17 +633,31 @@ class AnalysisService:
         finally:
             self._active_run_id = previous_run_id
 
+    def _run_crop(self, batch):
+        """Build and save the batch's crop results, so reports and the dashboard only read them."""
+        from .crop_results import crop_results
+        veg = self.db.get_analysis(batch["vegetation_id"]) if batch["vegetation_id"] else None
+        area = self.db.get_analysis(batch["area_profile_id"]) if batch["area_profile_id"] else None
+        if not veg or veg["status"] != "completed" or not area or area["status"] != "completed":
+            # their own steps already reported why
+            log.info("Batch %s: crop intensity skipped because vegetation or land cover did not complete", batch["id"])
+            return
+        result = crop_results(self.S, self.grid, self.db, self.store, veg["id"], area["id"], today=self.today)
+        if result is None:
+            log.info("Batch %s: the land cover cannot serve as a crop mask; no crop results", batch["id"])
+
     def submit_terrain(self, geometry):
         geom, _, _ = normalize_aoi(geometry)
         prepare(self.S, self.grid, geom)
         geom = mapping(supported_aoi(self.S, self.grid, geom))
         geometry_hash = hash_json(geom)
+        from .dem_cache import DemSettings
         signature = hash_json({
-            "dataset": "GEM-15-v1",
+            "dataset": DemSettings.from_settings(self.S).label,
             "grid_version": self.S.grid.version,
             "resolution_m": 15,
             "context_m": 3000,
-            "processing": "terrain-core-v7",
+            "processing": "terrain-core-v8",
         })
         analysis_hash = hash_json({
             "product": "terrain",
@@ -926,6 +945,7 @@ class AnalysisService:
             self.run_logger.finish_stage(run_id, active_stage_id)
 
     def _run_terrain(self, row, out, progress):
+        from .dem_cache import DemSettings
         from .terrain import process_terrain_aoi
         from .terrain_processing import TerrainProcessingError
         from .terrain_source import TerrainSourceError
@@ -936,6 +956,7 @@ class AnalysisService:
                 self.grid,
                 self.S.data_dir,
                 lambda done, total, label: progress("terrain", done, total, label),
+                dem=DemSettings.from_settings(self.S),
             )
         except (TerrainSourceError, TerrainProcessingError, ValueError) as exc:
             raise AnalysisError(str(exc)) from exc
@@ -975,7 +996,8 @@ class AnalysisService:
             ) as dataset:
                 dataset.write(values, 1)
                 dataset.update_tags(
-                    dataset="GEM-15",
+                    dataset=result["source"].get("dataset", "GEM-15"),
+                    dem_version=(result["source"].get("dem") or {}).get("dem_version", ""),
                     vertical_datum=result["source"]["vertical_datum"],
                     attribution=result["source"]["attribution"],
                     license=result["source"]["license"],
@@ -988,10 +1010,17 @@ class AnalysisService:
             "analysis": {"id": row["id"], "aoi": json.loads(row["geometry"])},
             "source": result["source"],
             "definitions": {
-                "elevation_m": "GEM-15 DTM elevation in metres, EGM96 vertical datum.",
-                "slope_degrees": "Horn 3x3 slope in degrees.",
-                "contributing_area_km2": "D8 upstream contributing area including the cell itself.",
-                "twi": "Natural logarithm of specific catchment area divided by tangent of slope.",
+                "elevation_m": "Elevation in metres, EGM96 vertical datum: GEM-15 DTM, with its gaps filled from "
+                               "elevation-corrected Copernicus GLO-30 (a modified delta surface fill after Grohman et al., "
+                               "2006, with distance-aware interpolation informed by Tao et al., 2024) and short-range "
+                               "interpolation (hybrid DEM).",
+                "dem_source": "Source of each elevation pixel: 0 NoData, 1 GEM-15, 2 corrected Copernicus GLO-30, "
+                              "3 residual interpolation.",
+                "conditioned_elevation_m": "Priority-flood depression-filled copy of the elevation (Barnes et al., "
+                                           "2014), used only for flow routing; the elevation itself is not modified.",
+                "slope_degrees": "Horn 3x3 slope in degrees (Horn, 1981).",
+                "contributing_area_km2": "D8 upstream contributing area including the cell itself (O'Callaghan and Mark, 1984).",
+                "twi": "Natural logarithm of specific catchment area divided by tangent of slope (Beven and Kirkby, 1979).",
                 "twi_class": "AOI-relative median/MAD classes: low, moderate, high, very high.",
             },
             "summary": result["summary"],

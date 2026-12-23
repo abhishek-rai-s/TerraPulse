@@ -9,6 +9,7 @@ import TerrainResults from "./TerrainResults";
 import AreaProfilePanel from "./AreaProfilePanel";
 import ExpandableChart from "./ExpandableChart";
 import GroundwaterPanel from "./GroundwaterPanel";
+import CroplandPanel from "./CroplandPanel";
 import { MovingAverageLegend, MovingAverageLine, withThreeMonthAverage } from "./MovingAverage";
 import type { GroundwaterMapData, GroundwaterRefresh } from "./GroundwaterPanel";
 import type { ElevationLegend, SlopeLegend, WetnessLegend } from "./TerrainResults";
@@ -299,6 +300,7 @@ export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaPr
     if (!groundwaterEnabled && tab === "groundwater") setTab("climatology");
   }, [groundwaterEnabled, tab]);
   const [localProduct, setLocalProduct] = useState<"vegetation" | "water">("vegetation");
+  const [vegetationView, setVegetationView] = useState<"vegetation" | "cropland">("vegetation");
   const selectedProduct = onProductChange ? activeProduct : localProduct;
   const selectProduct = (product: "vegetation" | "water") => {
     setLocalProduct(product);
@@ -321,7 +323,7 @@ export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaPr
       </div>
     </div>
     {tab === "climatology" ? null
-        : tab === "groundwater" ? groundwaterEnabled ? <GroundwaterPanel geometry={geometry} startYear={startYear} endYear={endYear} refresh={groundwaterRefresh} onMapDataChange={onGroundwaterMapDataChange} /> : null
+        : tab === "groundwater" ? null
         : tab === "area_profile" ? areaProfileAnalysis?.result ? <AreaProfilePanel result={areaProfileAnalysis.result}
           year={areaProfileYear ?? areaProfileAnalysis.result.years[areaProfileAnalysis.result.years.length - 1]}
           selectedClass={selectedAreaProfileClass ?? null}
@@ -336,6 +338,13 @@ export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaPr
           onAnalysisChange={value => onTerrainAnalysisChange?.(value)}
           onThresholdsChanged={() => onTerrainThresholdsChanged?.()} /> : null
           : selectedProduct === "water" ? r ? <WaterResults result={r} /> : null : r ? <>
+    <div className="climate-parameters vegetation-views" role="tablist" aria-label="Vegetation section">
+      {([["vegetation", "Vegetation"], ["cropland", "Cropland"]] as const).map(([id, label]) =>
+        <button key={id} type="button" role="tab" aria-selected={vegetationView === id} className={vegetationView === id ? "selected" : ""} onClick={() => setVegetationView(id)}>{label}</button>)}
+    </div>
+    {vegetationView === "cropland"
+      ? <CroplandPanel vegetationId={a?.id} areaProfileId={areaProfileAnalysis?.status === "completed" ? areaProfileAnalysis?.id : undefined} />
+      : <>
     {coverageKpis(r, "vegetation_km2", "vegetation")}
     <ExpandableChart className="chartbox" title="Annual | vegetation Intensity Area (km²)"><h4>Annual | vegetation Intensity Area (km²)</h4>
       <div className="chart-expandable-plot" style={{ height: 260 }}><ResponsiveContainer><BarChart data={r.annual} reverseStackOrder={false}>{grid}<XAxis dataKey="year" tick={tick} height={45} label={chartXAxisLabel("Year")} /><YAxis tick={tick} width={85} tickFormatter={value => axisTickNumber(Number(value))} label={chartYAxisLabel("Area (km²)")} {...intensityAxisProps(r.aoi?.area_km2)} /><Tooltip content={<AnnualTooltip />} />
@@ -352,7 +361,10 @@ export default function ResultsPanel({ a, waterAnalysis, terrainAnalysis, areaPr
       <MonthlyAreaChart rows={rows} keyName="vegetation_km2" palette={VEGETATION_MONTHLY_COVERAGE} yLabel="Vegetation area (km²)" height={200} tooltip={<MonthlyVegetationTooltip />} />
       </ExpandableChart>
     <div className="climate-method vegetation-method"><b>Source</b><p><a href={DATASETS.sentinel2.url} target="_blank" rel="noreferrer">{DATASETS.sentinel2.name}</a> surface-reflectance imagery (red/B4 and near-infrared/B8 bands), accessed through Google Earth Engine. <br /><br />Monthly NDVI is cloud-masked using the Sentinel-2 Scene Classification Layer and classified using the configured vegetation thresholds. This is a rule-based vegetation indicator, not a validated land-cover map.</p></div>
+    </>}
     </> : <div className="climate-placeholder"><h4>Analysis results</h4><p>Run the vegetation analysis to view its charts. Climatology can be used independently.</p></div>}
+    {/* mounted once groundwater data is ready, so its stations reach the map legend without opening this tab */}
+    {groundwaterEnabled && <div hidden={tab !== "groundwater"}><GroundwaterPanel geometry={geometry} startYear={startYear} endYear={endYear} refresh={groundwaterRefresh} onMapDataChange={onGroundwaterMapDataChange} /></div>}
     <div hidden={tab !== "climatology"}><ClimatologyPanel geometry={geometry} startYear={startYear} endYear={endYear} runId={runId} /></div>
   </section>);
 }

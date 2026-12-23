@@ -2,7 +2,7 @@ import { DATASETS } from "./lib/references";
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { CSSProperties, FormEvent, ReactNode } from "react";
 import L from "leaflet";
-import { get, post, upload, preview, terrainPreview, areaProfilePreview, cropOutlinePreview, searchPlaces, ApiError } from "./api";
+import { get, post, upload, preview, terrainPreview, areaProfilePreview, cropOutlinePreview, cropSeasonsPreview, searchPlaces, ApiError } from "./api";
 import Logo from "./components/Logo";
 import StartupScreen from "./components/StartupScreen";
 import MapView, { CoverageLayer, Overlay, SearchLocation, TerrainOverlay } from "./components/MapView";
@@ -167,6 +167,10 @@ export default function App() {
   const [areaProfileClass, setAreaProfileClass] = useState<number | null>(null);
   const [areaProfileOverlay, setAreaProfileOverlay] = useState<Overlay | null>(null);
   const [areaProfileLegend, setAreaProfileLegend] = useState<any>(null);
+  const [cropSeasonsVisible, setCropSeasonsVisible] = useState(false);
+  const [cropSeasonsOverlay, setCropSeasonsOverlay] = useState<Overlay | null>(null);
+  const [cropSeasonsLegend, setCropSeasonsLegend] = useState<any>(null);
+  const [cropSeasonsError, setCropSeasonsError] = useState("");
   const [areaProfileVisible, setAreaProfileVisible] = useState(false);
   const [profileVectorVisibility, setProfileVectorVisibility] = useState({ soil: false, aquifer: false });
   const [profileVectors, setProfileVectors] = useState<Partial<Record<"soil" | "aquifer", { id: string; data: ProfileVector }>>>({});
@@ -686,6 +690,41 @@ export default function App() {
   useEffect(() => () => {
     if (areaProfileOverlay?.url) URL.revokeObjectURL(areaProfileOverlay.url);
   }, [areaProfileOverlay?.url]);
+  // Kharif / Rabi / Zaid combinations on cropland: the agricultural year (June–May) holding the selected period.
+  const cropSeasonsBatch = analysisBatch?.vegetation_id && analysisBatch.area_profile_id
+    && vegetationAnalysis?.status === "completed" && areaProfileAnalysis?.status === "completed" ? analysisBatch.id : null;
+  const cropSeasonsYear = (() => {
+    const year = Number(sel.slice(0, 4));
+    if (!Number.isFinite(year) || !sel) return undefined;
+    const month = /^\d{4}-\d{2}$/.test(sel) ? Number(sel.slice(5, 7)) : null;
+    return month != null && month < 6 ? year - 1 : year;
+  })();
+  useEffect(() => {
+    if (!cropSeasonsBatch || !cropSeasonsVisible || mapDisplayMode !== "timeline") {
+      setCropSeasonsOverlay(null); setCropSeasonsLegend(null); setCropSeasonsError("");
+      return;
+    }
+    let disposed = false;
+    void cropSeasonsPreview(cropSeasonsBatch, cropSeasonsYear).then(value => {
+      if (disposed) { URL.revokeObjectURL(value.url); return; }
+      const year = value.legend?.agri_year;
+      setCropSeasonsOverlay({ url: value.url, bounds: value.bounds, opacity });
+      setCropSeasonsLegend({
+        ...value.legend,
+        items: (value.legend?.items ?? []).filter((item: any) => item.lineStyle !== "hollow"),
+        note: typeof year === "number" ? `Agricultural year ${year}-${String((year + 1) % 100).padStart(2, "0")} (June ${year} to May ${year + 1}); cropland only.` : "Cropland only.",
+      });
+      setCropSeasonsError("");
+    }).catch(reason => {
+      if (disposed) return;
+      setCropSeasonsOverlay(null);
+      setCropSeasonsError(reason instanceof Error ? reason.message : "Could not load the crop season map.");
+    });
+    return () => { disposed = true; };
+  }, [cropSeasonsBatch, cropSeasonsVisible, cropSeasonsYear, opacity, mapDisplayMode]);
+  useEffect(() => () => {
+    if (cropSeasonsOverlay?.url) URL.revokeObjectURL(cropSeasonsOverlay.url);
+  }, [cropSeasonsOverlay?.url]);
   // Crop outline of the period on the map (both periods in compare mode), from the land cover of the same year.
   const cropOutlineId: string | null = areaProfileAnalysis?.status === "completed" && areaProfileAnalysis.result?.years?.length ? areaProfileAnalysis.id : null;
   const cropOutlineYears = (mapDisplayMode === "compare" ? [compareLeftPeriod, compareRightPeriod] : [sel]).map(period => period.slice(0, 4)).join(",");
@@ -1386,30 +1425,8 @@ export default function App() {
                   </button>
                   {showOpacity && <div ref={opacityPopover} className="opacity-popover" role="group" aria-label="Analysis layer opacity"><label htmlFor="layer-opacity-slider">Layer opacity <output>{Math.round(opacity * 100)}%</output></label><input id="layer-opacity-slider" type="range" min="0.2" max="1" step="0.05" value={opacity} onChange={event => setOpacity(Number(event.target.value))} /></div>}
                 </div>
-                {(mapDisplayMode === "timeline" ? vegetationOverlay : compareOverlays?.vegetation) && <div className="map-product-legend">
-                  <MapLayerLegend name="Vegetation" visible={vegetationVisible} onChange={() => setVegetationVisible(value => !value)}
-                    legend={mapDisplayMode === "timeline" ? vegetationLegend : compareLegends?.vegetation?.left ?? compareLegends?.vegetation?.right}>
-                    <label className="map-layer-toggle layer-suboption" title={cropOutlineId ? "Outline the land-cover Crops class and fade everything else" : "Needs a completed land-cover (Site Profile) analysis"}>
-                      <input type="checkbox" checked={cropOutlineVisible && !!cropOutlineId} disabled={!cropOutlineId} onChange={() => setCropOutlineVisible(value => !value)} />
-                      <span>Crop area outline</span>
-                    </label>
-                    {!cropOutlineId && <div className="muted layer-suboption-note">Needs land-cover results</div>}
-                    {cropOutlineShown && <div className="layer-suboption-note">
-                      {!cropOutlines && <span className="muted" role="status">Loading crop area…</span>}
-                      {cropOutlineImages.some(image => image?.legend.has_crops) && <div className="crop-outline-key"><i style={{ borderColor: cropOutlineImages.find(image => image)?.legend.color }} />Crop area (outside is faded)</div>}
-                      {cropOutlineNotes.map(note => <div className="muted" key={note}>{note}</div>)}
-                      {cropOutlineError && <span className="err" role="alert">{cropOutlineError}</span>}
-                    </div>}
-                  </MapLayerLegend>
-                </div>}
-                {(mapDisplayMode === "timeline" ? waterOverlay : compareOverlays?.water) && <div className="map-product-legend">
-                  <MapLayerLegend name="Surface Water" visible={waterVisible} onChange={() => setWaterVisible(value => !value)}
-                    legend={mapDisplayMode === "timeline" ? waterLegend : compareLegends?.water?.left ?? compareLegends?.water?.right} />
-                </div>}
-                {mapDisplayMode === "compare" && compareError && <span className="compare-error" role="alert">{compareError}</span>}
-                {mapDisplayMode === "compare" && !compareLegends && !compareError && <span className="muted" role="status">Loading comparison maps…</span>}
-                {ovErr && <span className="err" role="status">{ovErr}</span>}
               </>}
+              {/* legend order: land cover, vegetation, crop, water, then the reference layers */}
               {areaProfileAnalysis?.result && <div className="map-product-legend">
                 <MapLayerLegend name="Annual Land cover" legend={mapDisplayMode === "timeline" ? areaProfileLegend : compareLegends?.area_profile?.left ?? compareLegends?.area_profile?.right}
                   visible={areaProfileVisible} onChange={() => {
@@ -1430,6 +1447,40 @@ export default function App() {
                 {areaProfileVisible && (areaProfileOverlay || compareOverlays?.area_profile) && <span className="muted" role="status" style={{ fontSize: 11 }}>Click inside the map to identify a land-cover class.</span>}
                 {areaProfileError && <span className="err" role="alert">{areaProfileError}</span>}
               </div>}
+              {layers && <>
+                {(mapDisplayMode === "timeline" ? vegetationOverlay : compareOverlays?.vegetation) && <div className="map-product-legend">
+                  <MapLayerLegend name="Vegetation" visible={vegetationVisible} onChange={() => setVegetationVisible(value => !value)}
+                    legend={mapDisplayMode === "timeline" ? vegetationLegend : compareLegends?.vegetation?.left ?? compareLegends?.vegetation?.right}>
+                    <label className="map-layer-toggle layer-suboption" title={cropOutlineId ? "Outline the land-cover Crops class and fade everything else" : "Needs a completed land-cover (Site Profile) analysis"}>
+                      <input type="checkbox" checked={cropOutlineVisible && !!cropOutlineId} disabled={!cropOutlineId} onChange={() => setCropOutlineVisible(value => !value)} />
+                      <span>Crop area outline</span>
+                    </label>
+                    {!cropOutlineId && <div className="muted layer-suboption-note">Needs land-cover results</div>}
+                    {cropOutlineShown && <div className="layer-suboption-note">
+                      {!cropOutlines && <span className="muted" role="status">Loading crop area…</span>}
+                      {cropOutlineImages.some(image => image?.legend.has_crops) && <div className="crop-outline-key"><i style={{ borderColor: cropOutlineImages.find(image => image)?.legend.color }} />Crop area (outside is faded)</div>}
+                      {cropOutlineNotes.map(note => <div className="muted" key={note}>{note}</div>)}
+                      {cropOutlineError && <span className="err" role="alert">{cropOutlineError}</span>}
+                    </div>}
+                  </MapLayerLegend>
+                </div>}
+              </>}
+              {cropSeasonsBatch && <div className="map-product-legend">
+                <MapLayerLegend name="Crop season combinations" legend={cropSeasonsLegend} visible={cropSeasonsVisible}
+                  onChange={() => setCropSeasonsVisible(value => !value)} />
+                {cropSeasonsVisible && !cropSeasonsOverlay && !cropSeasonsError && mapDisplayMode === "timeline" && <span className="muted" role="status">Loading crop season map…</span>}
+                {cropSeasonsVisible && mapDisplayMode === "compare" && <span className="muted" role="status" style={{ fontSize: 11 }}>Shown in timeline mode.</span>}
+                {cropSeasonsError && <span className="err" role="alert">{cropSeasonsError}</span>}
+              </div>}
+              {layers && <>
+                {(mapDisplayMode === "timeline" ? waterOverlay : compareOverlays?.water) && <div className="map-product-legend">
+                  <MapLayerLegend name="Surface Water" visible={waterVisible} onChange={() => setWaterVisible(value => !value)}
+                    legend={mapDisplayMode === "timeline" ? waterLegend : compareLegends?.water?.left ?? compareLegends?.water?.right} />
+                </div>}
+                {mapDisplayMode === "compare" && compareError && <span className="compare-error" role="alert">{compareError}</span>}
+                {mapDisplayMode === "compare" && !compareLegends && !compareError && <span className="muted" role="status">Loading comparison maps…</span>}
+                {ovErr && <span className="err" role="status">{ovErr}</span>}
+              </>}
               {areaProfileAnalysis?.result && (["soil", "aquifer"] as const).map(dataset => {
                 const layer = visibleProfileVectors.find(item => item.dataset === dataset);
                 const items = layer ? [...new Map(layer.data.features.map(feature => {
@@ -1506,6 +1557,7 @@ export default function App() {
               cropOutline={mapDisplayMode === "timeline" && vegetationOverlay && cropOutlineImages[0] ? { ...cropOutlineImages[0], opacity: 1 } : null}
               waterOverlay={mapDisplayMode === "timeline" && waterVisible && waterOverlay ? { ...waterOverlay, opacity } : null}
               areaProfileOverlay={mapDisplayMode === "timeline" && areaProfileVisible && areaProfileOverlay ? { ...areaProfileOverlay, opacity } : null}
+              cropSeasonsOverlay={mapDisplayMode === "timeline" && cropSeasonsVisible && cropSeasonsOverlay ? { ...cropSeasonsOverlay, opacity } : null}
               groundwaterStations={groundwaterStationsVisible ? groundwaterMapData?.stations ?? null : null}
               onAreaProfileClick={identifyAreaProfilePoint}
               terrainOverlays={terrainOverlays.map(layer => ({

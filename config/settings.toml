@@ -73,6 +73,25 @@ SM = [3, 4, 5]
 MO = [6, 7, 8, 9]
 PM = [10, 11, 12]
 
+[agri_seasons]                    # crop seasons (Kharif, Rabi, Zaid, in this order) for cropping intensity; months must not overlap.
+kharif = [6, 7, 8, 9, 10]         # the agricultural year starts in Kharif's first month: 2023-24 = Jun 2023 to May 2024
+rabi = [11, 12, 1, 2]
+zaid = [3, 4, 5]
+
+[dem]                             # [STORE] elevation source for terrain and groundwater; any change makes a new hybrid DEM cache
+# Hybrid DEM = GEM-15 DTM, with its NoData gaps filled from Copernicus GLO-30 (+ an interpolated GEM - Copernicus
+# delta) and then short-range interpolation. Method: backend/terrapulse/dem_hybrid.py (defaults from the team's notebook).
+source = "hybrid"                 # "hybrid", or "gem15" for GEM-15 only (gaps stay NoData)
+block_cells = 10                  # generated per 10 x 10 km block of 1 km cells (with context), stored per 1 km cell
+delta_near_m = 300                # Gaussian scales of the delta surface; a gap pixel takes the scale for its
+delta_medium_m = 1000             #   distance from the nearest pixel where both DEMs are valid
+delta_far_m = 3000
+max_delta_distance_m = 3000       # no Copernicus fill further than this from any overlap
+residual_max_distance_m = 300     # remaining gaps filled by local interpolation only within this distance
+sea_max_elevation_m = 0.0         # GEM gap pixels where Copernicus is at/below this are sea: left NoData
+flag_delta_p95_m = 10             # review flags in the block metadata (the DEM is still used)
+flag_boundary_step_m = 5
+
 [processing]
 chunk_size = 512                  # Zarr spatial chunk
 compression_level = 5             # zstd

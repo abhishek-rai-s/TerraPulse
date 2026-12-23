@@ -69,7 +69,7 @@ def test_groundwater_only_prepares_aoi_dem_without_terrain_processing(tmp_path, 
     app = create_app(settings, today=TODAY)
     calls = []
     monkeypatch.setattr("terrapulse.terrain.fetch_terrain_windows",
-                        lambda geometry, _grid, _data_dir, progress: calls.append(("aoi_dem", geometry.bounds)))
+                        lambda geometry, _grid, _data_dir, progress, dem=None: calls.append(("aoi_dem", geometry.bounds)))
     monkeypatch.setattr("terrapulse.terrain.process_terrain_aoi",
                         lambda *_args: pytest.fail("terrain derivatives must not run"))
     monkeypatch.setattr(app.state.groundwater, "refresh",
@@ -223,7 +223,7 @@ def test_batch_persists_selection_and_skips_unselected_stages(tmp_path, monkeypa
         db.recover_abandoned_jobs()
     assert service.run_one(job_id=batch_id)
     batch = client.get(f"/api/analysis-batches/{batch_id}").json()
-    assert batch["status"] == "completed" and batch["step"] == 5
+    assert batch["status"] == "completed" and batch["step"] == 6   # sequence 3 ends with the crop step
     assert events == (["vegetation"] if "vegetation" in selection else [])
     assert len(attempts) == (2 if "vegetation" in selection else 0)
     assert batch["terrain_id"] is None and batch["runoff_id"] is None
@@ -680,7 +680,7 @@ def test_dataset_metadata_uses_latest_indexed_scene(world, monkeypatch):
     assert imagery["name"] == "Sentinel-2 L2A"
     assert imagery["latest_data"] == max(scene.datetime.date() for scene in world["scenes"]).isoformat()
     assert terrain["name"] == "Google GEM-15 elevation model (15 m)"
-    assert terrain["latest_data_label"] == "Static model (v1)"
+    assert terrain["latest_data_label"] == "Static model (v1.1.0)"
     assert terrain["source"]["license"] == "CC-BY-4.0"
     assert terrain["source"]["vertical_datum"] == "EGM96 (EPSG:5773)"
     lulc = next(dataset for dataset in datasets if dataset["id"] == "projects/sat-io/open-datasets/landcover/ESRI_Global-LULC_10m_TS")

@@ -101,9 +101,13 @@ Changes:
 5. **Earth Engine auth.** Use a GCP **service account** registered for Earth Engine on
    `GEE_PROJECT_ID`. Mount its key and set `GOOGLE_APPLICATION_CREDENTIALS`. The
    `gcloud auth application-default login` used locally does not work on a server.
-6. **Reference data on the volume (~5 GB: `Shapefiles` 2.0 GB, `boundaries` 3.1 GB).** Copy `data/Shapefiles/` (states/districts GeoPackages,
-   soil/aquifer sources) to the server's data volume once. Then rebuild or copy the boundary
-   index and tiles (`scripts/build_boundary_tiles.py`).
+6. **Reference data on the volume (~2.5 GB: `Shapefiles` 2.0 GB, boundary tiles 0.47 GB).** Copy `data/Shapefiles/`
+   (admin GeoPackages, which the backend reads for AOI and report names, plus soil/aquifer sources) to the
+   server's data volume once. For the map's boundary tiles, copy only the active set, built locally:
+   `python scripts/boundary_deploy_set.py --out <folder>` (add `--rollback <version>` to include one older set),
+   then copy `<folder>/boundaries` to `DATA_DIR/boundaries`. Never copy `data/boundaries/cache/`,
+   `test-builds/` or old archives. Serving (nginx, CDN) is in
+   [administrative-boundaries.md](administrative-boundaries.md#production-serving).
 
 ### 3.3 Frontend on Vercel
 
@@ -179,8 +183,8 @@ allowance, and **scale-to-zero after ~5 min idle**.
 - [ ] Create the GCP service account, register it for Earth Engine, and download its key
   (store it as a secret, never in git).
 - [ ] Provision the backend VM or container host with a data volume of **≥ 25 GB**. Because
-  of the fresh start, only reference data is copied: `Shapefiles` (2.0 GB) and
-  `boundaries` (3.1 GB). `analyses`, `store` and `cache` start empty on the server and grow
+  of the fresh start, only reference data is copied: `Shapefiles` (2.0 GB) and the active
+  boundary tile set (0.47 GB, from `scripts/boundary_deploy_set.py`). `analyses`, `store` and `cache` start empty on the server and grow
   with use (locally they are ~5 GB together after a few weeks of testing). Point `api.<domain>` at it and set up TLS (Caddy or nginx
   with Let's Encrypt).
 - [ ] Create the Vercel project from the GitHub repo and set Root Directory to `frontend`.
@@ -211,7 +215,8 @@ allowance, and **scale-to-zero after ~5 min idle**.
 ### Phase 5 — Go live (½ day)
 - [ ] Set the backend env vars (table below) and `docker compose up -d`
 - [ ] Create the baseline schema in the Neon main branch (empty database; fresh start)
-- [ ] Copy the reference data (`Shapefiles`, `boundaries`) onto the volume and build the boundary tiles
+- [ ] Copy the reference data onto the volume: `Shapefiles`, and the boundary tile set from
+  `scripts/boundary_deploy_set.py` (no need to build tiles on the server)
 - [ ] Assign the production domain in Vercel
 - [ ] Smoke test with `docs/manual-test-checklist.md`
 

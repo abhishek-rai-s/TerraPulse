@@ -19,7 +19,7 @@ from . import __version__
 from . import aoi_io
 from . import references
 from .groundwater import GroundwaterCancelled, GroundwaterService
-from .boundary_tiles import BoundaryTilesNotBuiltError, active_manifest, archive_path
+from .boundary_tiles import BoundaryTilesNotBuiltError, active_manifest, archive_path, parent_names_path
 from .climatology import OpenMeteoClimateService, OpenMeteoService, SOIL_MOISTURE_VARIABLES
 from .climate_config import OpenMeteoConfig
 from .coverage import CoverageIndex
@@ -28,6 +28,7 @@ from .cli import setup_logging
 from .db import DB, hash_json
 from .public_access import PublicAccessMiddleware, public_mode_enabled
 from .dates import last_complete_label, months_between
+from .dem_cache import DemSettings
 from .runtime import analysis_runtime
 from .run_logging import RunLogger, collect_timings, timed_operation
 from .settings import Settings, load
@@ -196,7 +197,8 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
         app.add_middleware(PublicAccessMiddleware)
     app.state.S, app.state.db, app.state.svc, app.state.climatology = S, db, svc, climatology
     groundwater = GroundwaterService(S.db_path, S.root / "data" / "Shapefiles" / "INDIA_DISTRICTS.gpkg",
-                                    S.root / "config" / "wris_administrative_mapping.json", S.data_dir, grid)
+                                    S.root / "config" / "wris_administrative_mapping.json", S.data_dir, grid,
+                                    DemSettings.from_settings(S))
     app.state.groundwater = groundwater
     coverage_index = CoverageIndex(S, db, groundwater)
     groundwater_progress: dict[str, dict[str, int]] = {}
@@ -287,6 +289,10 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
             GEM15_STAC_ROOT,
             GEM15_VERTICAL_DATUM,
         )
+        from .dem_sources import (
+            COPERNICUS_ATTRIBUTION, COPERNICUS_COLLECTION, COPERNICUS_LICENSE, COPERNICUS_STAC_API,
+            COPERNICUS_VERTICAL_DATUM,
+        )
 
         collection = S.data_source.gee_collection
         display_name = ("Sentinel-2 L2A" if collection == "COPERNICUS/S2_SR_HARMONIZED"
@@ -325,9 +331,9 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
             "id": "google-gem-15-v1",
             "name": "Google GEM-15 elevation model (15 m)",
             "latest_data": None,
-            "latest_data_label": "Static model (v1)",
+            "latest_data_label": "Static model (v1.1.0)",
             "category": "static",
-            "used_for": "Terrain: elevation, slope, aspect, contours and hillshade",
+            "used_for": "Terrain: elevation, slope, aspect, contours and hillshade (primary source of the hybrid DEM)",
             "url": references.url("gem15"),
             "source": {
                 "label": "GEM-15 STAC catalog",
@@ -336,6 +342,22 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
                 "license": GEM15_LICENSE,
                 "resolution_m": 15,
                 "vertical_datum": GEM15_VERTICAL_DATUM,
+            },
+        }, {
+            "id": "copernicus-glo-30",
+            "name": "Copernicus GLO-30 DSM (30 m)",
+            "latest_data": None,
+            "latest_data_label": "Static model",
+            "category": "static",
+            "used_for": "Terrain: fills GEM-15 gaps (delta-corrected) in the hybrid DEM",
+            "url": references.url("copernicus_glo30"),
+            "source": {
+                "label": "Earth Search STAC (cop-dem-glo-30)",
+                "url": COPERNICUS_STAC_API + "/collections/" + COPERNICUS_COLLECTION,
+                "attribution": COPERNICUS_ATTRIBUTION,
+                "license": COPERNICUS_LICENSE,
+                "resolution_m": 30,
+                "vertical_datum": COPERNICUS_VERTICAL_DATUM,
             },
         }, {
             "id": collection,
@@ -466,13 +488,24 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
         response.headers["Cache-Control"] = "no-cache"
         return manifest
 
-    @app.get("/api/boundaries/tiles/{version}.pmtiles")
+    # GET and HEAD (some CDNs/proxies probe with HEAD). Never add response compression here: PMTiles
+    # clients read byte ranges, and a gzip middleware or proxy would break Range/Content-Range.
+    @app.api_route("/api/boundaries/tiles/{version}.pmtiles", methods=["GET", "HEAD"])
     def boundary_tiles_archive(version: str):
         try:
             path = archive_path(S.data_dir, version)
         except FileNotFoundError:
             err(404, "boundary_tiles_not_found", "No administrative boundary archive exists for this version.")
         return FileResponse(path, media_type="application/vnd.pmtiles",
+                            headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
+    @app.api_route("/api/boundaries/tiles/{version}.parents.json", methods=["GET", "HEAD"])
+    def boundary_tiles_parent_names(version: str):
+        try:
+            path = parent_names_path(S.data_dir, version)
+        except FileNotFoundError:
+            err(404, "boundary_parent_names_not_found", "No sub-district names exist for this boundary version.")
+        return FileResponse(path, media_type="application/json",
                             headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
     # ---------------------------------------------------------------- AOI
@@ -812,178 +845,145 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
         return {"key": f"{profile.get('id')}:{year}:{cache_key}", "year": year,
                 "water": water, "built": built, "load": load}
 
-    def crop_intensity_dir(vegetation_id: str, area_id: str) -> Path:
-        """Annual crop-intensity rasters sit next to the vegetation analysis, one folder per land-cover run."""
-        return S.analyses_dir / vegetation_id / "crop_intensity" / area_id
+    def batch_crop_results(batch) -> dict | None:
+        """The batch's saved crop results (built by its "crop" step), or None when vegetation or land cover is missing.
 
-    def crop_inputs(analyses: dict, results: dict) -> tuple[int, dict[int, str]] | None:
-        """(Crops class code, {land-cover year: cache key}) when the batch has usable vegetation and land cover."""
-        veg_row, area_row = analyses.get("vegetation") or {}, analyses.get("area_profile") or {}
-        area_result = results.get("area_profile")
-        if (not svc or veg_row.get("status") != "completed" or area_row.get("status") != "completed"
-                or not results.get("vegetation") or not area_result):
+        Batches from before that step get them built here once and saved. Never raises: the report must still
+        build without them.
+        """
+        from .crop_results import crop_results
+        try:
+            return crop_results(S, grid, db, store, batch["vegetation_id"], batch["area_profile_id"], today=today)
+        except Exception as exc:
+            log.warning("Crop results skipped for batch %s: %s", batch.get("id"), exc)
             return None
-        from .area_profile import SOURCE_COLLECTION, year_product_hash
-        from .crop_intensity import crops_class_code
-        if area_result.get("source", {}).get("collection") != SOURCE_COLLECTION:
-            return None
-        cache_keys = {year: area_result.get("cache_keys", {}).get(str(year))
-                      for year in sorted(int(y) for y in area_result.get("years", []))}
-        if not cache_keys or any(key != year_product_hash(S, year) for year, key in cache_keys.items()):
-            return None
-        return crops_class_code(area_result.get("classes") or None), cache_keys
 
-    def crop_land_cover(geometry: dict, ctx, cache_keys: dict[int, str]) -> dict[int, np.ndarray] | None:
-        """Land-cover class arrays per year from the cell cache, or None when a year is not fully cached."""
-        from .area_profile import _assemble_year, year_cache_state
-        from .lulc_source import LULCProvider
-        cells = svc.water_store.request_cells(geometry)
-        land_cover = {}
-        for year, cache_key in cache_keys.items():
-            if year_cache_state(S, db, grid, cells, year, cache_key) != "available":
-                log.warning("Land cover for %s is not fully cached; crop results skipped", year)
-                return None
-            land_cover[year] = _assemble_year(S, grid, db, LULCProvider(settings=S), cache_key, year, cells, ctx, [])
-        return land_cover
-
-    def crop_green_for_batch(batch, analyses: dict, results: dict) -> list[dict] | None:
-        """Monthly green cover on cropland for the report's water cycle (cached on disk), or None.
+    def batch_crop_change(batch, crops: dict | None) -> dict | None:
+        """Change in crops per year between the first and last agricultural year with a crop map (section 5.4).
 
         Never raises: the report must still build without it.
         """
+        from .crop_change import crop_change
+        if not crops:
+            return None
+        years = [row["year"] for row in crops["agricultural"]["annual"] if row.get("cropland_km2") is not None]
         try:
-            inputs = crop_inputs(analyses, results)
-            if inputs is None:
-                return None
-            from .analysis import month_arrays
-            from .crop_intensity import CROP_GREEN_VERSION, monthly_crop_green
-            crops_code, cache_keys = inputs
-            veg_row, area_row = analyses["vegetation"], analyses["area_profile"]
-            path = crop_intensity_dir(veg_row["id"], area_row["id"]) / "crop_green_monthly.json"
-            key = hash_json({"version": CROP_GREEN_VERSION, "vegetation": veg_row["id"], "area": area_row["id"],
-                             "lulc": cache_keys, "crops": crops_code,
-                             "finished": [veg_row.get("finished"), area_row.get("finished")]})
-            if path.is_file():
-                try:
-                    cached = json.loads(path.read_text(encoding="utf-8"))
-                    if cached.get("key") == key:
-                        return cached["monthly"]
-                except (OSError, json.JSONDecodeError):
-                    pass
-            geometry = json.loads(veg_row["geometry"])
-            ctx = prepare(S, grid, geometry)
-            land_cover = crop_land_cover(geometry, ctx, cache_keys)
-            if land_cover is None:
-                return None
-            th = analysis_thresholds(S, veg_row["id"])
-            monthly = monthly_crop_green(results["vegetation"].get("monthly") or [],
-                                         lambda label: month_arrays(store, th, label, ctx)[0],
-                                         land_cover, crops_code, ctx.mask, ctx.row_area)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = path.with_suffix(".partial")
-            temporary.write_text(json.dumps({"key": key, "monthly": monthly}), encoding="utf-8")
-            os.replace(temporary, path)
-            return monthly
+            veg_row = db.get_analysis(batch["vegetation_id"])
+            try:
+                monthly = json.loads((S.analyses_dir / batch["vegetation_id"] / "result.json").read_text(encoding="utf-8")).get("monthly")
+            except (OSError, json.JSONDecodeError):
+                monthly = None
+            return crop_change(S, grid, batch["vegetation_id"], batch["area_profile_id"],
+                               json.loads(veg_row["geometry"]), years, monthly)
         except Exception as exc:
-            log.warning("Crop green cover skipped for report batch %s: %s", batch.get("id"), exc)
+            log.warning("Crop change skipped for batch %s: %s", batch.get("id"), exc)
             return None
 
-    def crop_intensity_for_batch(batch, analyses: dict, results: dict) -> dict | None:
-        """Crop intensity for report section 5.2 (cached on disk), or None when vegetation or land cover is missing.
-
-        Never raises: the report must still build without it.
-        """
-        try:
-            inputs = crop_inputs(analyses, results)
-            if inputs is None:
-                return None
-            crops_code, cache_keys = inputs
-            veg_row, area_row = analyses["vegetation"], analyses["area_profile"]
-            veg_result, area_result = results["vegetation"], results["area_profile"]
-            from .analysis import (annual_categories_from_store, load_annual_categories, save_annual_categories,
-                                   write_tif)
-            from .crop_intensity import CROP_INTENSITY_VERSION, NOT_CROPLAND, compute_crop_intensity
-            veg_years = sorted(int(row["year"]) for row in veg_result.get("annual", []) if row.get("year") is not None)
-            if not veg_years:
-                return None
-            out = crop_intensity_dir(veg_row["id"], area_row["id"])
-            summary_path = out / "crop_intensity.json"
-            key = hash_json({"version": CROP_INTENSITY_VERSION, "vegetation": veg_row["id"], "area": area_row["id"],
-                             "veg_years": veg_years, "lulc": cache_keys, "crops": crops_code,
-                             "finished": [veg_row.get("finished"), area_row.get("finished")]})
-            preview_url = f"/api/reports/{batch['id']}/crop-intensity/preview"
-            if summary_path.is_file():
-                try:
-                    cached = json.loads(summary_path.read_text(encoding="utf-8"))
-                    if cached.get("key") == key:
-                        return {**cached, "preview_url": preview_url}
-                except (OSError, json.JSONDecodeError):
-                    pass
-
-            geometry = json.loads(veg_row["geometry"])
-            ctx = prepare(S, grid, geometry)
-            land_cover = crop_land_cover(geometry, ctx, cache_keys)
-            if land_cover is None:
-                return None
-            statuses = {month["month"]: month["status"] for month in veg_result.get("monthly", [])}
-            th = analysis_thresholds(S, veg_row["id"])
-            # the vegetation analysis saves each year's season-count map; older analyses rebuild it once from
-            # the monthly store (slow: every month of every year is re-read) and save it for next time
-            vegetation = {}
-            for year in veg_years:
-                categories = load_annual_categories(S, veg_row["id"], year, ctx.mask.shape)
-                if categories is None:
-                    categories = annual_categories_from_store(S, store, th, year, statuses, ctx.mask.shape, ctx, today)
-                    try:
-                        save_annual_categories(S, veg_row["id"], year, categories)
-                    except OSError as exc:
-                        log.warning("Annual vegetation categories for %s could not be saved: %s", year, exc)
-                vegetation[year] = categories
-            crops_km2 = {int(row["year"]): float(item["area_km2"])
-                         for row in area_result.get("annual", []) for item in row.get("classes", [])
-                         if int(item.get("code", -1)) == crops_code}
-            (out / "rasters").mkdir(parents=True, exist_ok=True)
-
-            def write(year, mask_year, array):
-                write_tif(out / "rasters" / f"crop_intensity_{year}.tif", array, ctx, 255,
-                          f"Crop intensity {year} (land-cover mask {mask_year}): 0-4 vegetated seasons on Crops cells, "
-                          f"{NOT_CROPLAND} not cropland, 255 no data")
-
-            result = compute_crop_intensity(vegetation, land_cover, crops_code, ctx.mask, ctx.row_area,
-                                            lulc_crops_km2=crops_km2, write_raster=write, log=log.warning)
-            result["key"] = key
-            result["vegetation_id"], result["area_profile_id"] = veg_row["id"], area_row["id"]
-            temporary = summary_path.with_suffix(".partial")
-            temporary.write_text(json.dumps(result), encoding="utf-8")
-            os.replace(temporary, summary_path)
-            return {**result, "preview_url": preview_url}
-        except Exception as exc:
-            log.warning("Crop intensity skipped for report batch %s: %s", batch.get("id"), exc)
-            return None
-
-    @app.get("/api/reports/{batch_id}/crop-intensity/preview")
-    def report_crop_intensity_preview(batch_id: str, year: int = Query(ge=2000, le=2100)):
-        batch = db.analysis_batch(batch_id)
-        if not batch:
-            err(404, "report_batch_not_found", "No such analysis batch")
-        if not batch["vegetation_id"] or not batch["area_profile_id"]:
-            err(404, "layer_not_found", "Crop intensity needs vegetation and land-cover results.")
-        path = crop_intensity_dir(batch["vegetation_id"], batch["area_profile_id"]) / "rasters" / f"crop_intensity_{year}.tif"
+    def crop_layer_response(path: Path, agricultural: bool):
         if not path.is_file():
-            err(404, "layer_not_found", f"No crop-intensity raster is saved for {year}; build the report first.")
+            err(404, "layer_not_found", "No crop raster is saved for this year; run the analysis again.")
         import rasterio
-        from .crop_intensity import crop_intensity_layer
+        from .crop_intensity import agri_crop_layer, crop_intensity_layer
         from .render import to_png_mercator
         try:
             with rasterio.open(path) as source:
                 categories, crs, transform = source.read(1), source.crs, source.transform
-            rgba, legend = crop_intensity_layer(categories)
+            rgba, legend = agri_crop_layer(categories) if agricultural else crop_intensity_layer(categories)
             png, bounds = to_png_mercator(rgba, crs, transform)
         except (OSError, ValueError) as exc:
             err(404, "layer_not_found", str(exc))
         return Response(png, media_type="image/png", headers={
             "X-Bounds": json.dumps(bounds), "X-Legend": json.dumps(legend), "Cache-Control": "private, max-age=120",
         })
+
+    @app.get("/api/reports/{batch_id}/crop-intensity/preview")
+    def report_crop_intensity_preview(batch_id: str, year: int = Query(ge=2000, le=2100)):
+        """Calendar-season crop intensity of `year`."""
+        from .crop_results import calendar_raster_path
+        batch = db.analysis_batch(batch_id)
+        if not batch:
+            err(404, "report_batch_not_found", "No such analysis batch")
+        if not batch["vegetation_id"] or not batch["area_profile_id"]:
+            err(404, "layer_not_found", "Crop intensity needs vegetation and land-cover results.")
+        return crop_layer_response(calendar_raster_path(S, batch["vegetation_id"], batch["area_profile_id"], year), False)
+
+    @app.get("/api/reports/{batch_id}/crop-change/preview")
+    def report_crop_change_preview(batch_id: str, first: int = Query(ge=2000, le=2100),
+                                   last: int = Query(ge=2000, le=2100),
+                                   map: str = Query(default="change", pattern="^(change|priority|kharif|rabi|zaid)$")):
+        """Saved change map between agricultural years `first` and `last` (section 5.4): the change in crops per
+        year, or one season's gains and losses."""
+        import rasterio
+        from .crop_change import change_layer, change_paths
+        from .crop_results import crop_dir
+        from .render import to_png_mercator
+        batch = db.analysis_batch(batch_id)
+        if not batch:
+            err(404, "report_batch_not_found", "No such analysis batch")
+        if not batch["vegetation_id"] or not batch["area_profile_id"]:
+            err(404, "layer_not_found", "Crop change needs vegetation and land-cover results.")
+        path = change_paths(crop_dir(S, batch["vegetation_id"], batch["area_profile_id"]) / "rasters", first, last)[map]
+        if not path.is_file():
+            err(404, "layer_not_found", "No crop change map is saved for these years; open the report again.")
+        try:
+            with rasterio.open(path) as source:
+                categories, crs, transform = source.read(1), source.crs, source.transform
+            rgba, legend = change_layer(categories, map)
+            png, bounds = to_png_mercator(rgba, crs, transform)
+        except (OSError, ValueError) as exc:
+            err(404, "layer_not_found", str(exc))
+        return Response(png, media_type="image/png", headers={
+            "X-Bounds": json.dumps(bounds), "X-Legend": json.dumps(legend), "Cache-Control": "private, max-age=120",
+        })
+
+    @app.get("/api/reports/{batch_id}/crop-seasons/preview")
+    def report_crop_seasons_preview(batch_id: str, year: int | None = Query(default=None, ge=2000, le=2100)):
+        """Kharif / Rabi / Zaid combinations of the agricultural year starting in `year` (also the dashboard map).
+
+        Without `year`, or for a year without a map, the latest agricultural year on or before it (else the latest).
+        X-Agri-Year names the year drawn. Builds the batch's crop results first if they are missing.
+        """
+        from .crop_intensity import agri_year_label
+        from .crop_results import agri_raster_path
+        batch = db.analysis_batch(batch_id)
+        if not batch:
+            err(404, "report_batch_not_found", "No such analysis batch")
+        if not batch["vegetation_id"] or not batch["area_profile_id"]:
+            err(404, "layer_not_found", "Crop seasons need vegetation and land-cover results.")
+        crops = batch_crop_results(batch)
+        if crops is None:
+            err(404, "layer_not_found", "Crop seasons are not available: the land cover has no usable crop mask.")
+        years = [row["year"] for row in crops["agricultural"]["annual"] if row.get("cropland_km2") is not None]
+        if not years:
+            err(404, "layer_not_found", "No complete agricultural year (June to May) falls inside the analysis period.")
+        shown = year if year in years else max([y for y in years if year is not None and y <= year] or years)
+        response = crop_layer_response(agri_raster_path(S, batch["vegetation_id"], batch["area_profile_id"], shown), True)
+        legend = json.loads(response.headers["X-Legend"])
+        legend["title"] = f"Crop season combinations, agricultural year {agri_year_label(shown)}"
+        legend["agri_year"] = shown
+        response.headers["X-Legend"] = json.dumps(legend)
+        response.headers["X-Agri-Year"] = str(shown)
+        return response
+
+    @app.get("/api/analyses/{aid}/crop")
+    def analysis_crop_results(aid: str, area_profile_id: str):
+        """Crop results of a vegetation analysis on a site profile's land cover (dashboard Cropland section)."""
+        from .crop_results import crop_results
+        row = analysis_or_404(aid)
+        area = analysis_or_404(area_profile_id)
+        if row.get("product", "vegetation") != "vegetation" or area.get("product") != "area_profile":
+            err(422, "invalid_analysis", "Crop results need a vegetation analysis and a site profile.")
+        if row["status"] != "completed" or area["status"] != "completed":
+            err(409, "not_ready", "Vegetation and land-cover results are not ready.")
+        try:
+            if not shape(json.loads(row["geometry"])).equals(shape(json.loads(area["geometry"]))):
+                err(409, "aoi_mismatch", "The vegetation analysis and site profile cover different areas.")
+        except (TypeError, ValueError):
+            err(409, "aoi_mismatch", "The analysis areas could not be compared.")
+        result = crop_results(S, grid, db, store, aid, area_profile_id, today=today)
+        if result is None:
+            err(404, "no_crop_results", "Crop results are not available: the land cover has no usable crop mask.")
+        return {key: result[key] for key in ("calendar", "agricultural")}
 
     def landscape_water_for_batch(batch, geometry, analyses, results, runoff_result):
         """Summary for report section 7.2, or None when terrain rasters or soil polygons are missing."""
@@ -1193,9 +1193,18 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
 
         step(4, "Assessing landscape water potential (slope, wetness, soil)")
         landscape_water = landscape_water_for_batch(batch, geometry, analyses, results, runoff_result)
-        step(5, "Estimating crop intensity")
-        crop_intensity = crop_intensity_for_batch(batch, analyses, results)
-        crop_green = crop_green_for_batch(batch, analyses, results)
+        step(5, "Reading crop intensity")
+        crops = batch_crop_results(batch)
+        crop_intensity = {**crops["calendar"], "preview_url": f"/api/reports/{batch['id']}/crop-intensity/preview"} if crops else None
+        crop_seasons = {**crops["agricultural"], "preview_url": f"/api/reports/{batch['id']}/crop-seasons/preview"} if crops else None
+        crop_green = crops["monthly_green"] if crops else None
+        crop_change = batch_crop_change(batch, crops)
+        if crop_change is not None:
+            from .crop_change import rainfall_evidence
+            crop_change = {**crop_change, "preview_url": f"/api/reports/{batch['id']}/crop-change/preview",
+                           "rainfall": rainfall_evidence((climate or {}).get("monthly"), crop_change["first_year"],
+                                                         crop_change["last_year"], S.agri_seasons,
+                                                         sum(row["net_ha"] for row in crop_change["seasons"]))}
 
         step(6, "Composing report chapters")
         report = build_report(batch=report_batch, analyses=analyses, results=results,
@@ -1203,7 +1212,7 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
                               runoff=runoff_result,
                               climate_error=climate_error, groundwater_error=groundwater_error,
                               landscape_water=landscape_water, crop_intensity=crop_intensity,
-                              crop_green_monthly=crop_green)
+                              crop_seasons=crop_seasons, crop_green_monthly=crop_green, crop_change=crop_change)
         report["cache"] = {"key": cache_key, "hit": False}
         with report_cache_lock:
             report_cache[cache_key] = (monotonic_now, report)
@@ -1384,7 +1393,8 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
                 if body.prepare_aoi_dem:
                     from .terrain import fetch_terrain_windows
                     fetch_terrain_windows(shape(geometry), grid, S.data_dir,
-                                          progress=lambda *_: check_cancelled())
+                                          progress=lambda *_: check_cancelled(),
+                                          dem=DemSettings.from_settings(S))
                 check_cancelled()
                 result = groundwater.refresh(geometry, body.start_year, body.end_year, check_cancelled,
                                              report_progress if body.run_id else None)
@@ -1416,6 +1426,14 @@ def create_app(S: Settings | None = None, today: dt.date | None = None) -> FastA
             run_logger.finish_run(batch["run_id"], "Cancelled", "Cancelled by the user.")
         except (OSError, ValueError) as exc:
             log.warning("Could not close the run log of cancelled batch %s: %s", batch["id"], exc)
+
+    @app.post("/api/dem/status")
+    def dem_status(body: GeomIn):
+        """Hybrid DEM cache coverage for an AOI: blocks needed, blocks cached, version and review flags.
+        Missing blocks are generated by the terrain or groundwater job that first needs them."""
+        from .dem_cache import dem_coverage
+        geometry, _, _ = normalize_aoi(body.geometry)
+        return dem_coverage(shape(geometry), grid, S.data_dir, DemSettings.from_settings(S))
 
     @app.post("/api/analysis-batches/{batch_id}/cancel")
     def cancel_analysis_batch(batch_id: str):

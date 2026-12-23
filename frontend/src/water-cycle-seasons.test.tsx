@@ -1,6 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { laneGeometry, layoutPeakLabels, peakMonth, rollingThreeMonth, scaleToUnit, CROP_SEASONS } from "./lib/water-cycle-seasons";
+import { laneGeometry, layoutPeakLabels, peakMonth, rollingThreeMonth, scaleToUnit, CROP_SEASONS, analysisLane, DEFAULT_AGRI_SEASONS } from "./lib/water-cycle-seasons";
 import { WaterCycleSeasonsChart, processWaterCycle } from "./components/WaterCycleSeasonsChart";
 
 const N = null;
@@ -60,12 +60,10 @@ describe("crop-season lanes", () => {
     expect(kharif.pieces).toEqual([{ stage: "sow", from: 6, to: 7.5 }, { stage: "harvest", from: 7.5, to: 9 }]);
     expect([kharif.start, kharif.end, kharif.wraps]).toEqual([6, 9, false]);
     const rabi = laneGeometry(CROP_SEASONS[1]);
-    expect(rabi.pieces).toEqual([
-      { stage: "sow", from: 9, to: 11.5 }, { stage: "grow", from: -0.5, to: 2.5 }, { stage: "harvest", from: 2.5, to: 5 },
-    ]);
-    expect([rabi.start, rabi.end, rabi.wraps]).toEqual([9, 5, true]);
+    expect(rabi.pieces).toEqual([{ stage: "sow", from: 9, to: 11.5 }, { stage: "harvest", from: -0.5, to: 1 }]);
+    expect([rabi.start, rabi.end, rabi.wraps]).toEqual([9, 1, true]);
     const zaid = laneGeometry(CROP_SEASONS[2]);
-    expect(zaid.pieces).toEqual([{ stage: "sow", from: 2, to: 3.5 }, { stage: "harvest", from: 3.5, to: 5 }]);
+    expect(zaid.pieces).toEqual([{ stage: "sow", from: 2, to: 3 }, { stage: "harvest", from: 3, to: 5 }]);
   });
 
   it("aligns colliding peak labels right, centre, left", () => {
@@ -90,10 +88,37 @@ describe("crop-season lanes", () => {
 describe("WaterCycleSeasonsChart", () => {
   it("renders lanes, legends and peak labels", () => {
     const { container } = render(<WaterCycleSeasonsChart months={months} />);
-    for (const name of ["Kharif", "Rabi", "Zaid", "Mid-season", "Continues", "Peak month", "High", "Low"]) {
+    for (const name of ["Kharif", "Rabi", "Zaid", "Sowing", "Harvest", "Continues", "Peak month", "High", "Low"]) {
       expect(screen.getAllByText(name).length).toBeGreaterThan(0);
     }
     expect(container.querySelectorAll(".report-wcs-continue")).toHaveLength(2);
     expect([...container.querySelectorAll(".report-wcs-peak")].some(t => /Rain/.test(t.textContent ?? ""))).toBe(true);
+  });
+});
+
+describe("analysis-season lanes", () => {
+  it("draws each season bold over its analysis months and the national timeline beyond it thin", () => {
+    const [kharif, rabi, zaid] = CROP_SEASONS.map(season => analysisLane(season, DEFAULT_AGRI_SEASONS[season.key]));
+    // whole months: Kharif from the start of June to the end of October; national window runs on into November
+    expect([kharif.start, kharif.end, kharif.wraps]).toEqual([4.5, 9.5, false]);
+    expect(kharif.bold.map(p => [p.stage, p.from, p.to])).toEqual([["sow", 4.5, 7.5], ["harvest", 7.5, 9.5]]);
+    expect(kharif.thin).toEqual([{ from: 9.5, to: 10.5 }]);
+    // Rabi Nov–Feb wraps the year end: sowing to December, harvest until Zaid starts; October sowing and the
+    // national harvest on to June are thin overlaps
+    expect([rabi.start, rabi.end, rabi.wraps]).toEqual([9.5, 1.5, true]);
+    expect(rabi.bold.map(p => [p.stage, p.from, p.to])).toEqual([["sow", 9.5, 11.5], ["harvest", -0.5, 1.5]]);
+    expect(rabi.thin).toEqual([{ from: 8.5, to: 9.5 }, { from: 1.5, to: 5.5 }]);
+    // Zaid Mar–May: sowing and harvest half each; its June harvest overlaps Kharif
+    expect([zaid.start, zaid.end]).toEqual([1.5, 4.5]);
+    expect(zaid.bold.map(p => [p.stage, p.from, p.to])).toEqual([["sow", 1.5, 3], ["harvest", 3, 4.5]]);
+    expect(zaid.thin).toEqual([{ from: 4.5, to: 5.5 }]);
+    // the three seasons tile the year: each ends where the next starts
+    expect([kharif.end, rabi.end, zaid.end]).toEqual([rabi.start, zaid.start, kharif.start]);
+  });
+
+  it("renders thin overlap lines and the season start and end keys", () => {
+    const { container } = render(<WaterCycleSeasonsChart months={months} />);
+    expect(container.querySelectorAll(".report-wcs-overlap")).toHaveLength(4);   // Kharif 1, Rabi 2, Zaid 1
+    for (const name of ["Season start", "Season end", "National timeline beyond the Analysis Seasons (overlap)"]) expect(screen.getAllByText(name).length).toBeGreaterThan(0);
   });
 });

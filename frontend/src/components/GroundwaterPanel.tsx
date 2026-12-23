@@ -188,7 +188,7 @@ export default function GroundwaterPanel({ geometry, refresh, onMapDataChange }:
         {stationSummaries.length>0&&<p className="muted groundwater-table-note">Distance is measured from the AOI boundary; stations inside the AOI show 0 km.</p>}
       </div>
       <div className="climate-method"><b>Source and method</b><p><a href={result?.source.url ?? DATASETS.india_wris_groundwater.url} target="_blank" rel="noreferrer">{DATASETS.india_wris_groundwater.name}</a>. Records are cached in TerraPulse SQLite. HGZ values are retained, GGZ values are sign-converted, and contradictory signs and other datatype codes are excluded. Station elevation uses a 3×3 pixel median; stations without a valid DEM sample are excluded.</p>
-        <p>Elevation model: GEM-15 DTM. Vertical datum: EGM96.</p>
+        <p>Elevation model: GEM-15 DTM (gaps filled from corrected Copernicus GLO-30 in the hybrid DEM). Vertical datum: EGM96.</p>
         <p>All cached months are shown in chronological order. Hover for station code and month. Station gaps are kept disconnected. The AOI line uses stations within 5 km of the AOI boundary, falling back to 10 km when fewer than three stations are within 5 km. Change compares AOI IDW estimates for matching seasons; stations may differ between years, which can affect the result. Negative means a drop and positive a rise. The percentage uses the absolute baseline elevation.</p></div>
     </>}
   </div>;

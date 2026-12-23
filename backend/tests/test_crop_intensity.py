@@ -194,3 +194,134 @@ def test_annual_anomalies_separate_crop_green_from_all_vegetation():
     assert "Crops-only" in data["note"]
     plain = annual_anomalies(**common)
     assert [row["key"] for row in plain["rows"]] == ["green_km2"] and "Crops-only" not in plain["note"]
+
+
+# ------------------------------------------------------------------ agricultural seasons
+from terrapulse.crop_intensity import (  # noqa: E402
+    AGRI_COMBINATION_ITEMS, agri_combination, agri_crop_layer, agri_year_label, agri_year_months, agri_years,
+    compute_agri_crop_intensity,
+)
+from terrapulse.settings import DEFAULT_AGRI_SEASONS  # noqa: E402
+
+KHARIF, RABI, ZAID = 1, 2, 4
+
+
+def test_agricultural_year_runs_june_to_may():
+    months = agri_year_months(2023, DEFAULT_AGRI_SEASONS)
+    assert months["kharif"] == ["2023-06", "2023-07", "2023-08", "2023-09", "2023-10"]
+    assert months["rabi"] == ["2023-11", "2023-12", "2024-01", "2024-02"]
+    assert months["zaid"] == ["2024-03", "2024-04", "2024-05"]
+    assert agri_year_label(2023) == "2023-24" and agri_year_label(2099) == "2099-00"
+    # 2017-2025 analysis: 2017-18 to 2024-25; 2025-26 needs 2026 months
+    assert agri_years(2017, 2025, DEFAULT_AGRI_SEASONS, "2026-11") == list(range(2017, 2025))
+    # a year whose May has not ended is left out
+    assert agri_years(2023, 2025, DEFAULT_AGRI_SEASONS, "2025-04") == [2023]
+
+
+def test_combination_sets_one_bit_per_vegetated_season_and_no_data_only_when_nothing_observed():
+    V, N = 1, 0
+    seasons = {"kharif": np.array([[V, V, ND, N, ND]], np.uint8),
+               "rabi": np.array([[V, N, V, N, ND]], np.uint8),
+               "zaid": np.array([[V, N, ND, ND, ND]], np.uint8)}
+    assert agri_combination(seasons).tolist() == [[7, KHARIF, RABI, 0, ND]]
+
+
+def test_agricultural_statistics_combinations_and_fallback_mask():
+    mask, row_area = _grid()
+    comb = np.array([[KHARIF, KHARIF | RABI, 7], [0, ND, RABI | ZAID]], np.uint8)
+    lulc = np.array([[CROPS, CROPS, CROPS], [CROPS, CROPS, TREES]], np.uint8)
+    written = {}
+    result = compute_agri_crop_intensity({2023: comb, 2024: comb, 2025: None}, {2023: lulc}, CROPS, mask, row_area,
+                                         agri_seasons=DEFAULT_AGRI_SEASONS,
+                                         write_raster=lambda year, mask_year, array: written.setdefault(year, array))
+    rows = {row["year"]: row for row in result["annual"]}
+    r = rows[2023]
+    assert r["label"] == "2023-24" and not r["mask_fallback"]
+    assert (r["kharif_only_km2"], r["kharif_rabi_km2"], r["all_three_km2"], r["no_crop_km2"]) == (0.01, 0.01, 0.01, 0.01)
+    assert r["rabi_zaid_km2"] == 0                      # that cell is trees
+    assert r["no_data_km2"] == 0.01
+    assert r["cropland_km2"] == pytest.approx(0.05)
+    assert r["cropped_km2"] == pytest.approx(0.03)
+    assert r["multi_season_km2"] == pytest.approx(0.02)
+    assert (r["kharif_km2"], r["rabi_km2"], r["zaid_km2"]) == (0.03, 0.02, 0.01)
+    assert r["cropping_intensity_pct"] == pytest.approx(200.0)       # (1 + 2 + 3) seasons / 3 cells
+    assert sum(r[item["key"]] for item in AGRI_COMBINATION_ITEMS) + r["no_data_km2"] == pytest.approx(r["cropland_km2"])
+    assert written[2023].tolist() == [[KHARIF, 3, 7], [0, ND, NOT_CROPLAND]]
+    assert rows[2024]["mask_fallback"] and rows[2024]["mask_year"] == 2023
+    assert rows[2025].get("cropland_km2") is None and "status_reason" in rows[2025]
+    summary = result["summary"]
+    assert summary["map_label"] == "2024-25" and summary["map_mask_fallback"]
+    assert summary["dominant"]["label"] in ("Kharif only", "Rabi + Kharif", "Rabi + Zaid + Kharif")
+    assert "change" not in summary                     # only one year has its own mask
+
+
+def test_agricultural_layer_colours_combinations_and_hides_the_rest():
+    rgba, legend = agri_crop_layer(np.array([[0, 7, NOT_CROPLAND, ND]], np.uint8))
+    assert rgba[0, 0, 3] == 255 and rgba[0, 1, 3] == 255 and rgba[0, 2, 3] == 0 and rgba[0, 3, 3] == 0
+    labels = [item["label"] for item in legend["items"]]
+    assert labels[:4] == ["No crop", "Rabi only", "Zaid only", "Kharif only"] and labels[-1].startswith("Not cropland")
+
+
+def test_finding_prefers_agricultural_seasons():
+    agri = {"summary": {"has_cropland": True, "multi_season_pct": 55.0, "multi_season_km2": 2.0, "map_label": "2024-25",
+                        "map_mask_fallback": False, "dominant": {"label": "Kharif + Rabi", "pct": 48.0}}}
+    calendar = {"summary": {"has_cropland": True, "multi_season_pct": 10.0, "multi_season_km2": 1.0, "map_year": 2025}}
+    finding = crop_intensity_finding(calendar, [], agri)
+    assert finding["observation"].startswith("55% of cropland (2.00 km²) was green in two or more crop seasons")
+    assert "2024-25" in finding["observation"] and "Kharif + Rabi" in finding["observation"]
+    assert crop_intensity_finding(calendar, [], None)["observation"].startswith("10% of cropland")
+
+
+def test_crop_results_reads_each_month_once_and_saves_all_three_products(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    import terrapulse.analysis as analysis
+    import terrapulse.crop_results as crop_results
+    from terrapulse.core import Thresholds, classify
+
+    mask, row_area = np.ones((1, 2), bool), np.array([0.01])
+    lulc = np.array([[CROPS, TREES]], np.uint8)
+    # cell 0 green in Kharif (Jul) and Rabi (Jan); cell 1 green all year
+    green = {"2023-07", "2024-01"}
+    reads = []
+
+    def month_arrays(_store, th, label, _ctx):
+        reads.append(label)
+        mx = np.array([0.8 if label in green else 0.2, 0.8], np.float32).reshape(1, 2)
+        n = np.full((1, 2), 3, np.uint16)
+        high = np.where(mx > 0.4, 3, 0).astype(np.uint16)
+        cls, _ = classify(mx, mx, n, high, th)
+        return cls, mx, mx, n, high
+
+    monkeypatch.setattr(analysis, "month_arrays", month_arrays)
+    monkeypatch.setattr(analysis, "prepare", lambda *_a: SimpleNamespace(mask=mask, row_area=row_area))
+    monkeypatch.setattr(analysis, "analysis_thresholds", lambda *_a: Thresholds())
+    monkeypatch.setattr(analysis, "load_annual_categories", lambda *_a: np.array([[2, 4]], np.uint8))
+    monkeypatch.setattr(analysis, "write_tif", lambda path, *_a: path.write_bytes(b"tif"))
+    monkeypatch.setattr(crop_results, "crop_inputs", lambda *_a: (CROPS, {2023: "k"}))
+    monkeypatch.setattr(crop_results, "crop_land_cover", lambda *_a: {2023: lulc})
+
+    months = [f"{y}-{m:02d}" for y in (2023, 2024) for m in range(1, 13)]
+    veg = {"years": [2023, 2024], "annual": [{"year": 2023}, {"year": 2024}],
+           "monthly": [{"month": m, "status": "valid", "vegetation_km2": 0.01, "observed_pct": 100.0} for m in months]}
+    rows = {"veg": {"id": "veg", "status": "completed", "geometry": "{}", "finished": "t"},
+            "area": {"id": "area", "status": "completed", "geometry": "{}", "finished": "t"}}
+    for aid, result in (("veg", veg), ("area", {"years": [2023], "annual": []})):
+        (tmp_path / aid).mkdir()
+        (tmp_path / aid / "result.json").write_text(json.dumps(result))
+    S = SimpleNamespace(analyses_dir=tmp_path, agri_seasons=DEFAULT_AGRI_SEASONS)
+    db = SimpleNamespace(get_analysis=rows.get)
+    import datetime as dt
+    out = crop_results.crop_results(S, None, db, None, "veg", "area", today=dt.date(2026, 1, 15))
+
+    assert sorted(reads) == months                         # one read per month
+    agri = {row["label"]: row for row in out["agricultural"]["annual"]}
+    assert list(agri) == ["2023-24"]                       # 2024-25 needs 2025 months
+    assert agri["2023-24"]["kharif_rabi_km2"] == 0.01 and agri["2023-24"]["cropland_km2"] == 0.01
+    assert [row["year"] for row in out["calendar"]["annual"]] == [2023, 2024]
+    assert {row["month"] for row in out["monthly_green"]} == set(months)
+    assert crop_results.agri_raster_path(S, "veg", "area", 2023).is_file()
+    # saved: a second call reads the file without touching the store
+    reads.clear()
+    again = crop_results.crop_results(S, None, db, None, "veg", "area", today=dt.date(2026, 1, 15))
+    assert again["key"] == out["key"] and reads == []

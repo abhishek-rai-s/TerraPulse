@@ -12,6 +12,8 @@ DEFAULT_PATH = ROOT / "config" / "settings.toml"
 PATH_ENV = {"DATA_DIR": "data_dir", "CACHE_DIR": "cache_dir", "RUN_LOGS_DIR": "run_logs_dir"}
 TMP_MAX_AGE_SECONDS = 6 * 3600   # leftovers in <data_dir>/tmp older than this are removed at startup
 
+DEFAULT_AGRI_SEASONS = {"kharif": [6, 7, 8, 9, 10], "rabi": [11, 12, 1, 2], "zaid": [3, 4, 5]}
+
 class SettingsError(ValueError): pass
 
 def _ns(x):
@@ -49,6 +51,8 @@ class Settings:
         self.raw, self.root = raw, root
         for k, v in raw.items(): setattr(self, k, _ns(v) if isinstance(v, dict) else v)
         self.seasons = {k: list(v) for k, v in raw["seasons"].items()}
+        # Kharif, Rabi, Zaid in that order; the agricultural year starts in the first month of the first season.
+        self.agri_seasons = {k: list(v) for k, v in (raw.get("agri_seasons") or DEFAULT_AGRI_SEASONS).items()}
         self.basemaps = list(raw["basemaps"])
         self.bounds_lonlat = region_bounds_lonlat(raw["region"])
         self.processing_bounds_lonlat = self.bounds_lonlat
@@ -92,6 +96,10 @@ class Settings:
         need(int(c.min_high_ndvi_observations) >= 1, "classification.min_high_ndvi_observations must be >= 1")
         used = [m for ms in self.seasons.values() for m in ms]
         need(all(1 <= m <= 12 for m in used) and len(used) == len(set(used)), "seasons: months must be 1-12 and appear in at most one season")
+        agri = [m for ms in self.agri_seasons.values() for m in ms]
+        need(list(self.agri_seasons) == ["kharif", "rabi", "zaid"], "agri_seasons must list kharif, rabi and zaid, in that order")
+        need(all(ms for ms in self.agri_seasons.values()) and all(isinstance(m, int) and 1 <= m <= 12 for m in agri)
+             and len(agri) == len(set(agri)), "agri_seasons: months must be 1-12 and appear in at most one season")
         need(self.processing.chunk_size >= 64, "processing.chunk_size must be >= 64")
         need(self.limits.max_aoi_km2 > 0, "limits.max_aoi_km2 must be > 0")
         ids = [b["id"] for b in self.basemaps]
@@ -218,7 +226,7 @@ class Settings:
                 "india_boundary": mapping(display_boundary.simplify(0.01, preserve_topology=True)),
                 "nav_bounds": [max(-180, w - dx), max(-85, s - dy), min(180, e + dx), min(85, n + dy)],
                 "basemaps": self.basemaps, "default_basemap": self.map.default_basemap,
-                "classification": self.raw["classification"], "seasons": self.seasons, "max_aoi_km2": self.limits.max_aoi_km2,
+                "classification": self.raw["classification"], "seasons": self.seasons, "agri_seasons": self.agri_seasons, "max_aoi_km2": self.limits.max_aoi_km2,
                 "start_year": self.data_source.start_year, "water_start_year": self.water.start_year,
                 "max_cloud_percent": self.data_source.max_cloud_percent,
                 "source": {"provider": "gee", "collection": self.data_source.gee_collection}}

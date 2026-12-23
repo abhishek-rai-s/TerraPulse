@@ -111,10 +111,13 @@ export type CropSeason = {
 export const CROP_SEASONS: CropSeason[] = [
   { key: "kharif", label: "Kharif", color: "#1F6F6B", window: [5, 10],
     stages: [{ stage: "sow", from: 6, to: 7 }, { stage: "harvest", from: 8, to: 9 }] },
-  { key: "rabi", label: "Rabi", color: "#8E3B5A",
-    stages: [{ stage: "sow", from: 9, to: 11 }, { stage: "grow", from: 0, to: 2 }, { stage: "harvest", from: 3, to: 5 }] },
+  // Rabi: sown Oct–Dec, then harvest until Zaid starts (no separate mid-season); the national harvest
+  // runs on to June, drawn thin beyond the analysis season
+  { key: "rabi", label: "Rabi", color: "#8E3B5A", window: [9, 5],
+    stages: [{ stage: "sow", from: 9, to: 11 }, { stage: "harvest", from: 0, to: 1 }] },
+  // Zaid: sowing and harvest split the season equally; harvest runs on into June
   { key: "zaid", label: "Zaid", color: "#B7861F",
-    stages: [{ stage: "sow", from: 2, to: 3 }, { stage: "harvest", from: 4, to: 5 }] },
+    stages: [{ stage: "sow", from: 2, to: 2 }, { stage: "harvest", from: 4, to: 5 }] },
 ];
 
 /** Month positions run 0–11 at column centres; the plot edges are at −0.5 and 11.5 (the Dec→Jan wrap). */
@@ -162,6 +165,83 @@ export function laneGeometry(season: CropSeason): LaneGeometry {
   const start = unwrapped[0].from % 12;
   const end = unwrapped[unwrapped.length - 1].to % 12;
   return { pieces, labels, start, end, wraps: unwrapped[unwrapped.length - 1].to > YEAR_EDGE };
+}
+
+/** Crop seasons used by the analysis (settings.toml [agri_seasons], 1 = January); the agricultural year starts with Kharif. */
+export const DEFAULT_AGRI_SEASONS: Record<string, number[]> = { kharif: [6, 7, 8, 9, 10], rabi: [11, 12, 1, 2], zaid: [3, 4, 5] };
+
+export type AnalysisLane = {
+  /** Stage pieces inside the analysis season (bold). */
+  bold: LanePiece[];
+  /** General national timeline outside the analysis season, where it overlaps a neighbouring season (thin). */
+  thin: Array<{ from: number; to: number }>;
+  labels: Array<{ stage: CropStage; at: number }>;
+  /** Season start (start of its first month) and end (end of its last month), so the seasons tile the year. */
+  start: number; end: number; wraps: boolean;
+};
+
+/** Split an unwrapped span into pieces inside the plot (−0.5 to 11.5), cutting at the Dec→Jan edge. */
+function wrapSpan(from: number, to: number): Array<{ from: number; to: number }> {
+  while (from >= YEAR_EDGE) { from -= 12; to -= 12; }
+  while (from < YEAR_EDGE - 12) { from += 12; to += 12; }
+  return to > YEAR_EDGE + 1e-9 ? [{ from, to: YEAR_EDGE }, ...wrapSpan(YEAR_EDGE - 12, to - 12)] : [{ from, to }];
+}
+
+/**
+ * A crop-season lane drawn on the analysis season: bold from the start of its first month (`months`, 1 = Jan)
+ * to the end of its last, so Mar–May covers all of March, April and May and the three seasons tile the year,
+ * styled by the national stage timeline (stretched to fill the season); the national timeline outside the
+ * season becomes a thin line, so overlaps with the neighbouring seasons stay visible.
+ */
+export function analysisLane(season: CropSeason, months: readonly number[]): AnalysisLane {
+  const w0 = months[0] - 1 - 0.5, w1 = w0 + months.length;
+  // national stage spans, unwrapped, switching style halfway between stages (as laneGeometry)
+  const unwrapped: Array<{ stage: CropStage; from: number; to: number }> = [];
+  let previous = -Infinity;
+  for (const st of season.stages) {
+    let from = st.from;
+    while (from < previous) from += 12;
+    let to = st.to;
+    while (to < from) to += 12;
+    unwrapped.push({ stage: st.stage, from, to });
+    previous = to;
+  }
+  let spans = unwrapped.map((st, i) => ({
+    stage: st.stage,
+    from: i === 0 ? st.from - 0.5 : (unwrapped[i - 1].to + st.from) / 2,
+    to: i === unwrapped.length - 1 ? st.to + 0.5 : (st.to + unwrapped[i + 1].from) / 2,
+  }));
+  let national: [number, number] = [spans[0].from, spans[spans.length - 1].to];
+  if (season.window) {
+    let [a, b] = season.window;
+    while (b < a) b += 12;
+    national = [Math.min(national[0], a - 0.5), Math.max(national[1], b + 0.5)];
+  }
+  // shift the national timeline by whole years to sit over the analysis season
+  const overlap = (shift: number) => Math.min(national[1] + shift, w1) - Math.max(national[0] + shift, w0);
+  const shift = [-24, -12, 0, 12, 24].reduce((best, value) => overlap(value) > overlap(best) ? value : best, 0);
+  spans = spans.map(span => ({ ...span, from: span.from + shift, to: span.to + shift }));
+  national = [national[0] + shift, national[1] + shift];
+  spans[0].from = Math.min(spans[0].from, w0);
+  spans[spans.length - 1].to = Math.max(spans[spans.length - 1].to, w1);
+
+  const bold: LanePiece[] = [];
+  const labels: AnalysisLane["labels"] = [];
+  for (const span of spans) {
+    const from = Math.max(span.from, w0), to = Math.min(span.to, w1);
+    if (to - from < 1e-9) continue;
+    const parts = wrapSpan(from, to).map(part => ({ stage: span.stage, ...part }));
+    bold.push(...parts);
+    const longest = parts.reduce((a, b) => (b.to - b.from > a.to - a.from ? b : a));
+    labels.push({ stage: span.stage, at: (longest.from + longest.to) / 2 });
+  }
+  const thin = [
+    ...(national[0] < w0 ? wrapSpan(national[0], w0) : []),
+    ...(national[1] > w1 ? wrapSpan(w1, national[1]) : []),
+  ];
+  const start = wrapSpan(w0, w0 + 1e-6)[0].from;
+  const endParts = wrapSpan(w1 - 1e-6, w1);
+  return { bold, thin, labels, start, end: endParts[endParts.length - 1].to, wraps: wrapSpan(w0, w1).length > 1 };
 }
 
 /** Mean of a 0–1 series over the given months (available months only). */

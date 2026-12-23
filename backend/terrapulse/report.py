@@ -17,9 +17,9 @@ from typing import Any
 import numpy as np
 
 
-REPORT_SCHEMA_VERSION = "4"
-REPORT_TEMPLATE_VERSION = "12"
-PDF_TEMPLATE_VERSION = "41"
+REPORT_SCHEMA_VERSION = "6"
+REPORT_TEMPLATE_VERSION = "14"
+PDF_TEMPLATE_VERSION = "43"
 MODULES = ("area_profile", "terrain", "vegetation", "water", "groundwater", "climate")
 
 EDITORIAL_TOLERANCES = {
@@ -103,7 +103,7 @@ def confidence_rules() -> list[dict]:
          "basis": f"Months with ≥{cov:.0f}% clear-sky coverage: share of all months and number",
          "top": f"≥{share['high']:.0f}% and ≥{months['high']} months", "moderate": f"≥{share['moderate']:.0f}% and ≥{months['moderate']} months",
          "low": "Below the moderate limits"},
-        {"rules": "CRP-01", "finding": "Crop intensity",
+        {"rules": "CRP-01", "finding": "Cropping intensity",
          "basis": "Lower of the VEG-01 and LUC-01 ratings, since it combines both inputs",
          "top": "VEG-01 and LUC-01 both at the top rating", "moderate": "The lower of the two is Moderate",
          "low": "The lower of the two is Low"},
@@ -430,9 +430,14 @@ def _satellite_confidence(rows: list[dict], key: str, ok_status: tuple, product:
                   f"clear-sky coverage{need}.")
 
 
-def crop_intensity_finding(crop_intensity: dict | None, findings: list[dict]) -> dict | None:
-    """CRP-01: share of cropland green in two or more seasons; rated the lower of VEG-01 and LUC-01."""
-    summary = (crop_intensity or {}).get("summary") or {}
+def crop_intensity_finding(crop_intensity: dict | None, findings: list[dict],
+                           crop_seasons: dict | None = None) -> dict | None:
+    """CRP-01: share of cropland cropped in two or more seasons; rated the lower of VEG-01 and LUC-01.
+
+    Uses the agricultural seasons (Kharif, Rabi, Zaid) when available, else the calendar seasons."""
+    agri = (crop_seasons or {}).get("summary") or {}
+    use_agri = bool(agri.get("has_cropland")) and agri.get("multi_season_pct") is not None
+    summary = agri if use_agri else (crop_intensity or {}).get("summary") or {}
     if not summary.get("has_cropland") or summary.get("multi_season_pct") is None:
         return None
     by_rule = {finding["rule_id"]: finding for finding in findings}
@@ -446,6 +451,21 @@ def crop_intensity_finding(crop_intensity: dict | None, findings: list[dict]) ->
         confidence, reason = "low", "Combines vegetation and land-cover inputs whose ratings are unavailable."
     year, mask_year = summary.get("map_year"), summary.get("map_mask_year")
     mask_note = f" ({mask_year} land-cover mask)" if summary.get("map_mask_fallback") else ""
+    if use_agri:
+        dominant = summary.get("dominant") or {}
+        common = (f" {dominant['label']} was the most common pattern ({dominant['pct']:.0f}% of cropland)."
+                  if dominant.get("pct") is not None else "")
+        return _finding(
+            "CRP-01", "observed_rule_based", confidence,
+            f"{summary['multi_season_pct']:.0f}% of cropland ({area_text(summary['multi_season_km2'])}) was green in two or "
+            f"more crop seasons (Kharif, Rabi, Zaid) in agricultural year {summary.get('map_label')}{mask_note}.{common}",
+            "Cropland green in more than one crop season suggests double or triple cropping, or long-duration crops; "
+            "NDVI seasons are not confirmed crop cycles.",
+            "Rabi and Zaid cropping, after the monsoon, mark where crops draw on irrigation or stored soil moisture.",
+            "Confirm with field crop calendars and irrigation sources before targeting.",
+            "Crop intensity", "Kharif / Rabi / Zaid NDVI seasons of each agricultural year masked to the land-cover Crops class",
+            reason,
+        )
     return _finding(
         "CRP-01", "observed_rule_based", confidence,
         f"{summary['multi_season_pct']:.0f}% of cropland ({area_text(summary['multi_season_km2'])}) was green in two or "
@@ -1592,15 +1612,18 @@ def build_report(*, batch: dict, analyses: dict[str, dict], results: dict[str, d
                  climate_error: str | None = None, groundwater_error: str | None = None,
                  generated_at: str | None = None, spatial: dict | None = None,
                  landscape_water: dict | None = None, crop_intensity: dict | None = None,
-                 crop_green_monthly: list[dict] | None = None) -> dict:
+                 crop_seasons: dict | None = None, crop_green_monthly: list[dict] | None = None,
+                 crop_change: dict | None = None) -> dict:
     """Build a report object. `results` contains only completed saved module outputs.
 
     `spatial` is accepted for backward compatibility and ignored (the terrain x water overlay was removed).
     `landscape_water` is the "summary" from landscape_water.compute_landscape_water plus a
     "preview_url" for its map layers (section 7.2); omit it and the report falls back to the
     indicative slope x soil table.
-    `crop_intensity` is crop_intensity.compute_crop_intensity output plus a "preview_url" (section 5.2).
+    `crop_intensity` is crop_intensity.compute_crop_intensity output plus a "preview_url" (section 5.3).
+    `crop_seasons` is crop_intensity.compute_agri_crop_intensity output plus a "preview_url" (section 5.3).
     `crop_green_monthly` is crop_intensity.monthly_crop_green output (water cycle, section 7.3).
+    `crop_change` is crop_change.crop_change output plus "preview_url" and "rainfall" (section 5.4).
     """
     start_year, end_year = int(batch["start_year"]), int(batch["end_year"])
     selected = set(batch.get("selected_analyses") or [])
@@ -1731,6 +1754,22 @@ def build_report(*, batch: dict, analyses: dict[str, dict], results: dict[str, d
     if terrain_coverage.get("aoi_pixels") and terrain_coverage.get("valid_aoi_pixels") is not None and terrain_coverage["valid_aoi_pixels"] < terrain_coverage["aoi_pixels"]:
         flags.append({"id": "terrain_nodata", "severity": "caution", "modules": ["terrain"],
                       "message": "Terrain products contain NoData within the rasterized AOI."})
+    from . import references
+    dem_source = ((results.get("terrain") or {}).get("source") or {}).get("dem") or {}
+    composition = dem_source.get("composition") or {}
+    filled = (composition.get("copernicus_pct") or 0) + (composition.get("interpolation_pct") or 0)
+    if filled >= 0.05:
+        flags.append({"id": "terrain_dem_filled", "severity": "note", "modules": ["terrain"],
+                      "message": f"{filled:.1f}% of the AOI's elevation fills GEM-15 gaps: "
+                                 f"{composition.get('copernicus_pct') or 0:.1f}% from elevation-corrected Copernicus GLO-30 (a modified delta surface "
+                                 f"fill after {references.entry('grohman2006')['cite']}, with distance-aware interpolation "
+                                 f"informed by {references.entry('tao2024')['cite']}) "
+                                 f"(30 m detail, a surface model) and {composition.get('interpolation_pct') or 0:.1f}% "
+                                 "by short-range interpolation."})
+    if dem_source.get("flags"):
+        flags.append({"id": "terrain_dem_review", "severity": "caution", "modules": ["terrain"],
+                      "message": "Hybrid DEM quality checks flagged this area for review: "
+                                 + "; ".join(dem_source["flags"]) + "."})
     if groundwater and any(row.get("qc_status") != "qc_approved" for row in groundwater.get("stations", [])):
         flags.append({"id": "groundwater_qc_exclusions", "severity": "caution", "modules": ["groundwater"],
                       "message": "Some station-month records are not QC-approved and are excluded from reported depth summaries."})
@@ -1849,7 +1888,7 @@ def build_report(*, batch: dict, analyses: dict[str, dict], results: dict[str, d
         water=results.get("water") or {}, terrain_result=results.get("terrain") or {},
         groundwater=groundwater, flags=flags,
     )
-    crop_finding = crop_intensity_finding(crop_intensity, findings)
+    crop_finding = crop_intensity_finding(crop_intensity, findings, crop_seasons)
     if crop_finding:
         after = next((index for index, finding in enumerate(findings) if finding["rule_id"] == "VEG-01"), len(findings) - 1)
         findings.insert(after + 1, crop_finding)
@@ -1934,6 +1973,8 @@ def build_report(*, batch: dict, analyses: dict[str, dict], results: dict[str, d
         "confidence_rules": confidence_rules(),
         "landscape_water": landscape_water,
         "crop_intensity": crop_intensity,
+        "crop_seasons": crop_seasons,
+        "crop_change": crop_change,
         "water_anomalies": water_anomalies,
         "sector_priorities": sector_priorities,
         "insight_catalogue": insight_catalogue,

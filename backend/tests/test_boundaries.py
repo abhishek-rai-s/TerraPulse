@@ -192,15 +192,17 @@ def test_report_site_name_reports_missing_villages(tmp_path):
     assert "Village boundaries unavailable:" in result["warnings"][0]
 
 
-def test_village_tiles_use_new_source_fields_and_keep_popup_name(tmp_path, monkeypatch):
+def test_village_tiles_carry_only_name_tp_id_and_parent(tmp_path, monkeypatch):
     script = Path(__file__).resolve().parents[2] / "scripts" / "build_boundary_tiles.py"
     module_spec = importlib.util.spec_from_file_location("build_boundary_tiles", script)
     builder = importlib.util.module_from_spec(module_spec)
+    monkeypatch.setitem(__import__("sys").modules, module_spec.name, builder)
     module_spec.loader.exec_module(builder)
     spec = next(layer for layer in builder.LAYERS if layer["id"] == "villages")
+    # The current source has extra columns (vlcode, parent names); none of them reach the tiles.
     frame = gpd.GeoDataFrame(
         {"id": [101, 102], "village": ["First", "Second"], "vlcode": ["1", "1"],
-         "sdcode": ["2", "2"], "dtcode": ["3", "3"], "stcode": ["4", "4"]},
+         "subdistric": ["S", "S"], "district": ["D", "D"], "state_name": ["St", "St"]},
         geometry=[box(74, 23, 74.01, 23.01), box(74.02, 23, 74.03, 23.01)],
         crs="EPSG:4326",
     )
@@ -209,19 +211,19 @@ def test_village_tiles_use_new_source_fields_and_keep_popup_name(tmp_path, monke
 
     class Parents:
         def lookup(self, geometries):
-            return [{"subdistrict_name": "Subdistrict", "district_name": "District",
-                     "state_name": "State"} for _ in geometries]
+            return [{"parent_tp_id": "7"} for _ in geometries]
 
     monkeypatch.setattr(builder, "ParentLookup", Parents)
     batches = []
     monkeypatch.setattr(builder, "write_arrow", lambda reader, *args, **kwargs: batches.append(reader.read_all()))
     metadata = builder.write_layer_tiles(spec, tmp_path / "villages.pmtiles")
     rows = batches[0].to_pylist()
-    assert [row["town_village_name"] for row in rows] == ["First", "Second"]
-    assert [row["tp_id"] for row in rows] == ["101", "102"]
-    assert [row["subdistrict_name"] for row in rows] == ["Subdistrict", "Subdistrict"]
+    assert [{k: v for k, v in row.items() if k != "geometry"} for row in rows] == [
+        {"town_village_name": "First", "parent_tp_id": "7", "tp_id": "101"},
+        {"town_village_name": "Second", "parent_tp_id": "7", "tp_id": "102"},
+    ]
     assert metadata["key_fields"] == ["id"]
-    assert "town_village_name" in metadata["fields"]
+    assert metadata["fields"] == ["town_village_name", "parent_tp_id", "tp_id"]
 
 
 def test_boundary_tile_manifest_and_archive_support_range_requests(tmp_path):
